@@ -353,6 +353,10 @@ export function FolderSnifferView() {
       if (active) acceptScan(payload);
     })
       .then((unlisten) => {
+        if (!active) {
+          unlisten();
+          return null;
+        }
         stop = unlisten;
         return getSnifferScan();
       })

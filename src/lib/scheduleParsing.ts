@@ -37,6 +37,70 @@ export interface CronValidationResult {
   error?: string;
 }
 
+const DIGITS_RE = /^\d+$/;
+
+function parseBoundedInt(raw: string, min: number, max: number): number | null {
+  if (!DIGITS_RE.test(raw)) {
+    return null;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
+function parseFieldPart(
+  part: string,
+  min: number,
+  max: number,
+  fieldName: string,
+): string | null {
+  if (!part) {
+    return `Invalid value in ${fieldName} field`;
+  }
+
+  let base = part;
+  if (part.includes("/")) {
+    const segments = part.split("/");
+    if (segments.length !== 2) {
+      return `Invalid step in ${fieldName} field`;
+    }
+    const [baseRaw, stepRaw] = segments;
+    if (!DIGITS_RE.test(stepRaw)) {
+      return `Invalid step in ${fieldName} field`;
+    }
+    const step = Number(stepRaw);
+    if (!Number.isInteger(step) || step <= 0) {
+      return `Invalid step in ${fieldName} field`;
+    }
+    base = baseRaw;
+  }
+
+  if (base === "*") {
+    return null;
+  }
+
+  if (base.includes("-")) {
+    const bounds = base.split("-");
+    if (bounds.length !== 2) {
+      return `Invalid range in ${fieldName} field`;
+    }
+    const start = parseBoundedInt(bounds[0], min, max);
+    const end = parseBoundedInt(bounds[1], min, max);
+    if (start === null || end === null || start > end) {
+      return `Invalid range in ${fieldName} field`;
+    }
+    return null;
+  }
+
+  if (parseBoundedInt(base, min, max) === null) {
+    return `Invalid value in ${fieldName} field`;
+  }
+
+  return null;
+}
+
 function parseFieldToken(
   token: string,
   min: number,
@@ -47,41 +111,10 @@ function parseFieldToken(
     return null;
   }
 
-  if (token.includes("/")) {
-    const [base, stepRaw] = token.split("/");
-    const step = Number(stepRaw);
-    if (!Number.isInteger(step) || step <= 0) {
-      return `Invalid step in ${fieldName} field`;
-    }
-    if (base !== "*") {
-      const baseError = parseFieldToken(base, min, max, fieldName);
-      if (baseError) {
-        return baseError;
-      }
-    }
-    return null;
-  }
-
   for (const part of token.split(",")) {
-    if (part.includes("-")) {
-      const [startRaw, endRaw] = part.split("-");
-      const start = Number(startRaw);
-      const end = Number(endRaw);
-      if (
-        !Number.isInteger(start) ||
-        !Number.isInteger(end) ||
-        start < min ||
-        end > max ||
-        start > end
-      ) {
-        return `Invalid range in ${fieldName} field`;
-      }
-      continue;
-    }
-
-    const value = Number(part);
-    if (!Number.isInteger(value) || value < min || value > max) {
-      return `Invalid value in ${fieldName} field`;
+    const error = parseFieldPart(part, min, max, fieldName);
+    if (error) {
+      return error;
     }
   }
 
@@ -119,6 +152,10 @@ export function validateCronExpression(
   }
 
   return { valid: true };
+}
+
+function isSimpleTimeToken(token: string): boolean {
+  return token === "*" || DIGITS_RE.test(token);
 }
 
 function formatHourMinute(hourToken: string, minuteToken: string): string {
@@ -170,11 +207,14 @@ export function describeCronExpression(expression: string): string {
     return `Every hour at minute ${minuteLabel}`;
   }
 
-  if (day === "*" && month === "*" && weekday === "*") {
+  const canFormatClockTime =
+    isSimpleTimeToken(hour) && isSimpleTimeToken(minute);
+
+  if (day === "*" && month === "*" && weekday === "*" && canFormatClockTime) {
     return `Every day at ${formatHourMinute(hour, minute)}`;
   }
 
-  if (day === "*" && month === "*" && weekday !== "*") {
+  if (day === "*" && month === "*" && weekday !== "*" && canFormatClockTime) {
     const dayIndex = Number(weekday);
     const dayName =
       Number.isInteger(dayIndex) && dayIndex >= 0 && dayIndex <= 7
@@ -183,7 +223,7 @@ export function describeCronExpression(expression: string): string {
     return `Every ${dayName} at ${formatHourMinute(hour, minute)}`;
   }
 
-  if (month !== "*" && day !== "*") {
+  if (month !== "*" && day !== "*" && canFormatClockTime) {
     const monthIndex = Number(month);
     const monthName =
       Number.isInteger(monthIndex) && monthIndex >= 1 && monthIndex <= 12

@@ -399,30 +399,41 @@ export function markPreviewQueued(pairId: string): void {
   emit();
 }
 
+let scanProgressSubscription: Promise<void> | null = null;
 let unlistenScanProgress: (() => void) | null = null;
 
 /** Subscribes to backend scan heartbeats so a long walk shows real progress. */
-export async function ensureScanProgressListener(): Promise<void> {
-  if (unlistenScanProgress) {
-    return;
+export function ensureScanProgressListener(): Promise<void> {
+  if (scanProgressSubscription) {
+    return scanProgressSubscription;
   }
-  unlistenScanProgress = await listen<{
-    pairId: string;
-    side: string;
-    entries: number;
-    path: string;
-  }>("preview://scan-progress", (event) => {
-    const { pairId, side, entries, path } = event.payload;
-    if (!state.previews[pairId]?.loading) {
-      return;
+  scanProgressSubscription = (async () => {
+    try {
+      unlistenScanProgress = await listen<{
+        pairId: string;
+        side: string;
+        entries: number;
+        path: string;
+      }>("preview://scan-progress", (event) => {
+        const { pairId, side, entries, path } = event.payload;
+        if (!state.previews[pairId]?.loading) {
+          return;
+        }
+        setPreview(pairId, {
+          scannedEntries: entries,
+          scanSide: side,
+          scanPath: path || null,
+        });
+        emit();
+      });
+    } catch (e) {
+      unlistenScanProgress?.();
+      unlistenScanProgress = null;
+      scanProgressSubscription = null;
+      throw e;
     }
-    setPreview(pairId, {
-      scannedEntries: entries,
-      scanSide: side,
-      scanPath: path || null,
-    });
-    emit();
-  });
+  })();
+  return scanProgressSubscription;
 }
 
 /**
@@ -542,11 +553,8 @@ export async function pickFolderForSide(
   }
 }
 
-async function validateEditing(): Promise<boolean> {
-  if (!state.editing) {
-    return false;
-  }
-  const { name, leftPath, rightPath } = state.editing;
+async function validateEditing(editing: FolderPair): Promise<boolean> {
+  const { name, leftPath, rightPath } = editing;
   const [leftExists, rightExists, pathsEqual] = await Promise.all([
     leftPath.trim() ? pairsApi.pathExists(leftPath) : Promise.resolve(false),
     rightPath.trim() ? pairsApi.pathExists(rightPath) : Promise.resolve(false),
@@ -559,8 +567,8 @@ async function validateEditing(): Promise<boolean> {
     { leftExists, rightExists, pathsEqual },
   );
 
-  if (state.editing.scheduleEnabled) {
-    const cron = state.editing.scheduleCron?.trim() ?? "";
+  if (editing.scheduleEnabled) {
+    const cron = editing.scheduleCron?.trim() ?? "";
     const cronValidation = validateCronExpression(cron);
     if (!cronValidation.valid) {
       validationErrors.push(
@@ -582,14 +590,14 @@ export async function saveEditing(): Promise<boolean> {
   state = { ...state, saving: true, error: null };
   emit();
 
-  const valid = await validateEditing();
-  if (!valid) {
-    state = { ...state, saving: false };
-    emit();
-    return false;
-  }
-
   try {
+    const valid = await validateEditing(editing);
+    if (!valid || state.editing !== editing) {
+      state = { ...state, saving: false };
+      emit();
+      return false;
+    }
+
     const saved = await pairsApi.savePair(editing);
     const scheduled = await pairsApi.setSchedule(
       saved.id,
@@ -639,10 +647,14 @@ export async function deleteSelected(): Promise<boolean> {
     const previews = { ...state.previews };
     delete previews[id];
     previewRequestIds.delete(id);
+    pairEditRevisions.delete(id);
+    const lastSyncedAtByPair = { ...state.lastSyncedAtByPair };
+    delete lastSyncedAtByPair[id];
     state = {
       ...state,
       pairs,
       previews,
+      lastSyncedAtByPair,
       selectedId: null,
       editing: null,
       editorOpen: false,
@@ -664,6 +676,9 @@ export async function deleteSelected(): Promise<boolean> {
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetPairsStoreForTests(): void {
+  unlistenScanProgress?.();
+  unlistenScanProgress = null;
+  scanProgressSubscription = null;
   previewRequestIds.clear();
   pairEditRevisions.clear();
   watchWarningRequestId = 0;

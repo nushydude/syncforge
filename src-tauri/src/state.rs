@@ -55,9 +55,10 @@ fn retained_preview_bytes(
             | SyncAction::DeleteRight { path }
             | SyncAction::CreateDirLeft { path }
             | SyncAction::CreateDirRight { path } => string(path),
-            SyncAction::Conflict { path, left, right } => {
-                string(path).saturating_add(entry(left)).saturating_add(entry(right))
-            }
+            SyncAction::Conflict { path, left, right } => string(path)
+                .saturating_add(std::mem::size_of::<FileEntry>().saturating_mul(2))
+                .saturating_add(entry(left))
+                .saturating_add(entry(right)),
             SyncAction::Skip { path, reason } => string(path).saturating_add(string(reason)),
         }
     }
@@ -428,7 +429,7 @@ impl Drop for HeavyJobPermit {
             if self.writer {
                 slots.writers.retain(|active| !self.roots.iter().any(|root| active == root));
             }
-            self.coordinator.wake.notify_one();
+            self.coordinator.wake.notify_all();
             self.coordinator.released.notify_waiters();
         }
         if self.writer {

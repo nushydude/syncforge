@@ -289,6 +289,17 @@ fn sql_error(operation: &str, error: impl std::fmt::Display) -> SnifferError {
     SnifferError::new("internal", operation, true, error.to_string())
 }
 
+fn path_key_upper_bound(prefix: &str) -> String {
+    let mut upper = prefix.to_string();
+    if upper.ends_with('/') {
+        upper.pop();
+        upper.push('0');
+    } else {
+        upper.push('\u{10FFFF}');
+    }
+    upper
+}
+
 #[cfg(windows)]
 fn os_bytes(value: &OsStr) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
@@ -442,7 +453,7 @@ impl SnifferService {
         let db_path = cache_dir.join("index.sqlite3");
         let conn = Connection::open(&db_path)?;
         conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;
           CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY,generation_id TEXT NOT NULL,root_display TEXT NOT NULL,root_native BLOB NOT NULL,root_node_id INTEGER,status TEXT NOT NULL,revision INTEGER NOT NULL,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,issues INTEGER NOT NULL DEFAULT 0,coverage INTEGER NOT NULL DEFAULT 1,stale INTEGER NOT NULL DEFAULT 0,current_directory TEXT,started_at INTEGER NOT NULL,finished_at INTEGER,error TEXT,last_accessed INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY,scan_id TEXT NOT NULL,parent_id INTEGER,name_display TEXT NOT NULL,path_display TEXT NOT NULL,path_native BLOB NOT NULL,path_key TEXT NOT NULL,depth INTEGER NOT NULL,kind TEXT NOT NULL,size INTEGER NOT NULL DEFAULT 0,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL DEFAULT 0,modified_at INTEGER,state TEXT NOT NULL DEFAULT 'complete',fingerprint TEXT,extension TEXT,FOREIGN KEY(scan_id) REFERENCES scans(id) ON DELETE CASCADE);
           CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(scan_id,parent_id); CREATE INDEX IF NOT EXISTS nodes_subtree ON nodes(scan_id,path_key); CREATE INDEX IF NOT EXISTS nodes_size ON nodes(scan_id,size DESC,id); CREATE INDEX IF NOT EXISTS nodes_name ON nodes(scan_id,name_display COLLATE NOCASE,id);
@@ -890,16 +901,17 @@ impl SnifferService {
         let staged_retained: i64 = db
             .query_row("SELECT COUNT(*) FROM issues WHERE scan_id=?1", [scan], |r| r.get(0))
             .map_err(|e| sql_error("refresh", e))?;
+        let old_key_upper = path_key_upper_bound(&old_key);
         db.execute_batch("BEGIN IMMEDIATE").map_err(|e| sql_error("refresh", e))?;
         let result = (|| -> Result<(), SnifferError> {
-            db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,modified_at,state,fingerprint,extension,own_incomplete) SELECT id+?1,?2,CASE WHEN parent_id IS NULL THEN NULL ELSE parent_id+?1 END,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,modified_at,state,fingerprint,extension,own_incomplete FROM nodes WHERE scan_id=?3 AND path_key NOT LIKE ?4",params![offset,scan,old_scan,format!("{old_key}%")]).map_err(|e|sql_error("refresh",e))?;
+            db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,modified_at,state,fingerprint,extension,own_incomplete) SELECT id+?1,?2,CASE WHEN parent_id IS NULL THEN NULL ELSE parent_id+?1 END,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,modified_at,state,fingerprint,extension,own_incomplete FROM nodes WHERE scan_id=?3 AND NOT (path_key >= ?4 AND path_key < ?5)",params![offset,scan,old_scan,old_key,old_key_upper]).map_err(|e|sql_error("refresh",e))?;
             db.execute(
                 "UPDATE nodes SET parent_id=?2 WHERE id=?1",
                 params![staged_root, old_parent.map(|parent| parent + offset)],
             )
             .map_err(|e| sql_error("refresh", e))?;
             db.execute("WITH RECURSIVE tree(id,key,depth) AS (SELECT id,'/',0 FROM nodes WHERE scan_id=?1 AND parent_id IS NULL UNION ALL SELECT n.id,tree.key||n.id||'/',tree.depth+1 FROM nodes n JOIN tree ON n.parent_id=tree.id WHERE n.scan_id=?1) UPDATE nodes SET path_key=(SELECT key FROM tree WHERE tree.id=nodes.id),depth=(SELECT depth FROM tree WHERE tree.id=nodes.id) WHERE scan_id=?1",[scan]).map_err(|e|sql_error("refresh",e))?;
-            db.execute("INSERT INTO issues(scan_id,node_id,category,path_display,code,message) SELECT ?1,i.node_id+?2,i.category,i.path_display,i.code,i.message FROM issues i JOIN nodes n ON n.id=i.node_id WHERE i.scan_id=?3 AND n.path_key NOT LIKE ?4",params![scan,offset,old_scan,format!("{old_key}%")]).map_err(|e|sql_error("refresh",e))?;
+            db.execute("INSERT INTO issues(scan_id,node_id,category,path_display,code,message) SELECT ?1,i.node_id+?2,i.category,i.path_display,i.code,i.message FROM issues i JOIN nodes n ON n.id=i.node_id WHERE i.scan_id=?3 AND NOT (n.path_key >= ?4 AND n.path_key < ?5)",params![scan,offset,old_scan,old_key,old_key_upper]).map_err(|e|sql_error("refresh",e))?;
             db.execute(
                 "UPDATE scans SET root_display=?2,root_native=?3,root_node_id=?4 WHERE id=?1",
                 params![scan, old.root, root_native, new_root],
@@ -1072,20 +1084,31 @@ impl SnifferService {
                 )?,
             }
             let _publication = self.publication.lock().map_err(|e| sql_error("scan", e))?;
-            if !cancel.load(Ordering::Acquire) {
-                self.db
-                    .lock()
-                    .map_err(|e| sql_error("scan", e))?
-                    .execute(
-                        "DELETE FROM pending_directories WHERE scan_id=?1 AND node_id=?2",
-                        params![scan_id, parent_id],
-                    )
-                    .map_err(|e| sql_error("scan", e))?;
-            }
-            self.aggregate_ancestors(scan_id, parent_id)?;
             self.update_job_quiet(scan_id, |s| s.revision += 1);
-            if let Some(snapshot) = self.get(Some(scan_id))? {
-                self.persist_snapshot(&snapshot)?;
+            let snapshot = self.get(Some(scan_id))?;
+            {
+                let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
+                db.execute_batch("BEGIN IMMEDIATE").map_err(|e| sql_error("scan", e))?;
+                let commit_result = (|| -> Result<(), SnifferError> {
+                    if !cancel.load(Ordering::Acquire) {
+                        db.execute(
+                            "DELETE FROM pending_directories WHERE scan_id=?1 AND node_id=?2",
+                            params![scan_id, parent_id],
+                        )
+                        .map_err(|e| sql_error("scan", e))?;
+                    }
+                    Self::aggregate_ancestors_conn(&db, scan_id, parent_id)?;
+                    if let Some(snapshot) = snapshot.as_ref() {
+                        Self::persist_snapshot_conn(&db, snapshot)?;
+                    }
+                    Ok(())
+                })();
+                if commit_result.is_ok() {
+                    db.execute_batch("COMMIT").map_err(|e| sql_error("scan", e))?;
+                } else {
+                    let _ = db.execute_batch("ROLLBACK");
+                }
+                commit_result?;
             }
             self.emit_progress_due(scan_id, app);
         }
@@ -1165,10 +1188,18 @@ impl SnifferService {
         result
     }
 
-    fn aggregate_ancestors(&self, scan: &str, mut node: i64) -> Result<(), SnifferError> {
+    fn aggregate_ancestors(&self, scan: &str, node: i64) -> Result<(), SnifferError> {
         let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
+        Self::aggregate_ancestors_conn(&db, scan, node)
+    }
+
+    fn aggregate_ancestors_conn(
+        db: &Connection,
+        scan: &str,
+        mut node: i64,
+    ) -> Result<(), SnifferError> {
         loop {
-            db.execute("UPDATE nodes AS n SET size=COALESCE((SELECT SUM(c.size) FROM nodes c WHERE c.parent_id=n.id),0),files=COALESCE((SELECT SUM(c.files) FROM nodes c WHERE c.parent_id=n.id),0),folders=COALESCE((SELECT SUM(c.folders+CASE WHEN c.kind='directory' THEN 1 ELSE 0 END) FROM nodes c WHERE c.parent_id=n.id),0),state=CASE WHEN n.own_incomplete=1 OR EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.state='unreadable') THEN 'unreadable' WHEN EXISTS(SELECT 1 FROM pending_directories p WHERE p.scan_id=n.scan_id AND p.node_id=n.id) OR EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.state='scanning') THEN 'scanning' WHEN n.state='partial' OR EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.state='partial') THEN 'partial' ELSE 'complete' END WHERE n.scan_id=?1 AND n.id=?2", params![scan,node]).map_err(|e|sql_error("scan",e))?;
+            db.execute("UPDATE nodes AS n SET size=COALESCE((SELECT SUM(c.size) FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id),0),files=COALESCE((SELECT SUM(c.files) FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id),0),folders=COALESCE((SELECT SUM(c.folders+CASE WHEN c.kind='directory' THEN 1 ELSE 0 END) FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id),0),state=CASE WHEN n.own_incomplete=1 OR EXISTS(SELECT 1 FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id AND c.state='unreadable') THEN 'unreadable' WHEN EXISTS(SELECT 1 FROM pending_directories p WHERE p.scan_id=n.scan_id AND p.node_id=n.id) OR EXISTS(SELECT 1 FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id AND c.state='scanning') THEN 'scanning' WHEN n.state='partial' OR EXISTS(SELECT 1 FROM nodes c WHERE c.scan_id=n.scan_id AND c.parent_id=n.id AND c.state='partial') THEN 'partial' ELSE 'complete' END WHERE n.scan_id=?1 AND n.id=?2", params![scan,node]).map_err(|e|sql_error("scan",e))?;
             let parent: Option<i64> = db
                 .query_row("SELECT parent_id FROM nodes WHERE id=?1", [node], |r| r.get(0))
                 .map_err(|e| sql_error("scan", e))?;
@@ -1448,7 +1479,12 @@ impl SnifferService {
         }
     }
     fn persist_snapshot(&self, s: &ScanSnapshot) -> Result<(), SnifferError> {
-        self.db.lock().map_err(|e|sql_error("scan",e))?.execute("UPDATE scans SET root_node_id=?2,status=?3,revision=?4,files=?5,folders=?6,bytes=?7,issues=?8,coverage=?9,stale=?10,current_directory=?11,finished_at=?12,error=?13,last_accessed=?14 WHERE id=?1",params![s.id,s.root_node_id.as_deref().and_then(|v|v.parse::<i64>().ok()),status_text(&s.status),s.revision as i64,s.files_visited.parse::<i64>().unwrap_or(i64::MAX),s.folders_visited.parse::<i64>().unwrap_or(i64::MAX),s.logical_bytes.parse::<i64>().unwrap_or(i64::MAX),s.issue_count.parse::<i64>().unwrap_or(i64::MAX),s.coverage_complete,s.stale,s.current_directory,s.finished_at,s.error.as_ref().map(|e|e.message.clone()),now_ms()]).map_err(|e|sql_error("scan",e))?;
+        let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
+        Self::persist_snapshot_conn(&db, s)
+    }
+
+    fn persist_snapshot_conn(db: &Connection, s: &ScanSnapshot) -> Result<(), SnifferError> {
+        db.execute("UPDATE scans SET root_node_id=?2,status=?3,revision=?4,files=?5,folders=?6,bytes=?7,issues=?8,coverage=?9,stale=?10,current_directory=?11,finished_at=?12,error=?13,last_accessed=?14 WHERE id=?1",params![s.id,s.root_node_id.as_deref().and_then(|v|v.parse::<i64>().ok()),status_text(&s.status),s.revision as i64,s.files_visited.parse::<i64>().unwrap_or(i64::MAX),s.folders_visited.parse::<i64>().unwrap_or(i64::MAX),s.logical_bytes.parse::<i64>().unwrap_or(i64::MAX),s.issue_count.parse::<i64>().unwrap_or(i64::MAX),s.coverage_complete,s.stale,s.current_directory,s.finished_at,s.error.as_ref().map(|e|e.message.clone()),now_ms()]).map_err(|e|sql_error("scan",e))?;
         Ok(())
     }
 
@@ -1554,8 +1590,9 @@ impl SnifferService {
         let mut conditions = vec!["scan_id=?".to_string(), "id<>?".to_string()];
         let mut values = vec![Value::Text(q.scan_id.clone()), Value::Integer(directory)];
         if q.scope == "subtreeFiles" {
-            conditions.push("kind='file' AND path_key LIKE ?".into());
-            values.push(Value::Text(format!("{dir_key}%")));
+            conditions.push("kind='file' AND path_key >= ? AND path_key < ?".into());
+            values.push(Value::Text(dir_key.clone()));
+            values.push(Value::Text(path_key_upper_bound(&dir_key)));
         } else {
             conditions.push("parent_id=?".into());
             values.push(Value::Integer(directory));

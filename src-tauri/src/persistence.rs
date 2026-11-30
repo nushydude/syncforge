@@ -1080,7 +1080,11 @@ impl Database {
             "UPDATE runs
              SET status = 'interrupted',
                  finished_at = COALESCE(finished_at, CAST(strftime('%s','now') AS INTEGER) * 1000),
-                 summary_json = json_set(summary_json, '$.status', 'interrupted')
+                 summary_json = json_set(
+                     summary_json,
+                     '$.status', 'interrupted',
+                     '$.finishedAt', COALESCE(finished_at, CAST(strftime('%s','now') AS INTEGER) * 1000)
+                 )
              WHERE status = 'running'",
             [],
         )?;
