@@ -51,6 +51,11 @@ Do not launch `src-tauri/target/debug/syncforge.exe` directly; that debug binary
 expects the Vite dev server to already be running and will show a localhost
 connection error by itself.
 
+The **SyncForge (Development)** window uses the separate `com.syncforge.dev`
+profile. On Windows this separates the database and WebView settings from the
+installed app and skips Windows login registration. Set up development Watch or
+scheduled sync pairs explicitly with fixture folders.
+
 | Command                     | Description                                   |
 | --------------------------- | --------------------------------------------- |
 | `pnpm start`                | Run the Tauri desktop app in development mode |

@@ -3,7 +3,8 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$AllWorktrees,
-    [switch]$Apply
+    [switch]$Apply,
+    [string]$Target
 )
 
 Set-StrictMode -Version Latest
@@ -12,6 +13,14 @@ $ErrorActionPreference = 'Stop'
 # Keep this allowlist narrow: no source, dependencies, logs, app data, or global temp folders.
 $generatedPaths = @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite')
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$localTargets = @($generatedPaths | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $repository $_)) })
+$selectedTarget = $Target
+if ($Apply -and ($AllWorktrees -or $Target -notin $localTargets)) {
+    throw 'Apply requires one exact absolute -Target from the current checkout preview. -AllWorktrees is preview only.'
+}
+if ($PSBoundParameters.ContainsKey('Target') -and -not $Apply) {
+    throw '-Target is only used with -Apply.'
+}
 
 function Invoke-RepositoryGit {
     param([string]$Root, [string[]]$Arguments)
@@ -90,7 +99,7 @@ if ($AllWorktrees) {
     if ($roots.Count -eq 0) { throw 'No registered worktrees found.' }
 }
 
-# Validate the complete plan before deleting anything, including across worktrees.
+# Measure the selected target or preview the allowlist.
 $plan = @(foreach ($root in $roots) {
     if (-not (Test-Path -LiteralPath $root)) {
         Write-Host "Skipping missing registered checkout: $root"
@@ -100,6 +109,7 @@ $plan = @(foreach ($root in $roots) {
     if ((Get-CommonGitDirectory $root) -ne $common) { throw "Unrelated checkout: $root" }
     foreach ($relative in $generatedPaths) {
         $target = [IO.Path]::GetFullPath((Join-Path $root $relative))
+        if ($Apply -and $target -ne $selectedTarget) { continue }
         if (-not (Test-Path -LiteralPath $target)) { continue }
         [pscustomobject]@{
             Root = $root
@@ -115,14 +125,24 @@ foreach ($entry in $plan) {
     Write-Host ('{0,8:N2} GiB  {1}' -f ($entry.Bytes / 1GB), $entry.Path)
 }
 $total = ($plan | Measure-Object Bytes -Sum).Sum
-Write-Host ('Eligible generated files: {0:N2} GiB.' -f ($total / 1GB))
+Write-Host ('Files under inspected paths: {0:N2} GiB.' -f ($total / 1GB))
 if (-not $Apply) {
-    Write-Host 'Preview only. Run again with -Apply to remove these caches after stopping builds and tests.'
+    Write-Host 'Preview only. Inspect contents and stop builds and tests before choosing one exact path with -Apply -Target.'
     return
 }
 
 [long]$removed = 0
 foreach ($entry in $plan) {
+    if ($entry.RelativePath -eq 'src-tauri/target') {
+        if (Test-Path -LiteralPath (Join-Path $entry.Path 'release/bundle')) {
+            throw "Release bundle present. Preserve or explicitly retire it before removing: $($entry.Path)"
+        }
+        $startup = Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name SyncForge -ErrorAction SilentlyContinue
+        $targetPrefix = $entry.Path + [IO.Path]::DirectorySeparatorChar
+        if ($startup -and $startup.IndexOf($targetPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "Windows autostart still references this Cargo target: $($entry.Path)"
+        }
+    }
     if ($PSCmdlet.ShouldProcess($entry.Path, 'Remove generated cache')) {
         # Recheck links, containment, and tracked files immediately before each removal.
         $bytes = Get-SafeTargetSize $entry.Root $entry.RelativePath

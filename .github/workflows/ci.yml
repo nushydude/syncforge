@@ -64,6 +64,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Test Windows cleanup boundaries
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\test-cleanup-generated.ps1
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:

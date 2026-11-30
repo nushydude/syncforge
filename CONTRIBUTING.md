@@ -21,24 +21,21 @@ Thank you for your interest in contributing.
 
 ## Cleaning generated files on Windows
 
-Preview regenerable build caches in the current checkout:
+Use `pnpm run clean:preview` for regular closeout. The Windows-only command
+below also measures allowlisted caches across the registered worktrees:
 
 ```powershell
-pnpm run clean:preview
+pnpm run clean:preview:windows -AllWorktrees
 ```
 
-Add `-AllWorktrees` to include every registered Git worktree of this repository,
-including agent checkouts. The script only considers `src-tauri/target`, `dist`,
-`dist-ssr`, and `node_modules/.vite`. It refuses tracked files, non-ignored targets,
-and junctions or symlinks, and validates every candidate before starting removal.
-
-After reviewing the preview, stop development servers, builds, and tests in the
-selected checkouts, then run `pnpm run clean:apply` with the same options. Use
-`-WhatIf` with `clean:apply` for an additional preview. The next build regenerates
-these files and may take longer. The script leaves project sources, Git commits,
-installed dependencies, `.codex` files, logs, application databases, and global
-temporary folders intact. Files created in global temp folders require separate
-inspection because they may belong to active applications or tests.
+For manual cleanup, run from the checkout that owns the output. Confirm the
+builds, tests and development servers are stopped, check the exact directory
+for retained files, and obtain authorization for that path. Git ignore status
+alone cannot tell whether a file was intentionally kept. Run
+`pnpm run clean:apply -Target "<absolute path from preview>" -WhatIf` for a dry
+run, then omit `-WhatIf` to clean that one target. The command refuses a Cargo
+target that contains a release bundle or is referenced by the Windows SyncForge
+autostart entry. The next build regenerates the cache and may take longer.
 
 Run `pnpm run test:cleanup` to check cleanup behavior in disposable Git fixtures.
 
@@ -50,7 +47,26 @@ Before opening a pull request for a broad change, run the same checks as CI:
 pnpm run ci:local
 ```
 
+For a one-off audit or validation checkout, use `pnpm run validate:disposable ci:local`. For a standalone performance check, substitute `perf:small` or `perf:medium` and pass any workload flags after the script name. This starts from a cold Cargo target. Use the regular performance commands for warm-cache comparisons.
+
+`pnpm run clean:preview` reports checkout build output and leftover disposable targets. Each disposable run prints its exact target at launch. A failed or interrupted run can leave its output for investigation. Keep reports and installers outside that target. Before cleaning a retained target, confirm its run has stopped and verify the exact path and contents.
+
 This runs frontend format/lint/test/build and Rust fmt/clippy/test.
+
+## Close out the work
+
+The PR author or task owner handles closeout after merge, release, or abandonment. At PR handoff, name the owner and record anything that must be retained. For local-only work, record the same disposition in the task handoff.
+
+1. Run `pnpm run clean:preview` and match the reported output and worktrees to the task. Stop related processes and preserve any verification evidence or installers outside disposable paths.
+2. For each disposable worktree, verify the exact path, check `git -C "<path>" status --short`, and confirm the PR landed or that the work is intentionally being abandoned. Check for local-only commits. For squash or rebase merges, verify the merged PR directly.
+3. Once authorized, use `git worktree remove "<path>"` without force. Keep dirty, locked, or active worktrees until their owner resolves the blocker. Use `git worktree prune --dry-run --verbose` to inspect stale registrations for paths already gone. Branch deletion is a separate decision.
+4. Record what was removed, what was retained and why, and who owns any remaining action. PR authors can record this in a PR comment after merge. Local-only tasks can record it in the handoff.
+
+If Windows leaves a directory behind after `git worktree remove`, check whether
+Git already unregistered it. Inspect the exact remaining directory before
+moving it to the Recycle Bin. Run the prune dry run separately.
+
+GitHub Actions checks the code and build. The task owner verifies cleanup on the machine that created the artifacts and worktrees.
 
 ## Releasing a new version
 

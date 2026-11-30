@@ -38,14 +38,32 @@ fn minimize_to_tray(window: &Window) {
     }
 }
 
+fn configure_profile(config: &mut tauri::Config, development: bool) {
+    if development {
+        // The identifier selects both app data and the default Windows WebView profile.
+        config.identifier = "com.syncforge.dev".into();
+        for window in &mut config.app.windows {
+            window.title.push_str(" (Development)");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let development = tauri::is_dev();
+    let mut context = tauri::generate_context!();
+    configure_profile(context.config_mut(), development);
+
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::Builder::new().build())
-        .setup(|app| {
+        .plugin(tauri_plugin_notification::init());
+    if !development {
+        builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+    }
+
+    builder
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -95,7 +113,7 @@ pub fn run() {
             refresh_schedule_service(app.handle(), &app_state)?;
 
             #[cfg(desktop)]
-            {
+            if !development {
                 use tauri_plugin_autostart::ManagerExt;
                 let _ = app.handle().autolaunch().enable();
             }
@@ -157,6 +175,26 @@ pub fn run() {
             commands::sniffer::execute_sniffer_action,
             commands::sniffer::show_sniffer_item_properties,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn development_uses_a_separate_profile_and_visible_title() {
+        let mut config: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config.identifier, "com.syncforge.app");
+        let installed = config.clone();
+        configure_profile(&mut config, false);
+        assert_eq!(config, installed);
+
+        configure_profile(&mut config, true);
+        assert_eq!(config.identifier, "com.syncforge.dev");
+        assert_eq!(config.app.windows[0].label, installed.app.windows[0].label);
+        assert_eq!(config.app.windows[0].title, "SyncForge (Development)");
+    }
 }
