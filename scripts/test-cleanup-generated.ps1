@@ -75,13 +75,14 @@ try {
     $null = Invoke-Cleanup $root
     Assert-True (Test-Path -LiteralPath (Join-Path $root 'src-tauri/target/nested/cache.bin')) 'Default preview deleted files.'
     $cases++
-    $null = Invoke-Cleanup $root @('-Apply', '-WhatIf')
+    $dist = Join-Path $root 'dist'
+    $null = Invoke-Cleanup $root @('-Apply', '-Target', $dist, '-WhatIf')
     Assert-True (Test-Path -LiteralPath (Join-Path $root 'dist/nested/cache.bin')) 'WhatIf deleted files.'
     $cases++
-    $null = Invoke-Cleanup $root @('-Apply')
-    foreach ($path in @('src-tauri/target', 'dist', 'dist-ssr', 'node_modules/.vite')) {
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $path))) "Cache not removed: $path"
-    }
+    Write-FixtureFile (Join-Path $root 'dist-ssr/operator-notes.txt') 'retain intentionally'
+    $null = Invoke-Cleanup $root @('-Apply', '-Target', $dist)
+    Assert-True (-not (Test-Path -LiteralPath $dist)) 'Selected cache was not removed.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'dist-ssr/operator-notes.txt')) 'An unselected ignored file was removed.'
     foreach ($path in @('src/keep.txt', 'src/uncommitted.txt', 'logs/test.log', '.codex/notes.txt', 'node_modules/library/index.js', '.git')) {
         Assert-True (Test-Path -LiteralPath (Join-Path $root $path)) "Protected file removed: $path"
     }
@@ -99,20 +100,32 @@ try {
     Assert-True ($preview.Contains($linked)) 'Registered linked worktree omitted from preview.'
     Assert-True (Test-Path -LiteralPath (Join-Path $linked 'src-tauri/target')) 'All-worktree preview deleted files.'
     $cases++
-    $null = Invoke-Cleanup $root @('-Apply')
+    $failure = Invoke-Cleanup $root @('-Apply') 1
+    Assert-True ($failure.Contains('one exact absolute -Target')) 'Implicit cleanup was not rejected.'
     Assert-True (Test-Path -LiteralPath (Join-Path $linked 'src-tauri/target')) 'Local cleanup touched another worktree.'
     $cases++
-    Add-Caches $root
-    $null = Invoke-Cleanup $root @('-Apply', '-AllWorktrees')
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $linked 'src-tauri/target'))) 'Linked worktree cache remained.'
+    $failure = Invoke-Cleanup $root @('-Apply', '-AllWorktrees', '-Target', $dist) 1
+    Assert-True ($failure.Contains('-AllWorktrees is preview only')) 'Bulk apply was not rejected.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $linked 'src-tauri/target')) 'Linked worktree cache was removed.'
     Assert-True (((Invoke-FixtureGit $linked @('status', '--porcelain')) -join "`n") -eq $linkedBefore) 'Linked checkout changes were touched.'
+    $cases++
+
+    $failure = Invoke-Cleanup $root @('-Apply', '-Target', (Join-Path $linked 'src-tauri/target')) 1
+    Assert-True ($failure.Contains('one exact absolute -Target')) 'Target outside the current checkout was not rejected.'
+    $cases++
+
+    $installer = Join-Path $root 'src-tauri/target/release/bundle/msi/example.msi'
+    Write-FixtureFile $installer
+    $failure = Invoke-Cleanup $root @('-Apply', '-Target', (Join-Path $root 'src-tauri/target')) 1
+    Assert-True ($failure.Contains('Release bundle present')) 'Release bundle was not protected.'
+    Assert-True (Test-Path -LiteralPath $installer) 'Installer was removed.'
     $cases++
 
     $tracked = New-FixtureRepository 'tracked-output'
     Add-Caches $tracked
     $null = Invoke-FixtureGit $tracked @('add', '-f', 'dist/nested/cache.bin')
     $null = Invoke-FixtureGit $tracked @('commit', '-qm', 'Track an output deliberately')
-    $failure = Invoke-Cleanup $tracked @('-Apply') 1
+    $failure = Invoke-Cleanup $tracked @('-Apply', '-Target', (Join-Path $tracked 'dist')) 1
     Assert-True ($failure.Contains('Refusing tracked files')) 'Tracked output was not rejected.'
     Assert-True (Test-Path -LiteralPath (Join-Path $tracked 'src-tauri/target')) 'Deletion began before the full plan was checked.'
     $cases++
@@ -120,7 +133,7 @@ try {
     $unignored = New-FixtureRepository 'unignored-output' "src-tauri/target/`n"
     Write-FixtureFile (Join-Path $unignored 'src-tauri/target/cache.bin')
     Write-FixtureFile (Join-Path $unignored 'dist/user.txt') 'user data'
-    $failure = Invoke-Cleanup $unignored @('-Apply') 1
+    $failure = Invoke-Cleanup $unignored @('-Apply', '-Target', (Join-Path $unignored 'dist')) 1
     Assert-True ($failure.Contains('Target must be ignored')) 'Non-ignored output was not rejected.'
     Assert-True (Test-Path -LiteralPath (Join-Path $unignored 'src-tauri/target')) 'Partial deletion occurred on invalid plan.'
     $cases++
@@ -143,7 +156,7 @@ try {
         $null = New-Item -ItemType Directory -Path (Split-Path $junction -Parent) -Force
         $null = New-Item -ItemType Junction -Path $junction -Target $external
         $junctions.Add($junction)
-        $failure = Invoke-Cleanup $linkedRoot @('-Apply') 1
+        $failure = Invoke-Cleanup $linkedRoot @('-Apply', '-Target', (Join-Path $linkedRoot 'src-tauri/target')) 1
         Assert-True ($failure.Contains('Refusing linked')) "Junction not rejected: $kind"
         Assert-True ((Get-Content -LiteralPath (Join-Path $external 'keep.txt') -Raw) -eq 'external data') 'External data changed.'
         $cases++

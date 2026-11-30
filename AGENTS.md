@@ -11,11 +11,8 @@ These instructions apply to any agent working in this repository. More specific 
 
 ## Validation
 
-- After a completed test or validation task in a disposable worktree, inspect
-  generated caches with `pnpm run clean:preview` and remove them with
-  `pnpm run clean:apply` once no build, test, or development server uses that
-  checkout. Keep cleanup scoped to that checkout; use `-AllWorktrees` only when
-  the user requests repository-wide cleanup and other checkout jobs are stopped.
+- Keep manual cleanup scoped to an explicitly approved absolute path in the
+  current checkout. On Windows, `-AllWorktrees` is available for preview only.
 - Do not delete whole worktrees, commits, `.codex` files, application data, or
   unrelated global temporary folders as part of cache cleanup.
 
@@ -26,6 +23,12 @@ pnpm run ci:local
 ```
 
 Report any checks that could not run and why. Do not describe a check as passing without running it or having direct CI evidence.
+
+Use `pnpm run validate:disposable ci:local` for one-off release and audit validation. Use the same wrapper with `perf:small` or `perf:medium` when a performance check needs its own Cargo target. Keep using the normal commands for day-to-day development and warm-cache measurements.
+
+Run `pnpm run clean:preview` at handoff and record what was removed or retained. The wrapper clears its own Cargo target on success and reports the path on failure. Keep source, installers and verification evidence outside disposable targets.
+
+Cleanup is a required closeout step after merge, release, or abandonment of a disposable task. The owner must record a disposition for each worktree and build directory created for the task. Retire worktrees using the [closeout checklist](CONTRIBUTING.md#close-out-the-work) after verifying their status and obtaining authorization for the exact paths. If closeout depends on a pending merge or authorization, record who owns it and what needs to happen in the handoff.
 
 ## Git and PR workflow
 

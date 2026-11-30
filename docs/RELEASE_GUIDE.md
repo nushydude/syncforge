@@ -31,7 +31,7 @@ Then run formatting and build checks. Do not tag until the version is consistent
 Run the complete local quality gate:
 
 ```powershell
-pnpm run ci:local
+pnpm run validate:disposable ci:local
 ```
 
 Also run the production build if it was not already included by the quality gate:
@@ -111,7 +111,7 @@ After the workflow completes:
 
 1. Confirm the run passed.
 2. Open `app-v<version>` and verify it is the expected draft release.
-3. Confirm both Windows installer assets are present and downloadable.
+3. Confirm both Windows installer assets are present and downloadable. Verify the downloaded files against the published digests when available.
 4. Review the rendered notes, version, tag, and links.
 5. Publish the release only after those checks pass:
 
@@ -120,3 +120,9 @@ After the workflow completes:
    ```
 
 6. Report the release URL, installer links, workflow result, and any signing limitations.
+
+## 7. Close out local build output
+
+1. Record verified installer names, release URLs and checksum results when digests are available. Keep local installers or supporting evidence needed for verification in a named location outside Cargo targets.
+2. Run `pnpm run clean:preview`. The disposable quality gate clears its Cargo output after success. If it fails or is interrupted, use the target path printed at launch to locate the retained output. After confirming the run is idle and the exact target contains only generated output, clear it with `cargo clean --manifest-path src-tauri/Cargo.toml --target-dir "<printed target path>"`.
+3. Record what was cleared and where retained evidence lives. Use the [closeout checklist](../CONTRIBUTING.md#close-out-the-work) for any release worktrees.
