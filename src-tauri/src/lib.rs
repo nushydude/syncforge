@@ -8,6 +8,7 @@ mod models;
 mod notifications;
 mod path_normalization;
 mod persistence;
+mod profile_ownership;
 mod progress;
 mod run_coordinator;
 mod scanner;
@@ -54,7 +55,9 @@ pub fn run() {
     let mut context = tauri::generate_context!();
     configure_profile(context.config_mut(), development);
 
+    let admission_failure = Arc::new(std::sync::Mutex::new(None));
     let mut builder = tauri::Builder::default()
+        .plugin(profile_ownership::plugin(admission_failure.clone()))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init());
@@ -62,12 +65,9 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
     }
 
-    builder
+    let result = builder
         .setup(move |app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let data_dir = app.state::<profile_ownership::AdmittedProfile>().0.clone();
             let app_state = Arc::new(
                 AppState::new(data_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
             );
@@ -175,8 +175,17 @@ pub fn run() {
             commands::sniffer::execute_sniffer_action,
             commands::sniffer::show_sniffer_item_properties,
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .run(context);
+    if let Err(error) = result {
+        if let Some(failure) = admission_failure.lock().expect("admission failure lock").take() {
+            profile_ownership::report_failure(&failure, development);
+            if matches!(failure, profile_ownership::AdmissionFailure::Io { .. }) {
+                std::process::exit(1);
+            }
+        } else {
+            panic!("error while running tauri application: {error}");
+        }
+    }
 }
 
 #[cfg(test)]
