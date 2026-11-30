@@ -1,5 +1,7 @@
 # SyncForge performance and scalability audit
 
+> Historical audit of version 0.5.0. See the [performance harness](performance-baseline.md) for current measurements and budgets.
+
 **Audit date:** 2026-08-02  
 **Audited version:** 0.5.0  
 **Scope:** Tauri/Rust sync engine, scanning/diffing, SQLite persistence, watch and schedule services, duplicate finder, folder sniffer, Tauri IPC, React state/rendering, production bundle, and automated tests.  

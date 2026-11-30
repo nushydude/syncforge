@@ -1,5 +1,7 @@
 # S16 — Per-pair concurrency and watch suppression
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P1)
 
 Global single-run lock blocks all pairs; watch retriggers sync after own writes.

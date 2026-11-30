@@ -1,6 +1,6 @@
 # Run report access and action filters
 
-Agreed 22 November 2026.
+> Historical plan agreed 22 November 2026. The changes landed in `587ebcb` before the 0.11.0 release. See the [user guide](../USER_GUIDE.md#review-and-recover) for the current report and export behavior.
 
 ```text
 Completed with errors           [View run report] [Dismiss]

@@ -1,6 +1,6 @@
 # Agent-instructions audit
 
-Audited on 2026-08-02.
+> Historical audit from 2026-08-02. Current requirements live in [AGENTS.md](../AGENTS.md), [Contributing](../CONTRIBUTING.md), and the [release guide](RELEASE_GUIDE.md).
 
 ## Findings addressed
 

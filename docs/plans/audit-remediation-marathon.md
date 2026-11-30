@@ -1,6 +1,8 @@
 # SyncForge audit remediation marathon
 
-Agreed 25 November 2026. Execute on the single local branch `codex/audit-remediation-marathon` from `587ebcb9c51fe678ceb9c2e3918c032273089649`.
+> Historical plan agreed 25 November 2026. The branch was merged in `fc115f1` before the 0.12.0 release. Use [Architecture](../ARCHITECTURE.md) for the current implementation.
+
+The work began on `codex/audit-remediation-marathon` from `587ebcb9c51fe678ceb9c2e3918c032273089649`. The sections below preserve the agreed execution and acceptance criteria.
 
 The [approved audit](../code-audit-2026-11-25.md) supplies the evidence and detailed acceptance criteria for all 15 findings. Follow [repository instructions](../../AGENTS.md) and recheck the relevant findings against the current source before each batch. Keep any newly discovered, unrelated audit work outside this branch's scope. Use synthetic fixtures for filesystem tests. The branch is local and has no push, PR, or release step.
 

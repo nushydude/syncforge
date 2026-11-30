@@ -1,5 +1,7 @@
 # S12 — Scan integrity and destructive-mode guards
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P0/P1)
 
 Skipped paths during walk are silent; Echo/Synchronize can treat unreadable files as deleted.

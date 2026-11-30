@@ -1,5 +1,7 @@
 # S11 — Precise change detection (mtime + optional hash)
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P0/P1)
 
 `entries_differ` uses second-granularity mtime only; same-size edits within one second are missed.

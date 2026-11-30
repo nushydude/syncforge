@@ -1,5 +1,7 @@
 # S02 — Domain models and persistence
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Define core Rust types and SQLite persistence for folder pairs, snapshots, runs, and run items.

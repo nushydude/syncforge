@@ -1,5 +1,7 @@
 # S09 — History and export
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 View past sync runs and export reports.

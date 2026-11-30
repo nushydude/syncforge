@@ -1,5 +1,7 @@
 # S15 — Lean persistence (snapshot pruning + SQLite WAL)
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P1/P2)
 
 Every run inserts a full snapshot row; DB grows unbounded. No WAL/busy_timeout.

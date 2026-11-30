@@ -1,8 +1,6 @@
 # Folder Sniffer: storage explorer specification
 
-Status: proposed implementation specification. No application changes are implemented by this document.
-
-Date: 2026-09-05. Baseline: repository version 0.8.0.
+> Historical design proposal from 2026-09-05, based on version 0.8.0. It predates the indexed Folder Sniffer implementation. See the [user guide](USER_GUIDE.md#explore-storage-with-folder-sniffer) and [architecture](ARCHITECTURE.md#data-retention-and-identity) for shipped behavior, including Windows rename support and removal through Explorer. Proposed contracts, feature phases, and targets below are preserved for design context.
 
 ## 1. Objective and release scope
 

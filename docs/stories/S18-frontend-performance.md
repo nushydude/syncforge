@@ -1,5 +1,7 @@
 # S18 — Frontend performance (selectors, virtualization)
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P2 frontend)
 
 Full-store subscriptions and unbounded preview/history tables.

@@ -1,5 +1,7 @@
 # S06 — Conflict resolution
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Detect conflicts using last-sync snapshots and resolve per policy.

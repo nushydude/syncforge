@@ -1,5 +1,7 @@
 # S04 — Scan, diff, and preview
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Scan both sides of a pair, diff against last snapshot, and show a preview table of planned actions.

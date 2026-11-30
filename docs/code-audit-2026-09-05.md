@@ -1,5 +1,7 @@
 # Code audit — 2026-09-05
 
+> Historical review and implementation evidence from 5 September 2026. Use [Architecture](ARCHITECTURE.md) for current behavior.
+
 This pass inspected preview paging, Folder Sniffer, duplicate scan UI and job delivery, history storage/paging, scan integrity checks, progress coalescing, and work coordination. It is a focused static review with regression tests, not an exhaustive security review or a large-drive benchmark.
 
 ## Implemented
