@@ -170,9 +170,9 @@ for ($iter = 1; $iter -le $maxIter; $iter++) {
 
 ## Reviewer feedback (iteration $iter)
 
-$tail
+Evaluate the feedback against the story, repository rules, and source. Fix supported issues and briefly explain any you reject.
 
-Address every issue above before marking IMPLEMENT_STATUS: DONE.
+$tail
 "@
     Write-Host "[$StoryId] Changes requested. Re-running implementer ..."
 }

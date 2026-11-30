@@ -1,55 +1,34 @@
-# Agent instructions for SyncForge
+# SyncForge agent instructions
 
-These instructions apply to any agent working in this repository. More specific instructions in a subdirectory may add constraints, but must not weaken these rules.
+Apply throughout the repository. Follow stricter nested instructions.
 
-## Project safety
+## Implement
 
-- SyncForge copies, deletes, and moves real user files. Treat filesystem operations as high risk.
-- Do not delete, overwrite, reset, or force-push user work unless the user explicitly authorizes it and the exact target is verified first.
-- Preserve unrelated working-tree changes. Before editing, inspect `git status` and avoid overlapping changes when possible.
-- Keep changes scoped to the requested task. Do not silently mix feature work, release work, and cleanup work.
+- Run `git status --short --branch` before editing. Preserve unrelated changes. Keep feature, release, and cleanup work separate.
+- Trace acceptance criteria to entry points and tests. Search narrowly, batch independent reads, and reuse evidence for unchanged code.
+- Make the smallest complete change using existing APIs and patterns. Preserve supported inputs and legacy data. Handle partial failure, cancellation, retries, and concurrency where relevant.
+- SyncForge mutates real files. Verify path identity and scope before mutation, refuse ambiguous targets, and use disposable test fixtures. Omit secrets and unrelated private paths from prompts, logs, and fixtures.
+- Bound memory, I/O, and payloads on affected hot paths. Measure claimed speedups using comparable workloads, build, and cache conditions. See the [performance harness](docs/performance-baseline.md).
 
-## Validation
+## Verify and report
 
-- Keep manual cleanup scoped to an explicitly approved absolute path in the
-  current checkout. On Windows, `-AllWorktrees` is available for preview only.
-- Do not delete whole worktrees, commits, `.codex` files, application data, or
-  unrelated global temporary folders as part of cache cleanup.
+- Iterate with targeted checks and repeatable fixtures for success and failure paths. Run `pnpm run ci:local` before handing off a broad change or opening a PR. See [quality gates](CONTRIBUTING.md#quality-gates).
+- Use `pnpm run validate:disposable ci:local` for one-off release and audit checks. Substitute `perf:small` or `perf:medium` for isolated performance checks. Use normal commands for development and warm-cache measurements.
+- Report outcomes, actual checks or direct CI evidence for the candidate, blockers, and cleanup. Name unavailable checks and why. Summarize the location and cause of failures.
 
-For code changes, run the narrowest relevant checks while iterating. Before handing off a broad change or opening a PR, run:
+## Git and releases
 
-```powershell
-pnpm run ci:local
-```
+- Use a focused `codex/` or `story/` branch for feature work. Stage task files explicitly. Write focused commits that explain the change.
+- Deleting, overwriting, resetting, or force-pushing user work requires explicit authorization and verification of the exact target.
+- Push or open a PR only when requested or explicitly in scope. First verify branch, upstream, diff, and worktree. After pushing, inspect PR checks and address failures before handoff.
+- Follow the [release guide](docs/RELEASE_GUIDE.md). Review the previous two releases and compare the previous source tag to the release commit. Align all four version sources and pass quality gates and the native build before tagging. Verify the draft, installers, available digests, and structured notes before publishing.
 
-Report any checks that could not run and why. Do not describe a check as passing without running it or having direct CI evidence.
+## Close out
 
-Use `pnpm run validate:disposable ci:local` for one-off release and audit validation. Use the same wrapper with `perf:small` or `perf:medium` when a performance check needs its own Cargo target. Keep using the normal commands for day-to-day development and warm-cache measurements.
+- Run `pnpm run clean:preview` at handoff. Record removals and retentions. Disposable validation clears its target on success and reports the path on failure. Keep source, installers, and evidence outside disposable targets.
+- Manual cache cleanup requires authorization for one exact absolute path in the current checkout. `-AllWorktrees` is preview only. Exclude worktrees, commits, `.codex` files, app data, and unrelated global temporary folders from cache cleanup.
+- After merge, release, or abandonment, the owner records each task-created worktree and build directory's disposition. Follow the [closeout checklist](CONTRIBUTING.md#close-out-the-work) and obtain exact-path authorization before retiring worktrees. Name the owner and pending action if closeout must wait.
 
-Run `pnpm run clean:preview` at handoff and record what was removed or retained. The wrapper clears its own Cargo target on success and reports the path on failure. Keep source, installers and verification evidence outside disposable targets.
+## Optional story runner
 
-Cleanup is a required closeout step after merge, release, or abandonment of a disposable task. The owner must record a disposition for each worktree and build directory created for the task. Retire worktrees using the [closeout checklist](CONTRIBUTING.md#close-out-the-work) after verifying their status and obtaining authorization for the exact paths. If closeout depends on a pending merge or authorization, record who owns it and what needs to happen in the handoff.
-
-## Git and PR workflow
-
-- Use a focused `codex/` or `story/` branch; do not work directly on `main` for feature changes.
-- Make focused commits with messages that explain the change.
-- Do not push or create a PR unless the user asks for publishing or the task explicitly includes it.
-- Before publishing, verify the branch, upstream, diff, and working-tree state.
-- After pushing, inspect the PR checks and address failures before declaring the work complete.
-
-## Releases
-
-Follow [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md) exactly. In particular:
-
-1. Inspect the previous two GitHub releases before drafting notes.
-2. Compare the release range from the previous tag to the release commit.
-3. Keep `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json` on the same version.
-4. Run the quality gates and production build before tagging.
-5. Verify the generated draft release, installer assets, checksums when available, and final notes before publishing.
-
-Never publish a release with a one-line placeholder body when earlier releases use structured notes.
-
-## Agentic orchestration
-
-The scripts under `orchestrator/` are an optional local story workflow. Read `orchestrator/README.md` and the relevant prompt before using them. The orchestrator is local-only by design; it does not replace the PR, CI, or release workflow described above.
+Before using the local story runner, read its [guide](orchestrator/README.md) and role prompt. Repository PR, CI, and release rules still apply.
