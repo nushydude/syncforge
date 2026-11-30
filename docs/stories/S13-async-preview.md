@@ -1,5 +1,7 @@
 # S13 — Non-blocking preview (spawn_blocking + short DB lock)
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P1)
 
 `preview_pair` runs two full tree walks on the Tauri command thread and holds the DB mutex during scans.

@@ -1,5 +1,7 @@
 # S01 — Project scaffold
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Bootstrap SyncForge as a Tauri 2 desktop app with React 18, TypeScript, Vite, pnpm, Vitest, ESLint, and Prettier. The app should compile and show a minimal shell window.

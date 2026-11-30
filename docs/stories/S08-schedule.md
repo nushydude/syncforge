@@ -1,5 +1,7 @@
 # S08 — Scheduling and notifications
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Cron-based scheduled sync per pair with autostart and desktop notifications.

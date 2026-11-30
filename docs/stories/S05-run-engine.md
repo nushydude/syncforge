@@ -1,5 +1,7 @@
 # S05 — Sync run engine
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Execute a sync plan with progress events, safe copies, Recycle Bin deletes, and optional hash verification.

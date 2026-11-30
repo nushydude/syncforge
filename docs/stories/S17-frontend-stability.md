@@ -1,5 +1,7 @@
 # S17 — Frontend stability (preview, progress, history races)
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P0/P1 frontend)
 
 Stale preview, background progress hijacking UI, history race, cancel UX.

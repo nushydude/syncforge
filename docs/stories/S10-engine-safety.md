@@ -1,5 +1,7 @@
 # S10 — Engine safety: cancel, snapshot truth, stop-on-error
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P0)
 
 Real-user data requires that interrupted or partial syncs never leave the DB snapshot out of sync with disk.

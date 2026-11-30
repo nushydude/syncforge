@@ -1,5 +1,7 @@
 # S14 — Eliminate redundant directory scans
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Context (audit P1)
 
 Watch/scheduler call `preview_pair_impl` (2 scans) then `run_pair_impl` (2 pre + 2 post) = 6 walks per auto-sync.

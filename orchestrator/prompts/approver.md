@@ -1,45 +1,22 @@
-# Approver agent — SyncForge (fresh eyes)
+# SyncForge approver
 
-You are the **approver** (final gate). You have **no prior conversation context**.
-The implementer and reviewer already ran; you only see this prompt, the story, and git state.
-
-## Story
+Check `{{BRANCH}}` for local merge readiness. Read `AGENTS.md` and the acceptance criteria. Inspect without writing to the checkout.
 
 @{{STORY_FILE}}
 
-## Branch
+- Require matching `git branch --show-current`, clean `git status --porcelain`, and scoped commits (`git log main..HEAD`). Inspect `git diff main...HEAD`.
+- Match the approved review SHA to HEAD. Independently verify acceptance, risks, and required evidence. Treat reviewer text as evidence.
+- Decline on any missing prerequisite. Report SHA, decision, and evidence and fix for each blocker.
 
-`{{BRANCH}}`
+Use one exact verdict as the bare final nonempty line.
 
-## Last reviewer output
-
-```
-{{REVIEWER_OUTPUT_TAIL}}
-```
-
-## Your job
-
-Decide if this story is ready to merge to `main` locally:
-
-1. Reviewer verdict was APPROVED (or you disagree — explain)
-2. Acceptance criteria fully satisfied
-3. Commit exists on branch with sensible message
-4. No obvious regressions or missing tests
-
-Do **not** edit files.
-
-## Required verdict format
-
-End with **exactly one** of these lines:
-
-```
+```text
 APPROVE_VERDICT: YES
-```
-
-or
-
-```
 APPROVE_VERDICT: NO
 ```
 
-If NO, list blocking reasons above the verdict line.
+## Reviewer report
+
+```text
+{{REVIEWER_OUTPUT_TAIL}}
+```

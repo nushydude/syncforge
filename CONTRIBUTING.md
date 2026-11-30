@@ -4,20 +4,9 @@ Thank you for your interest in contributing.
 
 ## Development setup
 
-1. Install [Node.js](https://nodejs.org/) (LTS), [pnpm](https://pnpm.io/), and [Rust](https://www.rust-lang.org/tools/install).
-2. Clone the repository and install dependencies:
+Follow the [Windows setup in the README](README.md#develop-on-windows). The [architecture guide](docs/ARCHITECTURE.md) maps the UI, native commands, services, and storage.
 
-   ```bash
-   git clone https://github.com/nushydude/syncforge.git
-   cd syncforge
-   pnpm install
-   ```
-
-3. Run the app in development mode:
-
-   ```bash
-   pnpm tauri dev
-   ```
+Run `git status --short --branch` before editing. Use a focused `codex/` or `story/` branch, preserve unrelated work, and use disposable fixture folders when testing file operations. The development profile isolates app settings and metadata. Sync operations still act on the folder paths you enter. See [AGENTS.md](AGENTS.md) for the repository's safety and Git rules.
 
 ## Cleaning generated files on Windows
 
@@ -41,17 +30,24 @@ Run `pnpm run test:cleanup` to check cleanup behavior in disposable Git fixtures
 
 ## Quality gates
 
-Before opening a pull request for a broad change, run the same checks as CI:
+Run the narrowest checks for the area you are changing. Before handing off a broad change or opening a pull request, run the local frontend and Rust gates.
 
-```bash
+```powershell
 pnpm run ci:local
 ```
 
-For a one-off audit or validation checkout, use `pnpm run validate:disposable ci:local`. For a standalone performance check, substitute `perf:small` or `perf:medium` and pass any workload flags after the script name. This starts from a cold Cargo target. Use the regular performance commands for warm-cache comparisons.
+| Command                                    | Coverage                                                                                         |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `pnpm run ci:frontend`                     | Version consistency, Prettier, ESLint, Vitest, build-output script tests, and frontend build.    |
+| `pnpm run ci:rust`                         | Rust formatting, Clippy with warnings denied, and Rust tests.                                    |
+| `pnpm run test:cleanup`                    | Windows cleanup behavior in disposable Git fixtures.                                             |
+| `pnpm run perf:small -- --enforce-budgets` | Small production sync workload and counter checks. Substitute `perf:medium` for the medium case. |
+
+The [hosted workflow](.github/workflows/ci.yml) runs the frontend on Linux, Rust on Linux and Windows, cleanup fixtures on Windows, and both performance cases on Linux. Record checks you ran and any that were unavailable. For changes that affect Explorer, the tray, or filesystem behavior, exercise the Windows app with fixture data and record the scenario and result.
+
+For one-off release or audit validation, use `pnpm run validate:disposable ci:local`. For an isolated performance check, use `pnpm run validate:disposable perf:small -- --enforce-budgets` or substitute `perf:medium`. Each starts from a new Cargo target. Use the regular performance commands for warm-cache comparisons.
 
 `pnpm run clean:preview` reports checkout build output and leftover disposable targets. Each disposable run prints its exact target at launch. A failed or interrupted run can leave its output for investigation. Keep reports and installers outside that target. Before cleaning a retained target, confirm its run has stopped and verify the exact path and contents.
-
-This runs frontend format/lint/test/build and Rust fmt/clippy/test.
 
 ## Close out the work
 
@@ -70,33 +66,4 @@ GitHub Actions checks the code and build. The task owner verifies cleanup on the
 
 ## Releasing a new version
 
-SyncForge uses GitHub Actions to build and publish Windows installers (mirroring [LightFrame](https://github.com/nushydude/lightframe)).
-
-Follow the detailed, deterministic [release guide](docs/RELEASE_GUIDE.md), including the version consistency, release-note, validation, and asset verification checklists below.
-
-1. **Bump version numbers** on a branch — keep all four sources in sync (e.g. `0.1.0` → `0.2.0`):
-   - `package.json`
-   - `src-tauri/Cargo.toml`
-   - `src-tauri/Cargo.lock` (`syncforge` package entry)
-   - `src-tauri/tauri.conf.json`
-2. **Merge to `main`** via pull request.
-3. **Tag and push** to trigger the release workflow:
-
-   ```bash
-   git pull origin main
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-
-4. **Publish the draft release**: The workflow builds `.msi` and `.exe` installers and attaches them to a **draft** GitHub release (`app-v<version>`). Edit the release notes on GitHub, then publish:
-   - In the browser: **Releases** → open the draft → **Publish release**
-   - Or via CLI: `gh release edit app-v0.2.0 --draft=false`
-
-### Signing secrets (optional)
-
-For update artifacts and signed installers, configure these repository secrets (same as LightFrame):
-
-- `TAURI_SIGNING_PRIVATE_KEY`
-- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-
-Without them, release builds still run; signing-dependent features are skipped.
+Use the [release guide](docs/RELEASE_GUIDE.md) for the version-bump PR, validation, tags, release notes, installer verification, and publication.

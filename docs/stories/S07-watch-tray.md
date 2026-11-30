@@ -1,5 +1,7 @@
 # S07 — Real-time watch and system tray
 
+> Historical story. See [Architecture](../ARCHITECTURE.md) for current behavior and source locations.
+
 ## Goal
 
 Watch folder pairs for changes and auto-sync; app minimizes to tray.
