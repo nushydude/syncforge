@@ -37,6 +37,7 @@ function New-FixtureRepository {
     $null = New-Item -ItemType Directory -Path (Join-Path $root 'scripts') -Force
     Copy-Item -LiteralPath $source -Destination (Join-Path $root 'scripts/cleanup-generated.ps1')
     $null = Invoke-FixtureGit $root @('init', '-q')
+    $null = Invoke-FixtureGit $root @('config', 'core.autocrlf', 'false')
     $null = Invoke-FixtureGit $root @('config', 'user.email', 'cleanup-test@example.invalid')
     $null = Invoke-FixtureGit $root @('config', 'user.name', 'Cleanup fixture')
     $null = Invoke-FixtureGit $root @('add', '.')
