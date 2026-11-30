@@ -175,3 +175,5 @@ try {
         Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
     }
 }
+
+exit 0
