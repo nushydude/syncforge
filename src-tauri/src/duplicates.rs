@@ -186,6 +186,8 @@ pub struct DuplicateGroupSummary {
     pub file_count: u64,
     pub potential_savings_bytes: u64,
     pub first_size: u64,
+    #[serde(default)]
+    pub sample_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,7 +648,7 @@ pub fn find_duplicates(
         mode,
         &cancel,
         &mut |_, _| {},
-        &mut |_, _, _| {},
+        &mut |_, _, _, _| {},
         &mut |_, _, _, _| {},
     )
 }
@@ -656,7 +658,7 @@ pub(crate) fn find_duplicates_with_progress(
     mode: DuplicateMatchMode,
     cancel: &AtomicBool,
     on_file: &mut dyn FnMut(&CandidateFile, u64),
-    on_phase: &mut dyn FnMut(DuplicateScanPhase, Option<u64>, Option<u64>),
+    on_phase: &mut dyn FnMut(DuplicateScanPhase, Option<u64>, Option<u64>, Option<u64>),
     on_hash_progress: &mut dyn FnMut(&CandidateFile, u64, u64, bool),
 ) -> Result<DuplicateScanResult, String> {
     let root = root.canonicalize().map_err(|error| format!("could not open folder: {error}"))?;
@@ -670,21 +672,34 @@ pub(crate) fn find_duplicates_with_progress(
         return Err("cancelled".into());
     }
     let scanned_files = files.len() as u32;
-    let hash_total = if mode == DuplicateMatchMode::Hash {
+    let (hash_total_files, hash_total_bytes) = if mode == DuplicateMatchMode::Hash {
         let mut sizes: HashMap<u64, (u64, u64)> = HashMap::new();
         for file in &files {
             let entry = sizes.entry(file.size).or_default();
             entry.0 += 1;
             entry.1 += file.size;
         }
-        Some(sizes.into_values().filter_map(|(count, bytes)| (count >= 2).then_some(bytes)).sum())
+        let mut candidate_files = 0u64;
+        let mut candidate_bytes = 0u64;
+        for (count, bytes) in sizes.into_values() {
+            if count >= 2 {
+                candidate_files += count;
+                candidate_bytes += bytes;
+            }
+        }
+        (Some(candidate_files), Some(candidate_bytes))
     } else {
-        None
+        (None, None)
     };
     if mode == DuplicateMatchMode::Hash {
-        on_phase(DuplicateScanPhase::Hashing, Some(files.len() as u64), hash_total);
+        on_phase(
+            DuplicateScanPhase::Hashing,
+            Some(files.len() as u64),
+            hash_total_files,
+            hash_total_bytes,
+        );
     } else {
-        on_phase(DuplicateScanPhase::Finalizing, Some(files.len() as u64), None);
+        on_phase(DuplicateScanPhase::Finalizing, Some(files.len() as u64), None, None);
     }
     let (groups, hashed_files) =
         build_groups(&files, mode, &mut warnings, cancel, on_hash_progress);
@@ -773,6 +788,85 @@ where
     } else {
         reveal(&path).map_err(|e| format!("Could not send the Explorer request: {e}"))
     }
+}
+
+/// Validate an exact-content duplicate and its live keeper, then move the target to the Recycle Bin.
+/// Heuristic modes (`Size`, `Filename`) are refused; use Explorer handoff for them.
+pub(crate) fn recycle_reviewed_with<F, P>(
+    root_path: &Path,
+    root_identity: &str,
+    mode: DuplicateMatchMode,
+    file: &DuplicateFile,
+    keeper_item_id: Option<&str>,
+    mut page_keepers: P,
+    mut recycle: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+    P: FnMut(usize) -> Result<DuplicateMembersPage, String>,
+{
+    if mode != DuplicateMatchMode::Hash {
+        return Err(
+            "In-app Recycle Bin is only available for Exact content (hash) scans. Use Open in Explorer for heuristic matches."
+                .into(),
+        );
+    }
+    if let (Some(keeper_id), Some(target_id)) = (keeper_item_id, file.id.as_deref()) {
+        if keeper_id == target_id {
+            return Err("The protected Keeper copy cannot be moved to the Recycle Bin.".into());
+        }
+    }
+    let stale = |reason: String| {
+        format!("This file or its matching keeper changed. Scan again before recycling. ({reason})")
+    };
+    let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
+    let path = root.join(&file.relative_path);
+    let locks = lock_ancestors(&root, &path).map_err(&stale)?;
+    if identity(&root).ok().as_deref() != Some(root_identity) {
+        return Err(stale("folder identity changed".into()));
+    }
+    let target = lock_file(&path).map_err(&stale)?;
+    validate_file(&root, &path, file).map_err(&stale)?;
+    let hash = file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
+    if hashing::hash_file(&path).map_err(|e| stale(e.to_string()))? != hash {
+        return Err(stale("file contents changed".into()));
+    }
+    let mut cursor = 0;
+    loop {
+        let page = page_keepers(cursor).map_err(&stale)?;
+        for keeper in page.files {
+            if keeper.id == file.id {
+                continue;
+            }
+            if let Some(required_id) = keeper_item_id {
+                if keeper.id.as_deref() != Some(required_id) {
+                    continue;
+                }
+            }
+            let candidate = root.join(&keeper.relative_path);
+            if let (Ok(_keeper_locks), Ok(_keeper)) =
+                (lock_ancestors(&root, &candidate), lock_file(&candidate))
+            {
+                if validate_file(&root, &candidate, &keeper).is_ok()
+                    && keeper.hash.as_deref() == Some(hash)
+                    && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
+                {
+                    validate_file(&root, &path, file).map_err(&stale)?;
+                    // Release handles on the target before invoking the OS Recycle Bin operation,
+                    // while keeping the verified Keeper handle locked during removal.
+                    drop(target);
+                    drop(locks);
+                    return recycle(&path)
+                        .map_err(|e| format!("Could not move file to Recycle Bin: {e}"));
+                }
+            }
+        }
+        match page.next_cursor {
+            Some(next) if next > cursor => cursor = next,
+            _ => break,
+        }
+    }
+    Err(stale("no reviewed matching keeper remains".into()))
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
@@ -916,10 +1010,85 @@ mod tests {
     #[test]
     fn hash_mode_finds_exact_content_duplicates() {
         let dir = setup_folder();
-        let result = find_duplicates(dir.path(), DuplicateMatchMode::Hash).expect("scan");
+        let cancel = AtomicBool::new(false);
+        let mut observed_phase = None;
+        let result = find_duplicates_with_progress(
+            dir.path(),
+            DuplicateMatchMode::Hash,
+            &cancel,
+            &mut |_, _| {},
+            &mut |phase, total_files, hash_total_files, bytes_total| {
+                if phase == DuplicateScanPhase::Hashing {
+                    observed_phase = Some((phase, total_files, hash_total_files, bytes_total));
+                }
+            },
+            &mut |_, _, _, _| {},
+        )
+        .expect("scan");
         assert_eq!(result.groups.len(), 1);
         assert_eq!(result.groups[0].files.len(), 2);
         assert_eq!(result.hashed_files, 2);
+        let (phase, _total, hash_files, hash_bytes) = observed_phase.expect("hashing phase");
+        assert_eq!(phase, DuplicateScanPhase::Hashing);
+        assert_eq!(hash_files, Some(2));
+        assert!(hash_bytes.unwrap_or(0) > 2);
+    }
+
+    #[test]
+    fn recycle_reviewed_refuses_heuristic_modes_and_keeper_copy() {
+        let dir = setup_folder();
+        let result = find_duplicates(dir.path(), DuplicateMatchMode::Hash).expect("scan");
+        let group = &result.groups[0];
+        let keeper = &group.files[0];
+        let duplicate = &group.files[1];
+        let root_id = result.root_identity.as_deref().expect("root identity");
+
+        let err_size = recycle_reviewed_with(
+            dir.path(),
+            root_id,
+            DuplicateMatchMode::Size,
+            duplicate,
+            keeper.id.as_deref(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err_size.contains("Exact content (hash)"));
+
+        let err_keeper = recycle_reviewed_with(
+            dir.path(),
+            root_id,
+            DuplicateMatchMode::Hash,
+            keeper,
+            keeper.id.as_deref(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err_keeper.contains("Keeper"));
+
+        let mut recycled_path: Option<PathBuf> = None;
+        recycle_reviewed_with(
+            dir.path(),
+            root_id,
+            DuplicateMatchMode::Hash,
+            duplicate,
+            keeper.id.as_deref(),
+            |cursor| {
+                Ok(DuplicateMembersPage {
+                    revision: "rev".into(),
+                    group_id: group.id.clone().unwrap_or_default(),
+                    files: if cursor == 0 { group.files.clone() } else { Vec::new() },
+                    next_cursor: None,
+                })
+            },
+            |path| {
+                recycled_path = Some(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .expect("recycle exact duplicate");
+        assert!(recycled_path.is_some());
     }
 
     #[test]

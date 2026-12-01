@@ -1915,7 +1915,7 @@ impl SnifferService {
         if r.action != "rename" && r.action != "recycle" {
             return Err(SnifferError::new("unsupported", "action", false, "Unsupported action."));
         }
-        if r.action == "recycle" || !cfg!(windows) {
+        if !cfg!(windows) {
             return Err(SnifferError::new("unsupported", &r.action, false, "This operation is unavailable because the platform cannot guarantee an identity-bound filesystem operation. Use the operating system file manager."));
         }
         let db = self.db.lock().map_err(|e| sql_error("action", e))?;
@@ -2023,18 +2023,36 @@ impl SnifferService {
                 "Action review expired while waiting for other file operations.",
             ));
         }
-        let dest = action.destination.as_ref().ok_or_else(|| {
-            SnifferError::new("unsupported", "action", false, "No safe destination is available.")
-        })?;
-        safe_rename(&action.root, &path, dest, &action.fingerprint)?;
-        let new_path = Some(display(dest));
+        let (new_path, action_verb) = if action.review.action == "recycle" {
+            validate_target(&action.root, &path, &action.fingerprint)?;
+            trash::delete(&path).map_err(|error| {
+                SnifferError::new(
+                    "ioError",
+                    "recycle",
+                    false,
+                    format!("Could not move item to Recycle Bin: {error}"),
+                )
+            })?;
+            (None, "Move to Recycle Bin")
+        } else {
+            let dest = action.destination.as_ref().ok_or_else(|| {
+                SnifferError::new(
+                    "unsupported",
+                    "action",
+                    false,
+                    "No safe destination is available.",
+                )
+            })?;
+            safe_rename(&action.root, &path, dest, &action.fingerprint)?;
+            (Some(display(dest)), "Rename")
+        };
         // Filesystem success must never be turned into a retryable mutation failure.
         let warning = match self.db.lock() {
             Ok(db) => db.execute(
                 "UPDATE scans SET stale=1,revision=revision+1 WHERE id=?1",
                 [&action.scan_id],
-            ).err().map(|error|format!("Rename succeeded, but the index could not be marked stale: {error}. Refresh before relying on these results.")),
-            Err(error) => Some(format!("Rename succeeded, but the index is unavailable: {error}. Refresh before relying on these results.")),
+            ).err().map(|error|format!("{action_verb} succeeded, but the index could not be marked stale: {error}. Refresh before relying on these results.")),
+            Err(error) => Some(format!("{action_verb} succeeded, but the index is unavailable: {error}. Refresh before relying on these results.")),
         };
         self.update_job_quiet(&action.scan_id, |s| {
             s.stale = true;

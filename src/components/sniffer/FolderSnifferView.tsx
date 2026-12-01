@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { pickFolder } from "../../api/pairs";
+import { formatDisplayPath } from "../../lib/formatPath";
+import { RecycleConfirmModal } from "../common/RecycleConfirmModal";
 import {
   cancelSnifferScan,
   executeSnifferAction,
@@ -17,6 +19,7 @@ import {
   startSnifferScan,
 } from "../../api/sniffer";
 import type {
+  SnifferActionReview,
   SnifferEntry,
   SnifferEntryPage,
   SnifferError,
@@ -24,10 +27,26 @@ import type {
   SnifferQuery,
   SnifferScan,
   SnifferSummary,
+  SnifferMapTile,
 } from "../../types";
 
 const PAGE_SIZE = 100;
+const MAX_VISUAL_TILES = 8;
 const terminal = new Set(["completed", "cancelled", "failed"]);
+
+type SizeUnit = "B" | "KB" | "MB" | "GB";
+const UNIT_MULTIPLIER: Record<SizeUnit, bigint> = {
+  B: 1n,
+  KB: 1024n,
+  MB: 1024n * 1024n,
+  GB: 1024n * 1024n * 1024n,
+};
+
+function toByteString(raw: string, unit: SizeUnit): string | undefined {
+  const digits = raw.replace(/\D/g, "");
+  if (!digits) return undefined;
+  return (BigInt(digits) * UNIT_MULTIPLIER[unit]).toString();
+}
 
 function formatBytes(value: string): string {
   const bytes = BigInt(value);
@@ -79,9 +98,16 @@ function localDateBoundary(value: string, nextDay = false): number | undefined {
   return date.getTime();
 }
 
-export function FolderSnifferView() {
+export interface FolderSnifferViewProps {
+  externalTarget?: { path: string; nonce: number } | null;
+}
+
+export function FolderSnifferView({
+  externalTarget,
+}: FolderSnifferViewProps = {}) {
   const viewRef = useRef<HTMLElement>(null);
   const scanRef = useRef<SnifferScan | null>(null);
+  const lastExternalNonce = useRef<number | null>(null);
   const requestToken = useRef(0);
   const pendingRefreshId = useRef<string | null>(null);
   const refreshTrail = useRef<SnifferEntry[]>([]);
@@ -103,9 +129,18 @@ export function FolderSnifferView() {
   const [kind, setKind] = useState("all");
   const [extension, setExtension] = useState("");
   const [minSize, setMinSize] = useState("");
+  const [minUnit, setMinUnit] = useState<SizeUnit>("MB");
   const [maxSize, setMaxSize] = useState("");
+  const [maxUnit, setMaxUnit] = useState<SizeUnit>("MB");
   const [modifiedFrom, setModifiedFrom] = useState("");
   const [modifiedTo, setModifiedTo] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [mapHidden, setMapHidden] = useState(false);
+  const [pendingRecycle, setPendingRecycle] = useState<{
+    review: SnifferActionReview;
+    entry: SnifferEntry;
+  } | null>(null);
+  const [recycleError, setRecycleError] = useState<string | null>(null);
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [pageIndex, setPageIndex] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -140,8 +175,8 @@ export function FolderSnifferView() {
           sortDirection,
           search,
           extension: extension || undefined,
-          minSize: minSize || undefined,
-          maxSize: maxSize || undefined,
+          minSize: toByteString(minSize, minUnit),
+          maxSize: toByteString(maxSize, maxUnit),
           modifiedFrom: localDateBoundary(modifiedFrom),
           modifiedTo: localDateBoundary(modifiedTo, true),
           itemKind: kind,
@@ -197,7 +232,9 @@ export function FolderSnifferView() {
       extension,
       kind,
       maxSize,
+      maxUnit,
       minSize,
+      minUnit,
       modifiedFrom,
       modifiedTo,
       scope,
@@ -473,21 +510,40 @@ export function FolderSnifferView() {
     return () => window.removeEventListener("keydown", onKey);
   }, [navigate, navigateToTrail, selected, trail]);
 
+  const startScanForPath = useCallback(
+    async (root: string) => {
+      try {
+        const next = await startSnifferScan(root);
+        requestToken.current += 1;
+        setPage(null);
+        setSummary(null);
+        setDirectoryId(null);
+        setTrail([]);
+        setHistory([]);
+        setForward([]);
+        setError(null);
+        setMutationWarning(null);
+        adoptCommandScan(next);
+      } catch (nextError) {
+        setError(errorDetail(nextError));
+      }
+    },
+    [adoptCommandScan],
+  );
+
+  useEffect(() => {
+    if (!externalTarget || externalTarget.nonce === lastExternalNonce.current)
+      return;
+    lastExternalNonce.current = externalTarget.nonce;
+    if (scanRef.current && !terminal.has(scanRef.current.status)) return;
+    void startScanForPath(externalTarget.path);
+  }, [externalTarget, startScanForPath]);
+
   async function chooseFolder() {
     try {
       const root = await pickFolder();
       if (!root) return;
-      const next = await startSnifferScan(root);
-      requestToken.current += 1;
-      setPage(null);
-      setSummary(null);
-      setDirectoryId(null);
-      setTrail([]);
-      setHistory([]);
-      setForward([]);
-      setError(null);
-      setMutationWarning(null);
-      adoptCommandScan(next);
+      await startScanForPath(root);
     } catch (nextError) {
       setError(errorDetail(nextError));
     }
@@ -520,13 +576,31 @@ export function FolderSnifferView() {
         action,
         newName,
       });
-      const message =
-        action === "recycle"
-          ? `Move this ${review.kind} to the Recycle Bin?\n\n${review.fullPath}`
-          : `Rename this ${review.kind}?\n\n${review.fullPath}\n→ ${review.newPath}`;
+      if (action === "recycle") {
+        setRecycleError(null);
+        setPendingRecycle({ review, entry: selected });
+        return;
+      }
+      const message = `Rename this ${review.kind}?\n\n${formatDisplayPath(review.fullPath)}\n→ ${review.newPath ? formatDisplayPath(review.newPath) : ""}`;
       if (!window.confirm(message)) return;
-      setActionPending(true);
-      const result = await executeSnifferAction(review.token);
+      await executeReviewedAction(
+        review.token,
+        selected.parentId ?? directoryId,
+      );
+    } catch (nextError) {
+      setError({ ...errorDetail(nextError), operation: action });
+    }
+  }
+
+  async function executeReviewedAction(
+    token: string,
+    refreshDirectory: string | null,
+  ) {
+    setActionPending(true);
+    try {
+      const result = await executeSnifferAction(token);
+      setPendingRecycle(null);
+      setRecycleError(null);
       setSelected(null);
       setError(null);
       setMutationWarning(result.warning);
@@ -538,7 +612,6 @@ export function FolderSnifferView() {
       setSummary((current) =>
         current ? { ...current, stale: true } : current,
       );
-      const refreshDirectory = selected.parentId ?? directoryId;
       if (refreshDirectory) {
         void startRefresh(refreshDirectory).catch((refreshError) => {
           const detail = errorDetail(refreshError);
@@ -550,7 +623,12 @@ export function FolderSnifferView() {
         });
       }
     } catch (nextError) {
-      setError({ ...errorDetail(nextError), operation: action });
+      const detail = errorDetail(nextError);
+      if (pendingRecycle) {
+        setRecycleError(detail.message);
+      } else {
+        setError({ ...detail, operation: "rename" });
+      }
     } finally {
       setActionPending(false);
     }
@@ -593,6 +671,42 @@ export function FolderSnifferView() {
     modifiedTo ||
     kind !== "all",
   );
+  const advancedFilterCount = [
+    kind !== "all",
+    Boolean(extension),
+    Boolean(minSize),
+    Boolean(maxSize),
+    Boolean(modifiedFrom),
+    Boolean(modifiedTo),
+  ].filter(Boolean).length;
+
+  const displayTiles = useMemo<SnifferMapTile[]>(() => {
+    if (!summary?.tiles.length) return [];
+    const regular = summary.tiles.filter((tile) => tile.kind !== "other");
+    const existingOther = summary.tiles.find((tile) => tile.kind === "other");
+    if (regular.length <= MAX_VISUAL_TILES) {
+      return summary.tiles;
+    }
+    const kept = regular.slice(0, MAX_VISUAL_TILES);
+    const overflow = regular.slice(MAX_VISUAL_TILES);
+    const overflowBytes =
+      overflow.reduce((sum, tile) => sum + BigInt(tile.logicalSize), 0n) +
+      BigInt(existingOther?.logicalSize ?? "0");
+    const overflowCount =
+      overflow.reduce((sum, tile) => sum + BigInt(tile.itemCount), 0n) +
+      BigInt(existingOther?.itemCount ?? "0");
+    return [
+      ...kept,
+      {
+        nodeId: null,
+        name: `Other (${overflowCount.toLocaleString()})`,
+        kind: "other",
+        logicalSize: overflowBytes.toString(),
+        itemCount: overflowCount.toString(),
+      },
+    ];
+  }, [summary]);
+
   const mapTotal = useMemo(
     () =>
       (
@@ -603,27 +717,10 @@ export function FolderSnifferView() {
       ).toString(),
     [summary],
   );
-  const largestTile = summary?.tiles[0]?.logicalSize ?? "1";
+  const mapTotalBigInt = BigInt(mapTotal || "0");
 
   return (
     <main className="sniffer-view" ref={viewRef}>
-      <header className="workspace-header sniffer-header">
-        <div>
-          <h2>Folder sniffer</h2>
-          <p>
-            Scan once, then explore every indexed folder without rescanning.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={() => void chooseFolder()}
-          disabled={Boolean(scan && !terminal.has(scan.status))}
-        >
-          {scan ? "Choose another folder" : "Choose a folder"}
-        </button>
-      </header>
-
       {!scan && !error && (
         <section className="sniffer-empty">
           <div className="sniffer-empty-icon" aria-hidden="true">
@@ -636,60 +733,79 @@ export function FolderSnifferView() {
             className="btn-primary"
             onClick={() => void chooseFolder()}
           >
-            Scan folder
+            Choose folder to scan
           </button>
         </section>
       )}
 
-      {scan && (
+      {scan && !terminal.has(scan.status) && (
         <section
           className="sniffer-scan-progress"
           aria-live="polite"
           aria-atomic="true"
         >
           <div className="sniffer-scan-progress-heading">
-            {!terminal.has(scan.status) && (
-              <span className="sniffer-scan-spinner" aria-hidden="true" />
-            )}
+            <span className="sniffer-scan-spinner" aria-hidden="true" />
             <strong>
               {scan.status === "queued"
                 ? "Queued"
                 : scan.status === "cancelling"
                   ? "Cancelling…"
-                  : scan.status === "scanning"
-                    ? "Scanning…"
-                    : scan.status}
+                  : "Scanning…"}
             </strong>
-            {!terminal.has(scan.status) && (
-              <button
-                type="button"
-                onClick={() => void cancelSnifferScan(scan.id).then(acceptScan)}
-              >
-                Cancel
-              </button>
-            )}
-          </div>
-          <p className="sniffer-root-path" title={scan.root}>
-            {scan.root}
-          </p>
-          {!terminal.has(scan.status) && (
-            <div
-              className="sniffer-progress-track"
-              aria-label="Scan in progress"
+            <button
+              type="button"
+              onClick={() => void cancelSnifferScan(scan.id).then(acceptScan)}
             >
-              <div className="sniffer-progress-indeterminate" />
-            </div>
-          )}
+              Cancel
+            </button>
+          </div>
+          <p className="sniffer-root-path" title={formatDisplayPath(scan.root)}>
+            {formatDisplayPath(scan.root)}
+          </p>
+          <div className="sniffer-progress-track" aria-label="Scan in progress">
+            <div className="sniffer-progress-indeterminate" />
+          </div>
           <small>
             {formatCount(scan.filesVisited)} files ·{" "}
             {formatCount(scan.foldersVisited)} folders ·{" "}
             {formatBytes(scan.logicalBytes)} provisional ·{" "}
             {(elapsed / 1000).toFixed(1)}s
             {scan.currentDirectory
-              ? ` · ${shortPath(scan.currentDirectory)}`
+              ? ` · ${shortPath(formatDisplayPath(scan.currentDirectory))}`
               : ""}
           </small>
         </section>
+      )}
+
+      {scan && terminal.has(scan.status) && (
+        <header className="sniffer-compact-bar" aria-live="polite">
+          <div className="sniffer-compact-path">
+            <span
+              className={
+                scan.status === "completed"
+                  ? "sf-pill sf-pill-success"
+                  : "sf-pill sf-pill-warn"
+              }
+            >
+              {scan.status === "completed"
+                ? `Complete · ${(elapsed / 1000).toFixed(1)}s`
+                : scan.status}
+            </span>
+            <code title={formatDisplayPath(scan.root)}>
+              {formatDisplayPath(scan.root)}
+            </code>
+          </div>
+          <div className="sniffer-breadcrumb-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => void chooseFolder()}
+            >
+              Change folder
+            </button>
+          </div>
+        </header>
       )}
 
       {error && (
@@ -824,53 +940,129 @@ export function FolderSnifferView() {
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
-            <select
-              aria-label="Item kind"
-              value={kind}
-              onChange={(event) => setKind(event.target.value)}
+            <button
+              type="button"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((open) => !open)}
             >
-              <option value="all">All items</option>
-              <option value="directory">Folders</option>
-              <option value="file">Files</option>
-              <option value="link">Skipped links</option>
-            </select>
-            <input
-              aria-label="Extension"
-              placeholder="Extension"
-              value={extension}
-              onChange={(event) => setExtension(event.target.value)}
-            />
-            <input
-              aria-label="Minimum bytes"
-              inputMode="numeric"
-              placeholder="Min bytes"
-              value={minSize}
-              onChange={(event) =>
-                setMinSize(event.target.value.replace(/\D/g, ""))
-              }
-            />
-            <input
-              aria-label="Maximum bytes"
-              inputMode="numeric"
-              placeholder="Max bytes"
-              value={maxSize}
-              onChange={(event) =>
-                setMaxSize(event.target.value.replace(/\D/g, ""))
-              }
-            />
-            <input
-              aria-label="Modified on or after"
-              type="date"
-              value={modifiedFrom}
-              onChange={(event) => setModifiedFrom(event.target.value)}
-            />
-            <input
-              aria-label="Modified on or before"
-              type="date"
-              value={modifiedTo}
-              onChange={(event) => setModifiedTo(event.target.value)}
-            />
+              Filters
+              {advancedFilterCount > 0 ? ` (${advancedFilterCount})` : ""}{" "}
+              {filtersOpen ? "▴" : "▾"}
+            </button>
+            {filtered && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setKind("all");
+                  setExtension("");
+                  setMinSize("");
+                  setMaxSize("");
+                  setModifiedFrom("");
+                  setModifiedTo("");
+                }}
+              >
+                Clear filters
+              </button>
+            )}
           </div>
+
+          {filtersOpen && (
+            <div className="sniffer-filter-drawer">
+              <label className="sniffer-filter-field">
+                Item type
+                <select
+                  aria-label="Item kind"
+                  value={kind}
+                  onChange={(event) => setKind(event.target.value)}
+                >
+                  <option value="all">All items</option>
+                  <option value="directory">Folders</option>
+                  <option value="file">Files</option>
+                  <option value="link">Skipped links</option>
+                </select>
+              </label>
+              <label className="sniffer-filter-field">
+                Extension
+                <input
+                  aria-label="Extension"
+                  placeholder="e.g. mp4, png"
+                  value={extension}
+                  onChange={(event) => setExtension(event.target.value)}
+                />
+              </label>
+              <label className="sniffer-filter-field">
+                Minimum size
+                <div className="sniffer-size-input">
+                  <input
+                    aria-label="Minimum size"
+                    inputMode="numeric"
+                    placeholder="Any"
+                    value={minSize}
+                    onChange={(event) =>
+                      setMinSize(event.target.value.replace(/\D/g, ""))
+                    }
+                  />
+                  <select
+                    aria-label="Minimum size unit"
+                    value={minUnit}
+                    onChange={(event) =>
+                      setMinUnit(event.target.value as SizeUnit)
+                    }
+                  >
+                    <option value="B">B</option>
+                    <option value="KB">KB</option>
+                    <option value="MB">MB</option>
+                    <option value="GB">GB</option>
+                  </select>
+                </div>
+              </label>
+              <label className="sniffer-filter-field">
+                Maximum size
+                <div className="sniffer-size-input">
+                  <input
+                    aria-label="Maximum size"
+                    inputMode="numeric"
+                    placeholder="Any"
+                    value={maxSize}
+                    onChange={(event) =>
+                      setMaxSize(event.target.value.replace(/\D/g, ""))
+                    }
+                  />
+                  <select
+                    aria-label="Maximum size unit"
+                    value={maxUnit}
+                    onChange={(event) =>
+                      setMaxUnit(event.target.value as SizeUnit)
+                    }
+                  >
+                    <option value="B">B</option>
+                    <option value="KB">KB</option>
+                    <option value="MB">MB</option>
+                    <option value="GB">GB</option>
+                  </select>
+                </div>
+              </label>
+              <label className="sniffer-filter-field">
+                Modified on or after
+                <input
+                  aria-label="Modified on or after"
+                  type="date"
+                  value={modifiedFrom}
+                  onChange={(event) => setModifiedFrom(event.target.value)}
+                />
+              </label>
+              <label className="sniffer-filter-field">
+                Modified on or before
+                <input
+                  aria-label="Modified on or before"
+                  type="date"
+                  value={modifiedTo}
+                  onChange={(event) => setModifiedTo(event.target.value)}
+                />
+              </label>
+            </div>
+          )}
 
           {summary && (
             <>
@@ -976,51 +1168,70 @@ export function FolderSnifferView() {
                 <div>
                   <h3>{filtered ? "Filtered results" : "Storage map"}</h3>
                   <p>
-                    At most 40 measured items plus an aggregate Other tile.
-                    Displayed: {formatBytes(mapTotal)}.
+                    Top {MAX_VISUAL_TILES} largest items proportional to logical
+                    size (remaining grouped in Other). Displayed:{" "}
+                    {formatBytes(mapTotal)}.
                   </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setMapHidden((hidden) => !hidden)}
+                >
+                  {mapHidden ? "Show map" : "Hide map"}
+                </button>
               </header>
-              <div className="sniffer-map sniffer-map-indexed">
-                {summary.tiles.map((tile) => (
-                  <button
-                    type="button"
-                    key={`${tile.kind}-${tile.nodeId ?? "other"}`}
-                    className={`sniffer-tile ${tile.kind === "other" ? "other" : "folder"}`}
-                    style={{
-                      flexGrow: Number(
-                        (BigInt(tile.logicalSize) * 10_000n) /
-                          (BigInt(largestTile) || 1n),
-                      ),
-                    }}
-                    onClick={() => {
-                      if (!tile.nodeId) {
-                        setOtherOpen(true);
-                        document
-                          .querySelector<HTMLTableElement>(".sniffer-table")
-                          ?.focus();
-                        return;
-                      }
-                      void getSnifferNode(
-                        scan.id,
-                        scan.generationId,
-                        tile.nodeId,
-                      )
-                        .then((entry) => {
-                          if (entry.kind === "directory") void navigate(entry);
-                          else setSelected(entry);
-                        })
-                        .catch((nextError) => setError(errorDetail(nextError)));
-                    }}
-                  >
-                    <strong>{tile.name}</strong>
-                    <span>{formatBytes(tile.logicalSize)}</span>
-                    {tile.kind === "other" && (
-                      <small>{tile.itemCount} omitted items</small>
-                    )}
-                  </button>
-                ))}
-              </div>
+              {!mapHidden && (
+                <div className="sniffer-map sniffer-map-indexed">
+                  {displayTiles.map((tile) => {
+                    const weight =
+                      mapTotalBigInt > 0n
+                        ? Math.max(
+                            1,
+                            Number(
+                              (BigInt(tile.logicalSize) * 1000n) /
+                                mapTotalBigInt,
+                            ),
+                          )
+                        : 1;
+                    return (
+                      <button
+                        type="button"
+                        key={`${tile.kind}-${tile.nodeId ?? "other"}`}
+                        className={`sniffer-tile ${tile.kind === "other" ? "other" : "folder"}`}
+                        style={{ flex: `${weight} 1 0%` }}
+                        title={`${tile.name} — ${formatBytes(tile.logicalSize)}`}
+                        onClick={() => {
+                          if (!tile.nodeId) {
+                            setOtherOpen(true);
+                            document
+                              .querySelector<HTMLTableElement>(".sniffer-table")
+                              ?.focus();
+                            return;
+                          }
+                          void getSnifferNode(
+                            scan.id,
+                            scan.generationId,
+                            tile.nodeId,
+                          )
+                            .then((entry) => {
+                              if (entry.kind === "directory")
+                                void navigate(entry);
+                              else setSelected(entry);
+                            })
+                            .catch((nextError) =>
+                              setError(errorDetail(nextError)),
+                            );
+                        }}
+                      >
+                        <span className="sniffer-tile-name">{tile.name}</span>
+                        <span className="sniffer-tile-size">
+                          {formatBytes(tile.logicalSize)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {otherOpen &&
                 summary.tiles.some((tile) => tile.kind === "other") && (
                   <section
@@ -1183,7 +1394,9 @@ export function FolderSnifferView() {
               aria-label="Selected item details"
             >
               <h3>{selected.name}</h3>
-              <p title={selected.fullPath}>{selected.fullPath}</p>
+              <p title={formatDisplayPath(selected.fullPath)}>
+                {formatDisplayPath(selected.fullPath)}
+              </p>
               <dl>
                 <dt>Logical size</dt>
                 <dd>{formatBytes(selected.logicalSize)}</dd>
@@ -1242,7 +1455,7 @@ export function FolderSnifferView() {
                 </button>
                 <button
                   type="button"
-                  className="sniffer-context-danger"
+                  className="btn-danger-soft sniffer-context-danger"
                   disabled={actionPending}
                   onClick={() => void runAction("recycle")}
                 >
@@ -1253,6 +1466,37 @@ export function FolderSnifferView() {
           )}
         </section>
       )}
+
+      <RecycleConfirmModal
+        open={pendingRecycle !== null}
+        title="Move to Recycle Bin?"
+        description="SyncForge will re-verify live item identity immediately before moving this item to the Windows Recycle Bin."
+        metaBadges={
+          pendingRecycle
+            ? [
+                pendingRecycle.entry.kind === "directory" ? "Folder" : "File",
+                formatBytes(pendingRecycle.entry.logicalSize),
+                ...(pendingRecycle.entry.kind === "directory"
+                  ? [`${formatCount(pendingRecycle.entry.files)} files`]
+                  : []),
+              ]
+            : []
+        }
+        paths={pendingRecycle ? [pendingRecycle.review.fullPath] : []}
+        busy={actionPending}
+        error={recycleError}
+        onCancel={() => {
+          setPendingRecycle(null);
+          setRecycleError(null);
+        }}
+        onConfirm={() => {
+          if (!pendingRecycle) return;
+          void executeReviewedAction(
+            pendingRecycle.review.token,
+            pendingRecycle.entry.parentId ?? directoryId,
+          );
+        }}
+      />
     </main>
   );
 }

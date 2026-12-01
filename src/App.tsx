@@ -1,9 +1,32 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import "./App.css";
+import { ConflictDialog } from "./components/conflicts/ConflictDialog";
+import { HistoryView } from "./components/history/HistoryView";
 import { PairsPanel } from "./components/pairs/PairsPanel";
+import { RunQueuePanel } from "./components/run/RunQueuePanel";
+import { usePairsStore } from "./hooks/usePairsStore";
 import { useRunStore } from "./hooks/useRunStore";
 import { useSettingsStore } from "./hooks/useSettingsStore";
-import { isRunExecuting } from "./store/runStore";
+import { setPairFilter } from "./store/historyStore";
+import { loadPairs, selectPair } from "./store/pairsStore";
+import {
+  cancelConflictResolution,
+  confirmConflictResolutionAndRun,
+  ensureProgressListener,
+  ensureWatchHealthListener,
+  ensureWatchSkippedListener,
+  isRunExecuting,
+  loadConflictPage,
+  refreshStaleConflictPreview,
+  setConflictResolution,
+} from "./store/runStore";
 
 const FolderSnifferView = lazy(() =>
   import("./components/sniffer/FolderSnifferView").then((m) => ({
@@ -21,11 +44,11 @@ const SettingsView = lazy(() =>
   })),
 );
 
-type AppView = "pairs" | "sniffer" | "duplicates" | "settings";
+type AppView = "pairs" | "history" | "sniffer" | "duplicates" | "settings";
 
-function NavIcon({ children }: { children: string }) {
+function RailIcon({ children }: { children: string }) {
   return (
-    <span className="nav-icon" aria-hidden="true">
+    <span className="sf-rail-icon" aria-hidden="true">
       {children}
     </span>
   );
@@ -35,106 +58,305 @@ function App() {
   const [view, setView] = useState<AppView>("pairs");
   const [mountedViews, setMountedViews] = useState<Record<AppView, boolean>>({
     pairs: true,
+    history: false,
     sniffer: false,
     duplicates: false,
     settings: false,
   });
+  const [reportRunId, setReportRunId] = useState<string>();
+  const [openConflictPlan, setOpenConflictPlan] = useState<string>();
+  const [snifferJump, setSnifferJump] = useState<{
+    path: string;
+    nonce: number;
+  } | null>(null);
+  const [duplicatesJump, setDuplicatesJump] = useState<{
+    path: string;
+    nonce: number;
+  } | null>(null);
+  const pairsNavRef = useRef<HTMLButtonElement>(null);
+
   const { theme } = useSettingsStore();
-  // Other heavy-scan views stay locked only while a pair is actively syncing.
+  const pairs = usePairsStore((s) => s.pairs);
+  const selectedPairId = usePairsStore((s) => s.selectedId);
   const running = useRunStore(isRunExecuting);
+  const runsByPair = useRunStore((s) => s.runsByPair);
+  const watchHealth = useRunStore((s) => s.watchHealth);
+  const pendingConflicts = useRunStore((s) => s.pendingConflicts);
+  const conflictResolutions = useRunStore((s) => s.conflictResolutions);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const openView = (next: AppView) => {
+  useEffect(() => {
+    void loadPairs();
+    void ensureWatchSkippedListener();
+    void ensureWatchHealthListener();
+    void ensureProgressListener();
+  }, []);
+
+  const openView = useCallback((next: AppView) => {
     setView(next);
     setMountedViews((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
-  };
+  }, []);
+
+  const openRunReport = useCallback(
+    (runId: string) => {
+      setReportRunId(runId);
+      openView("history");
+    },
+    [openView],
+  );
+
+  const openPairHistory = useCallback(
+    (pairId: string) => {
+      setReportRunId(undefined);
+      setPairFilter(pairId);
+      openView("history");
+    },
+    [openView],
+  );
+
+  const openSnifferPath = useCallback(
+    (path: string) => {
+      setSnifferJump({ path, nonce: Date.now() });
+      openView("sniffer");
+    },
+    [openView],
+  );
+
+  const openDuplicatesPath = useCallback(
+    (path: string) => {
+      setDuplicatesJump({ path, nonce: Date.now() });
+      openView("duplicates");
+    },
+    [openView],
+  );
+
+  const showPairForRefresh = useCallback(
+    (pairId: string) => {
+      if (selectedPairId !== pairId) selectPair(pairId);
+      openView("pairs");
+    },
+    [openView, selectedPairId],
+  );
+
+  const showConflict =
+    pendingConflicts !== null &&
+    (pendingConflicts.planId === openConflictPlan ||
+      (view === "pairs" && selectedPairId === pendingConflicts.pair.id));
+
+  const activeRunEntry = Object.entries(runsByPair).find(
+    ([, run]) => run.status === "running",
+  );
+  const activeRunPair = activeRunEntry
+    ? pairs.find((p) => p.id === activeRunEntry[0])
+    : undefined;
+  const queuedCount = Object.values(runsByPair).filter(
+    (run) => run.status === "queued",
+  ).length;
+  const watchingCount = pairs.filter(
+    (p) =>
+      p.enabled && p.watchEnabled && watchHealth[p.id]?.status !== "degraded",
+  ).length;
+  const pausedCount = pairs.filter(
+    (p) =>
+      p.enabled && p.watchEnabled && watchHealth[p.id]?.status === "degraded",
+  ).length;
+
+  const statusSummary = running
+    ? `Syncing ${activeRunPair?.name ?? "folder pair"}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`
+    : watchingCount > 0 || pausedCount > 0
+      ? `Idle · Watch active on ${watchingCount} pair${watchingCount === 1 ? "" : "s"}${pausedCount > 0 ? ` (${pausedCount} paused)` : ""}`
+      : "Idle · Ready";
 
   return (
-    <div className="app">
-      <header className="app-header">
-        <div className="app-header-row">
-          <div>
-            <div className="app-brand-line">
-              <h1>SyncForge</h1>
-              {import.meta.env.DEV && (
-                <span className="dev-build-badge">DEV BUILD</span>
-              )}
+    <div className="app sf-app-shell">
+      <div className="sf-app-body">
+        <nav className="sf-nav-rail" aria-label="Main">
+          <div className="sf-brand">
+            <div className="sf-brand-mark" aria-hidden="true">
+              SF
             </div>
-            <p className="tagline">Modern folder sync for your desktop</p>
+            <div className="sf-brand-text">
+              <div className="sf-brand-title-row">
+                <h1>SyncForge</h1>
+                {import.meta.env.DEV && (
+                  <span className="dev-build-badge">DEV</span>
+                )}
+              </div>
+              <span className="sf-brand-sub">Desktop sync</span>
+            </div>
           </div>
-          <nav className="app-nav" aria-label="Main">
-            <button
-              type="button"
-              className={
-                view === "pairs" ? "app-nav-btn active" : "app-nav-btn"
-              }
-              onClick={() => openView("pairs")}
-              disabled={running}
-            >
-              <NavIcon>⇄</NavIcon>Sync folder pairs
-            </button>
-            <button
-              type="button"
-              className={
-                view === "sniffer" ? "app-nav-btn active" : "app-nav-btn"
-              }
-              onClick={() => openView("sniffer")}
-              disabled={running}
-            >
-              <NavIcon>◈</NavIcon>Folder sniffer
-            </button>
-            <button
-              type="button"
-              className={
-                view === "duplicates" ? "app-nav-btn active" : "app-nav-btn"
-              }
-              onClick={() => openView("duplicates")}
-              disabled={running}
-            >
-              <NavIcon>⊞</NavIcon>Duplicates
-            </button>
-            <span className="app-nav-divider" aria-hidden="true" />
-            <button
-              type="button"
-              className={
-                view === "settings"
-                  ? "app-nav-btn app-nav-settings active"
-                  : "app-nav-btn app-nav-settings"
-              }
-              onClick={() => openView("settings")}
-              disabled={running}
-            >
-              <NavIcon>⚙</NavIcon>Settings
-            </button>
-          </nav>
-        </div>
-      </header>
-      <div className="app-view" hidden={view !== "pairs"}>
-        <PairsPanel active={view === "pairs"} />
+
+          <div className="sf-rail-section">Sync</div>
+          <button
+            ref={pairsNavRef}
+            type="button"
+            className={view === "pairs" ? "sf-rail-btn active" : "sf-rail-btn"}
+            aria-current={view === "pairs" ? "page" : undefined}
+            title="Sync folder pairs"
+            onClick={() => openView("pairs")}
+          >
+            <RailIcon>⇄</RailIcon>
+            <span className="sf-rail-label">Folder pairs</span>
+            {pairs.length > 0 && (
+              <span className="sf-rail-badge">{pairs.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={
+              view === "history" ? "sf-rail-btn active" : "sf-rail-btn"
+            }
+            aria-current={view === "history" ? "page" : undefined}
+            title="Sync history"
+            onClick={() => {
+              setReportRunId(undefined);
+              openView("history");
+            }}
+          >
+            <RailIcon>◷</RailIcon>
+            <span className="sf-rail-label">Sync history</span>
+          </button>
+
+          <div className="sf-rail-section">Tools</div>
+          <button
+            type="button"
+            className={
+              view === "sniffer" ? "sf-rail-btn active" : "sf-rail-btn"
+            }
+            aria-current={view === "sniffer" ? "page" : undefined}
+            title="Folder sniffer"
+            onClick={() => openView("sniffer")}
+          >
+            <RailIcon>◈</RailIcon>
+            <span className="sf-rail-label">Folder sniffer</span>
+          </button>
+          <button
+            type="button"
+            className={
+              view === "duplicates" ? "sf-rail-btn active" : "sf-rail-btn"
+            }
+            aria-current={view === "duplicates" ? "page" : undefined}
+            title="Duplicates"
+            onClick={() => openView("duplicates")}
+          >
+            <RailIcon>⊞</RailIcon>
+            <span className="sf-rail-label">Duplicates</span>
+          </button>
+
+          <div className="sf-rail-spacer" />
+
+          <button
+            type="button"
+            className={
+              view === "settings" ? "sf-rail-btn active" : "sf-rail-btn"
+            }
+            aria-current={view === "settings" ? "page" : undefined}
+            title="Settings"
+            onClick={() => openView("settings")}
+          >
+            <RailIcon>⚙</RailIcon>
+            <span className="sf-rail-label">Settings</span>
+          </button>
+        </nav>
+
+        <main className="sf-workspace">
+          <RunQueuePanel onResolveConflict={setOpenConflictPlan} />
+
+          <div className="app-view" hidden={view !== "pairs"}>
+            <PairsPanel
+              active={view === "pairs"}
+              externalShell
+              onViewReport={openRunReport}
+              onViewPairHistory={openPairHistory}
+              onInspectInSniffer={openSnifferPath}
+              onFindDuplicates={openDuplicatesPath}
+            />
+          </div>
+
+          {mountedViews.history && (
+            <div className="app-view" hidden={view !== "history"}>
+              <HistoryView
+                active={view === "history"}
+                initialRunId={reportRunId}
+              />
+            </div>
+          )}
+
+          {mountedViews.sniffer && (
+            <div className="app-view" hidden={view !== "sniffer"}>
+              <Suspense fallback={null}>
+                <FolderSnifferView externalTarget={snifferJump} />
+              </Suspense>
+            </div>
+          )}
+
+          {mountedViews.duplicates && (
+            <div className="app-view" hidden={view !== "duplicates"}>
+              <Suspense fallback={null}>
+                <DuplicatesView externalTarget={duplicatesJump} />
+              </Suspense>
+            </div>
+          )}
+
+          {mountedViews.settings && (
+            <div className="app-view" hidden={view !== "settings"}>
+              <Suspense fallback={null}>
+                <SettingsView />
+              </Suspense>
+            </div>
+          )}
+        </main>
       </div>
-      {mountedViews.sniffer && (
-        <div className="app-view" hidden={view !== "sniffer"}>
-          <Suspense fallback={null}>
-            <FolderSnifferView />
-          </Suspense>
+
+      <footer className="sf-status-bar" role="status" aria-live="polite">
+        <div className="sf-status-group">
+          <span>
+            <span
+              className={running ? "sf-status-dot busy" : "sf-status-dot"}
+              aria-hidden="true"
+            />
+            {statusSummary}
+          </span>
         </div>
-      )}
-      {mountedViews.duplicates && (
-        <div className="app-view" hidden={view !== "duplicates"}>
-          <Suspense fallback={null}>
-            <DuplicatesView />
-          </Suspense>
+        <div className="sf-status-group">
+          <span>Tray ready</span>
         </div>
-      )}
-      {mountedViews.settings && (
-        <div className="app-view" hidden={view !== "settings"}>
-          <Suspense fallback={null}>
-            <SettingsView />
-          </Suspense>
-        </div>
+      </footer>
+
+      {showConflict && pendingConflicts && (
+        <ConflictDialog
+          key={pendingConflicts.planId}
+          conflicts={pendingConflicts.conflicts}
+          resolutions={conflictResolutions}
+          onChoose={setConflictResolution}
+          onConfirm={() => void confirmConflictResolutionAndRun()}
+          onCancel={cancelConflictResolution}
+          page={Math.floor(pendingConflicts.cursor / 200) + 1}
+          total={pendingConflicts.total}
+          hasNextPage={pendingConflicts.nextCursor != null}
+          hasPreviousPage={pendingConflicts.cursor > 0}
+          loading={pendingConflicts.loading}
+          onNextPage={() =>
+            void loadConflictPage(pendingConflicts.nextCursor ?? 0)
+          }
+          onPreviousPage={() =>
+            void loadConflictPage(Math.max(0, pendingConflicts.cursor - 200))
+          }
+          pageError={pendingConflicts.pageError}
+          onRetryPage={() => {
+            if (pendingConflicts.pageError) {
+              void loadConflictPage(pendingConflicts.pageError.cursor);
+            }
+          }}
+          onRefresh={() => {
+            const pairId = refreshStaleConflictPreview();
+            if (pairId) showPairForRefresh(pairId);
+          }}
+          onFocusFallback={() => pairsNavRef.current?.focus()}
+        />
       )}
     </div>
   );

@@ -39,6 +39,20 @@ export function revealDuplicate(
   return invoke("reveal_duplicate", { jobId, resultRevision, itemId });
 }
 
+export function recycleDuplicate(
+  jobId: string,
+  resultRevision: string,
+  itemId: string,
+  keeperItemId?: string | null,
+): Promise<void> {
+  return invoke("recycle_duplicate", {
+    jobId,
+    resultRevision,
+    itemId,
+    keeperItemId: keeperItemId ?? null,
+  });
+}
+
 export function getDuplicateGroupsPage(
   jobId: string,
   revision: string,

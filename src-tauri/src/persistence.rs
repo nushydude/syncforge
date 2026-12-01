@@ -727,15 +727,32 @@ impl Database {
         if !exists {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
-        let mut stmt = self.conn.prepare("SELECT group_id,key,file_count,potential_savings,first_size FROM duplicate_group_index WHERE job_id=?1 AND revision=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT g.group_id,g.key,g.file_count,g.potential_savings,g.first_size,
+                    (SELECT m.file_json FROM duplicate_member_index m
+                     WHERE m.job_id=g.job_id AND m.revision=g.revision AND m.group_id=g.group_id
+                     ORDER BY m.ordinal LIMIT 1)
+             FROM duplicate_group_index g
+             WHERE g.job_id=?1 AND g.revision=?2 AND g.ordinal>=?3
+             ORDER BY g.ordinal LIMIT ?4",
+        )?;
         let rows = stmt
             .query_map(params![job_id, revision, cursor as i64, (limit + 1) as i64], |r| {
+                let sample_json: Option<String> = r.get(5)?;
+                let sample_name = sample_json
+                    .and_then(|json| serde_json::from_str::<duplicates::DuplicateFile>(&json).ok())
+                    .and_then(|f| {
+                        Path::new(&f.relative_path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    });
                 Ok(duplicates::DuplicateGroupSummary {
                     id: r.get(0)?,
                     key: r.get(1)?,
                     file_count: r.get::<_, i64>(2)? as u64,
                     potential_savings_bytes: r.get::<_, i64>(3)? as u64,
                     first_size: r.get::<_, i64>(4)? as u64,
+                    sample_name,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1288,6 +1305,53 @@ impl Database {
         Ok(reports)
     }
 
+    fn list_run_json_filtered(
+        &self,
+        pair_id: Option<&str>,
+        hide_unchanged: bool,
+    ) -> Result<(Vec<RunReport>, u64)> {
+        let mut stmt = match pair_id {
+            Some(_) => self.conn.prepare(
+                "SELECT summary_json FROM runs WHERE pair_id = ?1 ORDER BY started_at DESC",
+            )?,
+            None => self.conn.prepare("SELECT summary_json FROM runs ORDER BY started_at DESC")?,
+        };
+        let mut reports = Vec::new();
+        let mut hidden_unchanged = 0u64;
+        let limit = HISTORY_RUNS_LIMIT as usize;
+        let mut push_row = |json: String| -> Result<bool> {
+            let report: RunReport = serde_json::from_str(&json)?;
+            let is_unchanged = report.status == crate::models::RunStatus::Completed
+                && report.files_copied == 0
+                && report.files_deleted == 0;
+            if hide_unchanged && is_unchanged {
+                hidden_unchanged += 1;
+                return Ok(false);
+            }
+            if reports.len() < limit {
+                reports.push(report);
+            }
+            Ok(!hide_unchanged && reports.len() >= limit)
+        };
+        match pair_id {
+            Some(id) => {
+                for row in stmt.query_map(params![id], |row| row.get::<_, String>(0))? {
+                    if push_row(row?)? {
+                        break;
+                    }
+                }
+            }
+            None => {
+                for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    if push_row(row?)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((reports, hidden_unchanged))
+    }
+
     fn list_run_json(&self, pair_id: Option<&str>) -> Result<Vec<String>> {
         let mut stmt = match pair_id {
             Some(_) => self.conn.prepare(
@@ -1573,6 +1637,13 @@ impl DatabaseManager {
     pub fn list_runs(&self, pair_id: Option<&str>) -> Result<Vec<RunReport>> {
         let json = self.read(|db| db.list_run_json(pair_id))?;
         json.into_iter().map(|value| serde_json::from_str(&value).map_err(Into::into)).collect()
+    }
+    pub fn list_runs_filtered(
+        &self,
+        pair_id: Option<&str>,
+        hide_unchanged: bool,
+    ) -> Result<(Vec<RunReport>, u64)> {
+        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged))
     }
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
         self.read(|db| db.get_run_json(run_id))?

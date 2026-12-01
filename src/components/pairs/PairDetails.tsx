@@ -4,6 +4,7 @@ import { PreviewScanProgress } from "../preview/PreviewScanProgress";
 import { RunProgress } from "../run/RunProgress";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
+import { formatDisplayPath } from "../../lib/formatPath";
 import type { PairsStoreState } from "../../store/pairsStore";
 import {
   beginEdit,
@@ -25,6 +26,9 @@ import { LastSyncedText } from "./LastSyncedText";
 interface PairDetailsProps {
   pair: FolderPair;
   onViewReport?: (runId: string) => void;
+  onViewPairHistory?: (pairId: string) => void;
+  onInspectInSniffer?: (path: string) => void;
+  onFindDuplicates?: (path: string) => void;
 }
 
 function modeLabel(mode: SyncMode): string {
@@ -57,7 +61,13 @@ function listLabel(values: string[]): string {
   return values.length > 0 ? values.join(", ") : "None";
 }
 
-export function PairDetails({ pair, onViewReport }: PairDetailsProps) {
+export function PairDetails({
+  pair,
+  onViewReport,
+  onViewPairHistory,
+  onInspectInSniffer,
+  onFindDuplicates,
+}: PairDetailsProps) {
   const [showResults, setShowResults] = useState(false);
   const resultsTitleRef = useRef<HTMLHeadingElement>(null);
   const resultsTriggerRef = useRef<HTMLButtonElement>(null);
@@ -123,6 +133,11 @@ export function PairDetails({ pair, onViewReport }: PairDetailsProps) {
             status card below already says what is happening. */}
         {!scanBusy && (
           <div className="pair-details-actions">
+            {onViewPairHistory && (
+              <button type="button" onClick={() => onViewPairHistory(pair.id)}>
+                History
+              </button>
+            )}
             <button type="button" onClick={beginEdit} disabled={busy}>
               Edit pair
             </button>
@@ -223,11 +238,55 @@ export function PairDetails({ pair, onViewReport }: PairDetailsProps) {
           <dl className="pair-details-grid">
             <div>
               <dt>Left folder</dt>
-              <dd className="pair-details-value-path">{pair.leftPath}</dd>
+              <dd className="pair-details-value-path">
+                {formatDisplayPath(pair.leftPath)}
+                {(onInspectInSniffer || onFindDuplicates) && (
+                  <div className="pair-root-actions">
+                    {onInspectInSniffer && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectInSniffer(pair.leftPath)}
+                      >
+                        Sniff
+                      </button>
+                    )}
+                    {onFindDuplicates && (
+                      <button
+                        type="button"
+                        onClick={() => onFindDuplicates(pair.leftPath)}
+                      >
+                        Duplicates
+                      </button>
+                    )}
+                  </div>
+                )}
+              </dd>
             </div>
             <div>
               <dt>Right folder</dt>
-              <dd className="pair-details-value-path">{pair.rightPath}</dd>
+              <dd className="pair-details-value-path">
+                {formatDisplayPath(pair.rightPath)}
+                {(onInspectInSniffer || onFindDuplicates) && (
+                  <div className="pair-root-actions">
+                    {onInspectInSniffer && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectInSniffer(pair.rightPath)}
+                      >
+                        Sniff
+                      </button>
+                    )}
+                    {onFindDuplicates && (
+                      <button
+                        type="button"
+                        onClick={() => onFindDuplicates(pair.rightPath)}
+                      >
+                        Duplicates
+                      </button>
+                    )}
+                  </div>
+                )}
+              </dd>
             </div>
             <div>
               <dt>Sync mode</dt>

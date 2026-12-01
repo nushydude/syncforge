@@ -6,10 +6,13 @@ import {
   getDuplicateScan,
   getDuplicateGroupsPage,
   getDuplicateMembersPage,
+  recycleDuplicate,
   revealDuplicate,
   resumeDuplicateScan,
   startDuplicateScan,
 } from "../../api/duplicates";
+import { formatDisplayPath } from "../../lib/formatPath";
+import { RecycleConfirmModal } from "../common/RecycleConfirmModal";
 import type {
   DuplicateGroupSummary,
   DuplicateGroupsPage,
@@ -59,6 +62,8 @@ function groupTitle(
 ): string {
   if (mode === "filename") return `Filename: ${group.key}`;
   if (mode === "size") return `Size: ${formatBytes(group.firstSize)}`;
+  if (group.sampleName)
+    return `${group.sampleName} (${group.key.slice(0, 8)}…)`;
   return `Hash: ${group.key.slice(0, 16)}...`;
 }
 
@@ -122,12 +127,23 @@ function statusLabel(status: DuplicateScanJob["status"]): string {
   }
 }
 
-export function DuplicatesView() {
+export interface DuplicatesViewProps {
+  externalTarget?: { path: string; nonce: number } | null;
+}
+
+export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   const [root, setRoot] = useState("");
+  const lastExternalNonce = useRef<number | null>(null);
   const [mode, setMode] = useState<DuplicateMatchMode>("hash");
   const [job, setJob] = useState<DuplicateScanJob | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [selectedScope, setSelectedScope] = useState("");
+  const [keeperByGroup, setKeeperByGroup] = useState<Record<string, string>>(
+    {},
+  );
+  const [recycledIds, setRecycledIds] = useState<Set<string>>(new Set());
+  const [recycleModalOpen, setRecycleModalOpen] = useState(false);
+  const [recycleError, setRecycleError] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [handoffMessage, setHandoffMessage] = useState<string | null>(null);
@@ -174,7 +190,7 @@ export function DuplicatesView() {
     }
     latestJob.current = next;
     setJob(next);
-    setRoot(next.root);
+    setRoot(formatDisplayPath(next.root));
     setMode(next.mode);
   }, []);
 
@@ -416,6 +432,14 @@ export function DuplicatesView() {
     });
   }
 
+  useEffect(() => {
+    if (!externalTarget || externalTarget.nonce === lastExternalNonce.current)
+      return;
+    lastExternalNonce.current = externalTarget.nonce;
+    if (latestJob.current?.status === "running" || cleaning) return;
+    setRoot(formatDisplayPath(externalTarget.path));
+  }, [externalTarget, cleaning]);
+
   async function openSelectedInExplorer() {
     if (!result?.revision || !job || !cleanupAvailable || selectedCount !== 1)
       return;
@@ -431,6 +455,53 @@ export function DuplicatesView() {
       setSelectedPaths(new Set());
     } catch (handoffError) {
       setError(String(handoffError));
+    } finally {
+      setCleaning(false);
+    }
+  }
+
+  const activeKeeperId = useMemo(() => {
+    if (!activeGroup) return null;
+    const explicit = keeperByGroup[activeGroup];
+    if (explicit && !recycledIds.has(explicit)) return explicit;
+    const firstLive = memberPage?.files.find(
+      (f) => f.id && !recycledIds.has(f.id),
+    );
+    return firstLive?.id ?? null;
+  }, [activeGroup, keeperByGroup, memberPage, recycledIds]);
+
+  const selectedFile = useMemo(() => {
+    if (!selectionValid || selectedCount !== 1 || !memberPage) return null;
+    const [itemId] = selectedPaths;
+    return memberPage.files.find((f) => f.id === itemId) ?? null;
+  }, [selectionValid, selectedCount, memberPage, selectedPaths]);
+
+  const canRecycleSelected =
+    Boolean(result?.mode === "hash") &&
+    cleanupAvailable &&
+    Boolean(selectedFile?.id) &&
+    selectedFile?.id !== activeKeeperId &&
+    !recycledIds.has(selectedFile?.id ?? "");
+
+  async function confirmRecycleSelected() {
+    if (!result?.revision || !job || !selectedFile?.id || !canRecycleSelected) {
+      return;
+    }
+    const targetId = selectedFile.id;
+    setCleaning(true);
+    setRecycleError(null);
+    setError(null);
+    setHandoffMessage(null);
+    try {
+      await recycleDuplicate(job.id, result.revision, targetId, activeKeeperId);
+      setRecycledIds((prev) => new Set(prev).add(targetId));
+      setSelectedPaths(new Set());
+      setRecycleModalOpen(false);
+      setHandoffMessage(
+        `Moved “${selectedFile.relativePath}” to the Recycle Bin. Keeper copy remains protected.`,
+      );
+    } catch (err) {
+      setRecycleError(String(err));
     } finally {
       setCleaning(false);
     }
@@ -544,8 +615,11 @@ export function DuplicatesView() {
                 </span>
               </div>
               {job.currentPath && (
-                <p className="duplicate-progress-path" title={job.currentPath}>
-                  {job.currentPath}
+                <p
+                  className="duplicate-progress-path"
+                  title={formatDisplayPath(job.currentPath)}
+                >
+                  {formatDisplayPath(job.currentPath)}
                 </p>
               )}
             </>
@@ -675,35 +749,81 @@ export function DuplicatesView() {
               {memberPage?.revision === result.revision &&
                 memberPage.groupId === activeGroup && (
                   <article className="duplicate-group">
+                    {result.mode !== "hash" && (
+                      <p className="form-warning" role="status">
+                        In-app Recycle Bin is disabled for heuristic modes (File
+                        size / Filename) because files may have different
+                        contents. Use Open in Explorer to inspect before
+                        removing.
+                      </p>
+                    )}
                     <ul className="duplicate-file-list">
-                      {memberPage.files.map((file) => (
-                        <li key={file.id ?? file.relativePath}>
-                          <label className="duplicate-file-row">
-                            <input
-                              type="radio"
-                              name="duplicate-file-selection"
-                              checked={
-                                selectionValid &&
-                                !!file.id &&
-                                selectedPaths.has(file.id)
-                              }
-                              onChange={() => file.id && togglePath(file.id)}
-                              disabled={
-                                cleaning ||
-                                !cleanupAvailable ||
-                                !file.id ||
-                                !file.fingerprint
-                              }
-                            />
-                            <span className="duplicate-file-path">
-                              {file.relativePath}
-                            </span>
-                            <span className="duplicate-file-size">
-                              {formatBytes(file.size)}
-                            </span>
-                          </label>
-                        </li>
-                      ))}
+                      {memberPage.files.map((file) => {
+                        const isRecycled = Boolean(
+                          file.id && recycledIds.has(file.id),
+                        );
+                        const isKeeper = Boolean(
+                          result.mode === "hash" &&
+                          file.id &&
+                          file.id === activeKeeperId,
+                        );
+                        return (
+                          <li key={file.id ?? file.relativePath}>
+                            <label className="duplicate-file-row">
+                              <input
+                                type="radio"
+                                name="duplicate-file-selection"
+                                checked={
+                                  selectionValid &&
+                                  !!file.id &&
+                                  selectedPaths.has(file.id)
+                                }
+                                onChange={() => file.id && togglePath(file.id)}
+                                disabled={
+                                  cleaning ||
+                                  !cleanupAvailable ||
+                                  !file.id ||
+                                  !file.fingerprint ||
+                                  isRecycled
+                                }
+                              />
+                              <span className="duplicate-file-path">
+                                {file.relativePath}
+                              </span>
+                              <span className="duplicate-file-size">
+                                {formatBytes(file.size)}
+                              </span>
+                              {isRecycled ? (
+                                <span className="sf-pill">Recycled</span>
+                              ) : isKeeper ? (
+                                <span className="sf-pill sf-pill-success">
+                                  Keeper
+                                </span>
+                              ) : result.mode === "hash" && file.id ? (
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    if (!activeGroup || !file.id) return;
+                                    setKeeperByGroup((prev) => ({
+                                      ...prev,
+                                      [activeGroup]: file.id!,
+                                    }));
+                                    setSelectedPaths((prev) => {
+                                      if (!prev.has(file.id!)) return prev;
+                                      const next = new Set(prev);
+                                      next.delete(file.id!);
+                                      return next;
+                                    });
+                                  }}
+                                >
+                                  Set as Keeper
+                                </button>
+                              ) : null}
+                            </label>
+                          </li>
+                        );
+                      })}
                     </ul>
                     <button
                       type="button"
@@ -740,18 +860,60 @@ export function DuplicatesView() {
               <span>
                 {selectedCount} selected - {formatBytes(selectedBytes)}
               </span>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() => void openSelectedInExplorer()}
-                disabled={cleaning}
-              >
-                {cleaning ? "Opening..." : "Open in Explorer"}
-              </button>
+              <div style={{ display: "flex", gap: "0.5rem" }}>
+                <button
+                  type="button"
+                  onClick={() => void openSelectedInExplorer()}
+                  disabled={cleaning}
+                >
+                  {cleaning ? "Opening..." : "Open in Explorer"}
+                </button>
+                {result.mode === "hash" && (
+                  <button
+                    type="button"
+                    className="btn-danger-soft"
+                    disabled={cleaning || !canRecycleSelected}
+                    title={
+                      selectedFile?.id === activeKeeperId
+                        ? "Protected Keeper copy cannot be recycled"
+                        : undefined
+                    }
+                    onClick={() => {
+                      setRecycleError(null);
+                      setRecycleModalOpen(true);
+                    }}
+                  >
+                    Move to Recycle Bin
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </>
       )}
+
+      <RecycleConfirmModal
+        open={recycleModalOpen && selectedFile !== null}
+        title="Move duplicate to Recycle Bin?"
+        description="SyncForge will re-verify live file identity, BLAKE3 content hash, and your protected Keeper copy immediately before moving this duplicate to the Windows Recycle Bin."
+        metaBadges={
+          selectedFile
+            ? [
+                "Exact content duplicate",
+                formatBytes(selectedFile.size),
+                "Keeper remains protected",
+              ]
+            : []
+        }
+        paths={selectedFile ? [selectedFile.relativePath] : []}
+        busy={cleaning}
+        error={recycleError}
+        onCancel={() => {
+          setRecycleModalOpen(false);
+          setRecycleError(null);
+        }}
+        onConfirm={() => void confirmRecycleSelected()}
+      />
     </section>
   );
 }

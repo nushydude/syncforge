@@ -64,14 +64,14 @@ describe("historyStore", () => {
     vi.mocked(historyApi.getHistory).mockResolvedValue([runA, runB]);
     await loadHistory();
     expect(getHistoryState().runs).toEqual([runA, runB]);
-    expect(historyApi.getHistory).toHaveBeenCalledWith(null);
+    expect(historyApi.getHistory).toHaveBeenCalledWith(null, true);
   });
 
   it("filters by pair id", () => {
     vi.mocked(historyApi.getHistory).mockResolvedValue([runA]);
     setPairFilter("pair-1");
     expect(getHistoryState().pairFilter).toBe("pair-1");
-    expect(historyApi.getHistory).toHaveBeenCalledWith("pair-1");
+    expect(historyApi.getHistory).toHaveBeenCalledWith("pair-1", true);
   });
 
   it("ignores stale loadHistory results", async () => {

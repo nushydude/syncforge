@@ -1,0 +1,2394 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SyncForge UI Refresh — Proposed Design (Rev 2)</title>
+    <style>
+      :root,
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      :root {
+        --font:
+          Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+          Roboto, sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+        --bg-app: #f8fafc;
+        --bg-surface: #ffffff;
+        --bg-subtle: #f1f5f9;
+        --bg-hover: #f1f5f9;
+        --bg-selected: #eff6ff;
+        --border: #e2e8f0;
+        --border-strong: #cbd5e1;
+
+        --text-primary: #0f172a;
+        --text-secondary: #475569;
+        --text-muted: #64748b;
+
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --accent-border: #bfdbfe;
+        --accent-text: #1d4ed8;
+
+        --success-bg: #ecfdf5;
+        --success-text: #047857;
+        --success-border: #a7f3d0;
+
+        --warn-bg: #fffbeb;
+        --warn-text: #b45309;
+        --warn-border: #fde68a;
+
+        --danger: #dc2626;
+        --danger-hover: #b91c1c;
+        --danger-soft: #fef2f2;
+        --danger-border: #fecaca;
+        --danger-text: #b91c1c;
+
+        --radius-sm: 6px;
+        --radius-md: 8px;
+        --radius-lg: 10px;
+        --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+        --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.14);
+      }
+
+      html[data-theme="dark"] {
+        color-scheme: dark;
+        --bg-app: #0f172a;
+        --bg-surface: #1e293b;
+        --bg-subtle: #0f172a;
+        --bg-hover: #273549;
+        --bg-selected: #172554;
+        --border: #334155;
+        --border-strong: #475569;
+
+        --text-primary: #f1f5f9;
+        --text-secondary: #cbd5e1;
+        --text-muted: #94a3b8;
+
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --accent-soft: #172554;
+        --accent-border: #3b82f6;
+        --accent-text: #93c5fd;
+
+        --success-bg: #064e3b;
+        --success-text: #6ee7b7;
+        --success-border: #047857;
+
+        --warn-bg: #451a03;
+        --warn-text: #fcd34d;
+        --warn-border: #92400e;
+
+        --danger: #ef4444;
+        --danger-hover: #dc2626;
+        --danger-soft: #450a0a;
+        --danger-border: #991b1b;
+        --danger-text: #fca5a5;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        html[data-theme="system"] {
+          color-scheme: dark;
+          --bg-app: #0f172a;
+          --bg-surface: #1e293b;
+          --bg-subtle: #0f172a;
+          --bg-hover: #273549;
+          --bg-selected: #172554;
+          --border: #334155;
+          --border-strong: #475569;
+          --text-primary: #f1f5f9;
+          --text-secondary: #cbd5e1;
+          --text-muted: #94a3b8;
+          --accent: #3b82f6;
+          --accent-hover: #2563eb;
+          --accent-soft: #172554;
+          --accent-border: #3b82f6;
+          --accent-text: #93c5fd;
+          --success-bg: #064e3b;
+          --success-text: #6ee7b7;
+          --success-border: #047857;
+          --warn-bg: #451a03;
+          --warn-text: #fcd34d;
+          --warn-border: #92400e;
+          --danger: #ef4444;
+          --danger-hover: #dc2626;
+          --danger-soft: #450a0a;
+          --danger-border: #991b1b;
+          --danger-text: #fca5a5;
+        }
+      }
+
+      body {
+        margin: 0;
+        font-family: var(--font);
+        font-size: 13.5px;
+        line-height: 1.45;
+        color: var(--text-primary);
+        background: var(--bg-app);
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      /* Prototype banner (non-product chrome) */
+      .proto-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 6px 14px;
+        background: #0f172a;
+        color: #e2e8f0;
+        font-size: 12px;
+        border-bottom: 1px solid #334155;
+        flex-shrink: 0;
+      }
+      .proto-bar strong {
+        color: #93c5fd;
+      }
+      .proto-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .proto-btn {
+        background: #1e293b;
+        color: #e2e8f0;
+        border: 1px solid #475569;
+        border-radius: 5px;
+        padding: 3px 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .proto-btn:hover {
+        background: #334155;
+      }
+      .proto-btn.active {
+        background: #2563eb;
+        border-color: #60a5fa;
+        color: #fff;
+      }
+
+      /* App Shell */
+      .app-frame {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .app-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+      }
+
+      .nav-rail {
+        width: 210px;
+        flex-shrink: 0;
+        background: var(--bg-surface);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding: 12px 10px;
+        gap: 4px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 4px 8px 12px;
+        margin-bottom: 4px;
+        border-bottom: 1px solid var(--border);
+      }
+      .brand-mark {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        background: linear-gradient(135deg, #2563eb, #1d4ed8);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+        font-size: 13px;
+        flex-shrink: 0;
+      }
+      .brand-text {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+      .brand-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .brand-text strong {
+        font-size: 14.5px;
+        line-height: 1.2;
+      }
+      .brand-text span {
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+      .dev-badge {
+        padding: 1px 5px;
+        border-radius: 999px;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-bg);
+        color: var(--warn-text);
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+      }
+
+      .rail-section-label {
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--text-muted);
+        padding: 10px 10px 4px;
+      }
+
+      .rail-btn {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-md);
+        background: transparent;
+        color: var(--text-secondary);
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+      }
+      .rail-btn:hover {
+        background: var(--bg-hover);
+        color: var(--text-primary);
+      }
+      .rail-btn.active {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+      .rail-btn:focus-visible,
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      tr:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      .rail-icon {
+        width: 18px;
+        text-align: center;
+        font-size: 14px;
+        flex-shrink: 0;
+      }
+      .rail-badge {
+        margin-left: auto;
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--bg-subtle);
+        color: var(--text-secondary);
+        border: 1px solid var(--border);
+      }
+      .rail-btn.active .rail-badge {
+        background: var(--bg-surface);
+        color: var(--accent-text);
+        border-color: var(--accent-border);
+      }
+      .rail-spacer {
+        flex: 1;
+      }
+
+      /* Main workspace + shell-level queue banner */
+      .workspace {
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .shell-queue-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 16px;
+        background: var(--accent-soft);
+        border-bottom: 1px solid var(--accent-border);
+        color: var(--accent-text);
+        font-size: 12.5px;
+        flex-shrink: 0;
+      }
+      .shell-queue-bar[hidden] {
+        display: none;
+      }
+      .view {
+        display: none;
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        flex-direction: column;
+      }
+      .view.active {
+        display: flex;
+      }
+
+      /* Shared controls */
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 6px 12px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border-strong);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .btn:hover:not(:disabled) {
+        background: var(--bg-hover);
+      }
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+      .btn-danger {
+        background: var(--danger-soft);
+        border-color: var(--danger-border);
+        color: var(--danger-text);
+      }
+      .btn-danger:hover:not(:disabled) {
+        background: var(--danger);
+        border-color: var(--danger);
+        color: #fff;
+      }
+      .btn-danger-solid {
+        background: var(--danger);
+        border-color: var(--danger);
+        color: #fff;
+      }
+      .btn-danger-solid:hover:not(:disabled) {
+        background: var(--danger-hover);
+      }
+      .btn-sm {
+        padding: 4px 9px;
+        font-size: 12.5px;
+      }
+
+      .input,
+      .select {
+        padding: 6px 10px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-sm);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font: inherit;
+        min-height: 32px;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        border: 1px solid var(--border);
+        background: var(--bg-subtle);
+        color: var(--text-secondary);
+      }
+      .pill-success {
+        background: var(--success-bg);
+        color: var(--success-text);
+        border-color: var(--success-border);
+      }
+      .pill-warn {
+        background: var(--warn-bg);
+        color: var(--warn-text);
+        border-color: var(--warn-border);
+      }
+      .pill-accent {
+        background: var(--accent-soft);
+        color: var(--accent-text);
+        border-color: var(--accent-border);
+      }
+
+      .banner-warn {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 12px;
+        border-radius: var(--radius-md);
+        background: var(--warn-bg);
+        border: 1px solid var(--warn-border);
+        color: var(--warn-text);
+        font-size: 12.5px;
+        flex-wrap: wrap;
+      }
+
+      /* Master-detail */
+      .split-pane {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+      }
+      .list-pane {
+        width: 300px;
+        flex-shrink: 0;
+        background: var(--bg-surface);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+      .list-pane-header {
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .list-pane-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .list-pane-title-row h2 {
+        margin: 0;
+        font-size: 15px;
+      }
+      .list-scroll {
+        flex: 1;
+        overflow-y: auto;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .list-card {
+        width: 100%;
+        text-align: left;
+        padding: 10px 11px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font: inherit;
+      }
+      .list-card:hover {
+        background: var(--bg-hover);
+      }
+      .list-card.selected {
+        background: var(--bg-selected);
+        border-color: var(--accent);
+      }
+      .list-card-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .list-card-title {
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .list-card-path {
+        font-size: 11.5px;
+        color: var(--text-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-family: var(--mono);
+      }
+      .list-card-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+
+      .detail-pane {
+        flex: 1;
+        min-width: 0;
+        overflow-y: auto;
+        padding: 20px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 16px;
+        box-shadow: var(--shadow-sm);
+      }
+      .card h3 {
+        margin: 0 0 10px;
+        font-size: 14px;
+      }
+
+      .detail-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .detail-header h2 {
+        margin: 0 0 4px;
+        font-size: 18px;
+      }
+      .detail-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .path-pair-grid {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        gap: 10px;
+        align-items: center;
+      }
+      .path-box {
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-subtle);
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .path-box-label {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        color: var(--text-muted);
+      }
+      .path-box-val {
+        font-family: var(--mono);
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .path-box-links {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .toggle-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12.5px;
+        color: var(--text-secondary);
+      }
+      .toggle-row label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+      }
+
+      /* Folder Sniffer & Duplicates shell */
+      .sniffer-shell {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .sniffer-topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 14px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        flex-wrap: wrap;
+      }
+      .sniffer-path-group {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        flex: 1;
+      }
+      .sniffer-path {
+        font-family: var(--mono);
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .field-hint {
+        margin: 0;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .sniffer-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .breadcrumbs {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 12.5px;
+        color: var(--text-muted);
+        margin-right: auto;
+      }
+      .breadcrumbs button {
+        background: none;
+        border: none;
+        color: var(--accent-text);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 2px 4px;
+        border-radius: 4px;
+      }
+      .breadcrumbs button:hover {
+        background: var(--accent-soft);
+      }
+
+      .filter-drawer {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(150px, 1fr));
+        gap: 10px;
+        padding: 12px 14px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+      }
+      .filter-drawer[hidden] {
+        display: none;
+      }
+      .field-group {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        font-weight: 500;
+      }
+      .inline-pair {
+        display: flex;
+        gap: 6px;
+      }
+
+      .stat-strip {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+      }
+      .stat-card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .stat-card strong {
+        font-size: 17px;
+        line-height: 1.2;
+      }
+      .stat-card span {
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+
+      /* Capped Proportional Storage Map (Top 8 + Other so 40+ items never clip) */
+      .map-card {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .map-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .map-header h3 {
+        margin: 0;
+        font-size: 13.5px;
+      }
+      .map-header span {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      .treemap-bar {
+        display: flex;
+        width: 100%;
+        height: 82px;
+        border-radius: var(--radius-md);
+        overflow: hidden;
+        gap: 3px;
+        background: var(--bg-subtle);
+        padding: 3px;
+        border: 1px solid var(--border);
+      }
+      .treemap-tile {
+        border: none;
+        border-radius: 5px;
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        align-items: flex-start;
+        text-align: left;
+        cursor: pointer;
+        overflow: hidden;
+        min-width: 56px;
+        color: #fff;
+        font: inherit;
+      }
+      .treemap-tile.primary {
+        background: #2563eb;
+      }
+      .treemap-tile.primary:hover {
+        background: #1d4ed8;
+      }
+      .treemap-tile.secondary {
+        background: #0284c7;
+      }
+      .treemap-tile.other {
+        background: #475569;
+      }
+      .treemap-tile-name {
+        font-weight: 600;
+        font-size: 12.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 100%;
+      }
+      .treemap-tile-size {
+        font-size: 11.5px;
+        opacity: 0.92;
+        white-space: nowrap;
+      }
+
+      /* Selection action bar */
+      .selection-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 12px;
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        border-radius: var(--radius-md);
+        flex-wrap: wrap;
+      }
+      .selection-bar[hidden] {
+        display: none;
+      }
+
+      /* Data table */
+      .table-wrap {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+      }
+      th,
+      td {
+        padding: 8px 12px;
+        text-align: left;
+        border-bottom: 1px solid var(--border);
+        white-space: nowrap;
+      }
+      th {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--text-muted);
+        background: var(--bg-subtle);
+      }
+      .sort-btn {
+        background: none;
+        border: none;
+        padding: 0;
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      tbody tr:hover {
+        background: var(--bg-hover);
+      }
+      tbody tr.selected {
+        background: var(--bg-selected);
+      }
+      .num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .pager {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      /* Empty state */
+      .empty-card {
+        margin: auto;
+        max-width: 420px;
+        text-align: center;
+        padding: 32px 24px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
+      .empty-card h3 {
+        margin: 0;
+        font-size: 16px;
+      }
+      .empty-card p {
+        margin: 0;
+        color: var(--text-muted);
+      }
+
+      /* Progress bar */
+      .progress-track {
+        height: 8px;
+        border-radius: 999px;
+        background: var(--bg-subtle);
+        border: 1px solid var(--border);
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        background: var(--accent);
+        border-radius: 999px;
+      }
+
+      /* Persistent Bottom Status Bar */
+      .status-bar {
+        height: 30px;
+        flex-shrink: 0;
+        background: var(--bg-surface);
+        border-top: 1px solid var(--border);
+        padding: 0 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+      .status-group {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      .status-dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #10b981;
+        margin-right: 5px;
+      }
+      .status-dot.busy {
+        background: #3b82f6;
+      }
+
+      /* Confirmation Modal */
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.55);
+        display: grid;
+        place-items: center;
+        z-index: 100;
+        padding: 16px;
+      }
+      .modal-backdrop[hidden] {
+        display: none;
+      }
+      .modal {
+        width: 100%;
+        max-width: 500px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        box-shadow: var(--shadow-md);
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .modal h3 {
+        margin: 0;
+        font-size: 16px;
+      }
+      .modal-meta {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 12px;
+      }
+      .modal-paths {
+        max-height: 140px;
+        overflow-y: auto;
+        background: var(--bg-subtle);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 8px 10px;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .modal-footer {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 4px;
+      }
+
+      /* Visually hidden utility (preserves accessible name at narrow widths) */
+      @media (max-width: 860px) {
+        .nav-rail {
+          width: 60px;
+          padding: 10px 6px;
+          align-items: center;
+        }
+        .brand-text,
+        .rail-section-label,
+        .rail-badge {
+          display: none;
+        }
+        .rail-label {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          padding: 0;
+          margin: -1px;
+          overflow: hidden;
+          clip: rect(0, 0, 0, 0);
+          white-space: nowrap;
+          border: 0;
+        }
+        .rail-btn {
+          justify-content: center;
+          padding: 9px;
+          position: relative;
+        }
+        .list-pane {
+          width: 230px;
+        }
+        .stat-strip {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .filter-drawer {
+          grid-template-columns: repeat(2, minmax(120px, 1fr));
+        }
+        .path-pair-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="proto-bar" role="region" aria-label="Prototype controls">
+      <div>
+        <strong>PROPOSED DESIGN (Rev 2)</strong> · Synthetic fixture data · Not
+        live app state
+      </div>
+      <div class="proto-controls">
+        <button class="proto-btn" id="toggle-theme">Theme: Light</button>
+        <button class="proto-btn" id="toggle-syncing">
+          Simulate Active Sync
+        </button>
+        <button class="proto-btn" id="toggle-sniffer-empty">
+          Sniffer: Indexed
+        </button>
+        <button class="proto-btn" id="toggle-dup-state">
+          Duplicates: Results
+        </button>
+      </div>
+    </div>
+
+    <div class="app-frame">
+      <div class="app-body">
+        <nav class="nav-rail" aria-label="Main navigation">
+          <div class="brand">
+            <div class="brand-mark" aria-hidden="true">SF</div>
+            <div class="brand-text">
+              <div class="brand-title-row">
+                <strong>SyncForge</strong>
+                <span class="dev-badge">DEV</span>
+              </div>
+              <span>Desktop sync</span>
+            </div>
+          </div>
+
+          <div class="rail-section-label">Sync</div>
+          <button
+            class="rail-btn active"
+            data-view="pairs"
+            aria-current="page"
+            title="Folder pairs"
+          >
+            <span class="rail-icon" aria-hidden="true">⇄</span>
+            <span class="rail-label">Folder pairs</span>
+            <span class="rail-badge">3</span>
+          </button>
+          <button class="rail-btn" data-view="history" title="Sync history">
+            <span class="rail-icon" aria-hidden="true">◷</span>
+            <span class="rail-label">Sync history</span>
+          </button>
+
+          <div class="rail-section-label">Tools</div>
+          <button class="rail-btn" data-view="sniffer" title="Folder sniffer">
+            <span class="rail-icon" aria-hidden="true">◈</span>
+            <span class="rail-label">Folder sniffer</span>
+          </button>
+          <button class="rail-btn" data-view="duplicates" title="Duplicates">
+            <span class="rail-icon" aria-hidden="true">⊞</span>
+            <span class="rail-label">Duplicates</span>
+          </button>
+
+          <div class="rail-spacer"></div>
+          <button class="rail-btn" data-view="settings" title="Settings">
+            <span class="rail-icon" aria-hidden="true">⚙</span>
+            <span class="rail-label">Settings</span>
+          </button>
+        </nav>
+
+        <main class="workspace">
+          <!-- Shell-level RunQueuePanel slot (visible on all views when queue is active/parked) -->
+          <div
+            class="shell-queue-bar"
+            id="shell-queue-bar"
+            hidden
+            role="status"
+          >
+            <span
+              ><strong>Syncing Work Projects</strong> · 12 of 28 files copied
+              (42%) · 1 pair queued</span
+            >
+            <div style="display: flex; gap: 6px">
+              <button class="btn btn-sm" data-open-pairs>View progress</button>
+              <button class="btn btn-danger btn-sm">Cancel run</button>
+            </div>
+          </div>
+
+          <!-- VIEW 1: FOLDER PAIRS -->
+          <section
+            class="view active"
+            id="view-pairs"
+            aria-label="Folder pairs"
+          >
+            <div class="split-pane">
+              <aside class="list-pane">
+                <div class="list-pane-header">
+                  <div class="list-pane-title-row">
+                    <h2>Folder pairs</h2>
+                    <button class="btn btn-primary btn-sm">+ New pair</button>
+                  </div>
+                  <button class="btn btn-sm" style="width: 100%">
+                    Queue sync for 3 enabled pairs
+                  </button>
+                </div>
+                <div class="list-scroll" id="pair-list">
+                  <button
+                    class="list-card selected"
+                    aria-current="true"
+                    data-pair="projects"
+                  >
+                    <div class="list-card-top">
+                      <span class="list-card-title">Work Projects</span>
+                      <span class="pill pill-success">Watching</span>
+                    </div>
+                    <span
+                      class="list-card-path"
+                      title="D:\Work\Projects ↔ E:\Backups\Projects"
+                      >D:\Work\Projects ↔ E:\Backups\Projects</span
+                    >
+                    <div class="list-card-meta">
+                      <span>Synchronize</span>
+                      <span>·</span>
+                      <span>5 min ago</span>
+                    </div>
+                  </button>
+
+                  <button class="list-card" data-pair="docs">
+                    <div class="list-card-top">
+                      <span class="list-card-title">Studio Documents</span>
+                      <span class="pill">Scheduled</span>
+                    </div>
+                    <span
+                      class="list-card-path"
+                      title="C:\Users\Alex\Documents ↔ F:\Archive\Documents"
+                      >C:\Users\Alex\Documents ↔ F:\Archive\Documents</span
+                    >
+                    <div class="list-card-meta">
+                      <span>Echo</span>
+                      <span>·</span>
+                      <span>2 hours ago</span>
+                    </div>
+                  </button>
+
+                  <button class="list-card" data-pair="media">
+                    <div class="list-card-top">
+                      <span class="list-card-title">Photo Library</span>
+                      <span class="pill pill-warn">Paused</span>
+                    </div>
+                    <span
+                      class="list-card-path"
+                      title="C:\Users\Alex\Pictures ↔ G:\Drive\Pictures"
+                      >C:\Users\Alex\Pictures ↔ G:\Drive\Pictures</span
+                    >
+                    <div class="list-card-meta">
+                      <span>Contribute</span>
+                      <span>·</span>
+                      <span>3 days ago</span>
+                    </div>
+                  </button>
+                </div>
+              </aside>
+
+              <div class="detail-pane">
+                <div class="banner-warn" role="status">
+                  <span
+                    ><strong>Watch paused for Photo Library:</strong> Target
+                    drive G:\ is currently unavailable. Watching resumes
+                    automatically when accessible.</span
+                  >
+                  <button class="btn btn-sm">Open pair</button>
+                </div>
+
+                <div class="detail-header">
+                  <div>
+                    <h2>Work Projects</h2>
+                    <div class="list-card-meta">
+                      <span class="pill pill-accent"
+                        >Synchronize (Two-way)</span
+                      >
+                      <span class="pill pill-success">Watch active</span>
+                      <span>Conflict policy: Newer file wins</span>
+                    </div>
+                  </div>
+                  <div class="detail-actions">
+                    <button class="btn">Preview sync</button>
+                    <button class="btn btn-primary">Run sync</button>
+                    <button class="btn">Edit</button>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <h3>Folder roots</h3>
+                  <div class="path-pair-grid">
+                    <div class="path-box">
+                      <div class="path-box-label">Left folder</div>
+                      <div class="path-box-val" title="D:\Work\Projects">
+                        D:\Work\Projects
+                      </div>
+                      <div class="path-box-links">
+                        <button class="btn btn-sm" data-jump-sniffer>
+                          Sniff
+                        </button>
+                        <button class="btn btn-sm" data-jump-dups>
+                          Duplicates
+                        </button>
+                      </div>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      style="color: var(--text-muted); font-size: 16px"
+                      >⇄</span
+                    >
+                    <div class="path-box">
+                      <div class="path-box-label">Right folder</div>
+                      <div class="path-box-val" title="E:\Backups\Projects">
+                        E:\Backups\Projects
+                      </div>
+                      <div class="path-box-links">
+                        <button class="btn btn-sm" data-jump-sniffer>
+                          Sniff
+                        </button>
+                        <button class="btn btn-sm" data-jump-dups>
+                          Duplicates
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="detail-header" style="margin-bottom: 6px">
+                    <h3 style="margin: 0">Latest run</h3>
+                    <button class="btn btn-sm" data-jump-history>
+                      View pair history
+                    </button>
+                  </div>
+                  <div class="list-card-meta" style="margin-bottom: 8px">
+                    <span class="pill pill-success">Completed</span>
+                    <span
+                      >Today, 6:00 pm · 14 copied · 2 deleted · 0 errors</span
+                    >
+                  </div>
+                  <p style="margin: 0; color: var(--text-secondary)">
+                    Verified baseline is up to date. Preview before running to
+                    review pending changes.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 2: SYNC HISTORY -->
+          <section class="view" id="view-history" aria-label="Sync history">
+            <div class="split-pane">
+              <aside class="list-pane">
+                <div class="list-pane-header">
+                  <div class="list-pane-title-row">
+                    <h2>Sync history</h2>
+                    <span class="pill" id="history-hidden-pill"
+                      >18 unchanged hidden</span
+                    >
+                  </div>
+                  <select class="select" aria-label="Filter by pair">
+                    <option>All pairs</option>
+                    <option>Work Projects</option>
+                    <option>Studio Documents</option>
+                    <option>Photo Library</option>
+                  </select>
+                  <div class="toggle-row">
+                    <label>
+                      <input type="checkbox" id="hide-noop-runs" checked />
+                      Hide unchanged completed runs
+                    </label>
+                  </div>
+                </div>
+                <div class="list-scroll" id="history-list">
+                  <button class="list-card selected" aria-current="true">
+                    <div class="list-card-top">
+                      <span class="list-card-title">Work Projects</span>
+                      <span class="pill pill-success">Completed</span>
+                    </div>
+                    <div class="list-card-meta">Today, 6:00 pm</div>
+                    <div class="list-card-meta">
+                      <strong>14 copied · 2 deleted</strong>
+                    </div>
+                  </button>
+                  <button class="list-card">
+                    <div class="list-card-top">
+                      <span class="list-card-title">Studio Documents</span>
+                      <span class="pill pill-warn">With errors</span>
+                    </div>
+                    <div class="list-card-meta">Today, 4:15 pm</div>
+                    <div class="list-card-meta">
+                      <strong>0 copied · 0 deleted · 1 error</strong>
+                    </div>
+                  </button>
+                  <button class="list-card noop-run" hidden>
+                    <div class="list-card-top">
+                      <span class="list-card-title">Work Projects</span>
+                      <span class="pill">No changes</span>
+                    </div>
+                    <div class="list-card-meta">Today, 5:30 pm</div>
+                    <div class="list-card-meta">0 copied · 0 deleted</div>
+                  </button>
+                  <button class="list-card noop-run" hidden>
+                    <div class="list-card-top">
+                      <span class="list-card-title">Work Projects</span>
+                      <span class="pill">No changes</span>
+                    </div>
+                    <div class="list-card-meta">Today, 5:00 pm</div>
+                    <div class="list-card-meta">0 copied · 0 deleted</div>
+                  </button>
+                </div>
+              </aside>
+
+              <div class="detail-pane">
+                <div class="detail-header">
+                  <div>
+                    <h2>Work Projects · Run report</h2>
+                    <div class="list-card-meta">
+                      <span class="pill pill-success">Completed</span>
+                      <span
+                        >Today, 6:00:17 pm · Duration 2.4s · Automatic
+                        (Watch)</span
+                      >
+                    </div>
+                  </div>
+                  <div class="detail-actions">
+                    <button class="btn btn-sm">Export CSV</button>
+                    <button class="btn btn-sm">Export JSON</button>
+                  </div>
+                </div>
+
+                <div class="stat-strip">
+                  <div class="stat-card">
+                    <strong>14</strong><span>Copied / Updated</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong>2</strong><span>Moved to Recycle Bin</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong>0</strong><span>Skipped</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong>0</strong><span>Errors</span>
+                  </div>
+                </div>
+
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Path</th>
+                        <th>Action</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>designs/homepage-v2.fig</td>
+                        <td>Copy left → right</td>
+                        <td>
+                          <span class="pill pill-success">Completed</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>notes/release-checklist.md</td>
+                        <td>Copy right → left</td>
+                        <td>
+                          <span class="pill pill-success">Completed</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td>archive/draft-old.pdf</td>
+                        <td>Delete from right (Recycle Bin)</td>
+                        <td>
+                          <span class="pill pill-success">Completed</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 3: FOLDER SNIFFER -->
+          <section class="view" id="view-sniffer" aria-label="Folder sniffer">
+            <div class="sniffer-shell" id="sniffer-empty" hidden>
+              <div class="empty-card">
+                <div
+                  class="brand-mark"
+                  style="width: 40px; height: 40px; font-size: 18px"
+                >
+                  ◈
+                </div>
+                <h3>Find where your storage is going</h3>
+                <p>
+                  Scan a folder once, explore what’s using space, and safely
+                  recycle unwanted items.
+                </p>
+                <button class="btn btn-primary" id="sniffer-empty-cta">
+                  Choose folder to scan
+                </button>
+              </div>
+            </div>
+
+            <div class="sniffer-shell" id="sniffer-indexed">
+              <div class="sniffer-topbar">
+                <div class="sniffer-path-group">
+                  <span class="pill pill-success">Complete · 1.1s</span>
+                  <span class="sniffer-path" title="C:\Users\Alex\Pictures"
+                    >C:\Users\Alex\Pictures</span
+                  >
+                  <button class="btn btn-sm" title="View scan warnings">
+                    0 scan issues
+                  </button>
+                </div>
+                <div style="display: flex; gap: 8px">
+                  <button class="btn btn-sm">Refresh</button>
+                  <button class="btn btn-primary btn-sm">Change folder</button>
+                </div>
+              </div>
+
+              <div class="sniffer-toolbar">
+                <div style="display: flex; gap: 4px">
+                  <button class="btn btn-sm" disabled aria-label="Back">
+                    ←
+                  </button>
+                  <button class="btn btn-sm" disabled aria-label="Forward">
+                    →
+                  </button>
+                  <button class="btn btn-sm" disabled aria-label="Up">↑</button>
+                </div>
+                <div class="breadcrumbs" aria-label="Folder path">
+                  <button type="button">Pictures</button>
+                </div>
+                <select class="select" aria-label="Scope">
+                  <option>Current folder</option>
+                  <option>Largest files in subtree</option>
+                </select>
+                <input
+                  class="input"
+                  type="search"
+                  placeholder="Search names and paths…"
+                  style="width: 200px"
+                  aria-label="Search names and paths"
+                />
+                <button
+                  class="btn btn-sm"
+                  id="toggle-sniffer-filters"
+                  aria-expanded="false"
+                >
+                  Filters ▾
+                </button>
+              </div>
+
+              <!-- Collapsible Advanced Filters (preserves ALL existing filters + human-friendly units) -->
+              <div class="filter-drawer" id="sniffer-filter-drawer" hidden>
+                <label class="field-group">
+                  Item type
+                  <select class="select">
+                    <option>All items</option>
+                    <option>Folders</option>
+                    <option>Files</option>
+                    <option>Skipped links</option>
+                  </select>
+                </label>
+                <label class="field-group">
+                  Extension
+                  <input class="input" placeholder="e.g. mp4, png" />
+                </label>
+                <label class="field-group">
+                  Minimum size
+                  <div class="inline-pair">
+                    <input
+                      class="input"
+                      inputmode="numeric"
+                      placeholder="Any"
+                      style="width: 100%"
+                    />
+                    <select class="select" aria-label="Minimum size unit">
+                      <option>MB</option>
+                      <option>GB</option>
+                      <option>KB</option>
+                      <option>B</option>
+                    </select>
+                  </div>
+                </label>
+                <label class="field-group">
+                  Maximum size
+                  <div class="inline-pair">
+                    <input
+                      class="input"
+                      inputmode="numeric"
+                      placeholder="Any"
+                      style="width: 100%"
+                    />
+                    <select class="select" aria-label="Maximum size unit">
+                      <option>MB</option>
+                      <option>GB</option>
+                      <option>KB</option>
+                      <option>B</option>
+                    </select>
+                  </div>
+                </label>
+                <label class="field-group">
+                  Modified on or after
+                  <input class="input" type="date" />
+                </label>
+                <label class="field-group">
+                  Modified on or before
+                  <input class="input" type="date" />
+                </label>
+              </div>
+
+              <div class="stat-strip">
+                <div class="stat-card">
+                  <strong>1.9 GB</strong><span>Logical size</span>
+                </div>
+                <div class="stat-card">
+                  <strong>13</strong><span>Subfolders</span>
+                </div>
+                <div class="stat-card">
+                  <strong>1,222</strong><span>Files</span>
+                </div>
+                <div class="stat-card">
+                  <strong>2</strong><span>Zero-size items</span>
+                </div>
+              </div>
+
+              <!-- Capped Proportional Storage Map (Top 8 + Other) -->
+              <div class="map-card">
+                <div class="map-header">
+                  <div>
+                    <h3>Storage map</h3>
+                    <span
+                      >Top items proportional to logical size (remaining grouped
+                      in Other) · 1.9 GB shown</span
+                    >
+                  </div>
+                  <button class="btn btn-sm" id="toggle-map">Hide map</button>
+                </div>
+                <div class="treemap-bar" id="sniffer-map-bar">
+                  <button
+                    class="treemap-tile primary"
+                    style="flex: 90 1 0%"
+                    title="Screenshots — 1.89 GB (99.6%)"
+                  >
+                    <span class="treemap-tile-name">Screenshots</span>
+                    <span class="treemap-tile-size">1.89 GB · 99.6%</span>
+                  </button>
+                  <button
+                    class="treemap-tile secondary"
+                    style="flex: 6 1 0%"
+                    title="Exports — 6.7 MB (0.3%)"
+                  >
+                    <span class="treemap-tile-name">Exports</span>
+                    <span class="treemap-tile-size">6.7 MB</span>
+                  </button>
+                  <button
+                    class="treemap-tile other"
+                    style="flex: 4 1 0%"
+                    title="Other (3 items) — 504 B"
+                  >
+                    <span class="treemap-tile-name">Other (3)</span>
+                    <span class="treemap-tile-size">504 B</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Contextual Selection Action Bar -->
+              <div class="selection-bar" id="sniffer-selection-bar">
+                <div>
+                  <strong id="sniffer-sel-name">Screenshots</strong>
+                  <span
+                    style="color: var(--text-secondary); margin-left: 6px"
+                    id="sniffer-sel-meta"
+                    >Folder · 1.89 GB · 1,218 files</span
+                  >
+                </div>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button class="btn btn-sm">Open</button>
+                  <button class="btn btn-sm">Reveal in Explorer</button>
+                  <button class="btn btn-sm">Rename</button>
+                  <button class="btn btn-sm">Copy path</button>
+                  <button
+                    class="btn btn-danger btn-sm"
+                    id="sniffer-recycle-btn"
+                  >
+                    Move to Recycle Bin
+                  </button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>
+                        <button class="sort-btn" type="button">Name</button>
+                      </th>
+                      <th class="num" aria-sort="descending">
+                        <button class="sort-btn" type="button">
+                          Logical size ↓
+                        </button>
+                      </th>
+                      <th class="num">
+                        <button class="sort-btn" type="button">Files</button>
+                      </th>
+                      <th>
+                        <button class="sort-btn" type="button">Modified</button>
+                      </th>
+                      <th class="num">% of folder</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sniffer-rows">
+                    <tr
+                      tabindex="0"
+                      aria-selected="true"
+                      class="selected"
+                      data-kind="Folder"
+                      data-name="Screenshots"
+                      data-size="Folder · 1.89 GB · 1,218 files"
+                      data-path="C:\Users\Alex\Pictures\Screenshots"
+                    >
+                      <td>📁 Screenshots</td>
+                      <td class="num">1.89 GB</td>
+                      <td class="num">1,218</td>
+                      <td>01/12/2026, 10:26 am</td>
+                      <td class="num">99.6%</td>
+                    </tr>
+                    <tr
+                      tabindex="0"
+                      aria-selected="false"
+                      data-kind="Folder"
+                      data-name="Exports"
+                      data-size="Folder · 6.7 MB · 3 files"
+                      data-path="C:\Users\Alex\Pictures\Exports"
+                    >
+                      <td>📁 Exports</td>
+                      <td class="num">6.7 MB</td>
+                      <td class="num">3</td>
+                      <td>17/10/2026, 11:28 am</td>
+                      <td class="num">0.3%</td>
+                    </tr>
+                    <tr
+                      tabindex="0"
+                      aria-selected="false"
+                      data-kind="File"
+                      data-name="desktop.ini"
+                      data-size="File · 504 B"
+                      data-path="C:\Users\Alex\Pictures\desktop.ini"
+                    >
+                      <td>📄 desktop.ini</td>
+                      <td class="num">504 B</td>
+                      <td class="num">—</td>
+                      <td>26/07/2025, 9:51 pm</td>
+                      <td class="num">0.0%</td>
+                    </tr>
+                    <tr
+                      tabindex="0"
+                      aria-selected="false"
+                      data-kind="Folder"
+                      data-name="Archive"
+                      data-size="Folder · 0 B · 0 files"
+                      data-path="C:\Users\Alex\Pictures\Archive"
+                    >
+                      <td>📁 Archive</td>
+                      <td class="num">0 B</td>
+                      <td class="num">0</td>
+                      <td>29/08/2026, 8:12 am</td>
+                      <td class="num">0.0%</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <nav class="pager" aria-label="Results pages">
+                <button class="btn btn-sm" disabled>Previous</button>
+                <span>Page 1</span>
+                <button class="btn btn-sm" disabled>Next</button>
+              </nav>
+            </div>
+          </section>
+
+          <!-- VIEW 4: DUPLICATES -->
+          <section class="view" id="view-duplicates" aria-label="Duplicates">
+            <div class="sniffer-shell">
+              <div
+                class="sniffer-topbar"
+                style="flex-direction: column; align-items: stretch; gap: 6px"
+              >
+                <div
+                  style="
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    flex-wrap: wrap;
+                  "
+                >
+                  <input
+                    class="input"
+                    value="D:\Media\Archive"
+                    style="
+                      flex: 1;
+                      min-width: 220px;
+                      font-family: var(--mono);
+                      font-size: 12.5px;
+                    "
+                    aria-label="Folder to scan"
+                  />
+                  <button class="btn btn-sm">Browse…</button>
+                  <select
+                    class="select"
+                    id="dup-mode-select"
+                    aria-label="Match duplicates by"
+                  >
+                    <option value="hash">Exact content (BLAKE3 hash)</option>
+                    <option value="size">File size (heuristic)</option>
+                    <option value="filename">Filename (heuristic)</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm">Scan folder</button>
+                </div>
+                <p class="field-hint" id="dup-mode-hint">
+                  Safest option. Files are grouped by streamed BLAKE3 content
+                  hashes after a size check. In-app Recycle Bin is enabled.
+                </p>
+              </div>
+
+              <!-- Scanning state (fixed candidate file count + byte progress) -->
+              <div class="card" id="dup-scanning-card" hidden>
+                <div class="detail-header" style="margin-bottom: 10px">
+                  <div>
+                    <span class="pill pill-accent">Scanning · 21%</span>
+                    <h3 style="margin: 6px 0 0">Comparing file contents</h3>
+                  </div>
+                  <button class="btn btn-danger btn-sm">Cancel scan</button>
+                </div>
+                <div class="progress-track" style="margin-bottom: 8px">
+                  <div class="progress-fill" style="width: 21%"></div>
+                </div>
+                <div
+                  style="
+                    display: flex;
+                    justify-content: space-between;
+                    font-size: 12px;
+                    color: var(--text-secondary);
+                  "
+                >
+                  <span
+                    ><strong>42 of 184</strong> candidate files hashed · 3.2 GB
+                    of 15.0 GB</span
+                  >
+                  <span
+                    >Cancel is safe; no files are changed during analysis.</span
+                  >
+                </div>
+                <div
+                  style="
+                    margin-top: 6px;
+                    font-family: var(--mono);
+                    font-size: 11.5px;
+                    color: var(--text-muted);
+                  "
+                >
+                  D:\Media\Archive\2026\clip-014.mp4
+                </div>
+              </div>
+
+              <!-- Results state -->
+              <div
+                id="dup-results-wrap"
+                style="
+                  display: flex;
+                  flex-direction: column;
+                  gap: 12px;
+                  flex: 1;
+                  min-height: 0;
+                "
+              >
+                <div class="stat-strip">
+                  <div class="stat-card">
+                    <strong>12</strong><span>Duplicate groups</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong>1.4 GB</strong><span>Reclaimable space</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong>184</strong><span>Candidate files hashed</span>
+                  </div>
+                  <div class="stat-card">
+                    <strong id="dup-stat-mode">Exact hash</strong
+                    ><span>Match mode</span>
+                  </div>
+                </div>
+
+                <div
+                  class="split-pane"
+                  style="
+                    border: 1px solid var(--border);
+                    border-radius: var(--radius-lg);
+                    overflow: hidden;
+                    background: var(--bg-surface);
+                  "
+                >
+                  <aside class="list-pane" style="width: 270px">
+                    <div class="list-pane-header">
+                      <div class="list-pane-title-row">
+                        <h2 style="font-size: 13.5px">Duplicate groups</h2>
+                        <span class="pill">By savings</span>
+                      </div>
+                    </div>
+                    <div class="list-scroll">
+                      <button class="list-card selected" aria-current="true">
+                        <div class="list-card-top">
+                          <span class="list-card-title"
+                            >camera-roll-backup.mp4</span
+                          >
+                          <span class="pill pill-accent">3 copies</span>
+                        </div>
+                        <div class="list-card-meta">
+                          412 MB each · 824 MB reclaimable
+                        </div>
+                      </button>
+                      <button class="list-card">
+                        <div class="list-card-top">
+                          <span class="list-card-title"
+                            >product-demo-final.mov</span
+                          >
+                          <span class="pill">2 copies</span>
+                        </div>
+                        <div class="list-card-meta">
+                          280 MB each · 280 MB reclaimable
+                        </div>
+                      </button>
+                    </div>
+                  </aside>
+
+                  <div class="detail-pane" style="padding: 16px">
+                    <div class="detail-header">
+                      <div>
+                        <h3
+                          style="margin: 0 0 4px; font-size: 15px"
+                          id="dup-group-heading"
+                        >
+                          Exact match · 3 copies (412 MB each)
+                        </h3>
+                        <span
+                          style="font-size: 12px; color: var(--text-muted)"
+                          id="dup-group-sub"
+                        >
+                          One copy is protected as the Keeper. Click “Set as
+                          Keeper” on any row to change which copy is protected.
+                        </span>
+                      </div>
+                      <button
+                        class="btn btn-danger btn-sm"
+                        id="dup-recycle-btn"
+                      >
+                        Move selected to Recycle Bin (1)
+                      </button>
+                    </div>
+
+                    <div
+                      class="banner-warn"
+                      id="dup-heuristic-warn"
+                      hidden
+                      role="status"
+                    >
+                      <span
+                        >In-app Recycle Bin is disabled for heuristic modes
+                        (File size / Filename) because files may have different
+                        contents. Use <strong>Open in Explorer</strong> to
+                        inspect before deleting.</span
+                      >
+                    </div>
+
+                    <div class="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style="width: 34px"></th>
+                            <th>Path</th>
+                            <th class="num">Size</th>
+                            <th>Role</th>
+                            <th>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody id="dup-member-rows">
+                          <tr
+                            data-member="0"
+                            data-path="D:\Media\Archive\2026\camera-roll-backup.mp4"
+                          >
+                            <td>
+                              <input
+                                type="checkbox"
+                                disabled
+                                aria-label="Protected keeper copy"
+                              />
+                            </td>
+                            <td
+                              style="font-family: var(--mono); font-size: 12px"
+                            >
+                              D:\Media\Archive\2026\camera-roll-backup.mp4
+                            </td>
+                            <td class="num">412 MB</td>
+                            <td>
+                              <span class="pill pill-success">Keeper</span>
+                            </td>
+                            <td>
+                              <button class="btn btn-sm">
+                                Open in Explorer
+                              </button>
+                            </td>
+                          </tr>
+                          <tr
+                            class="selected"
+                            data-member="1"
+                            data-path="D:\Media\Archive\Imports\camera-roll-backup.mp4"
+                          >
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked
+                                aria-label="Select duplicate copy"
+                              />
+                            </td>
+                            <td
+                              style="font-family: var(--mono); font-size: 12px"
+                            >
+                              D:\Media\Archive\Imports\camera-roll-backup.mp4
+                            </td>
+                            <td class="num">412 MB</td>
+                            <td>
+                              <button class="btn btn-sm" data-set-keeper="1">
+                                Set as Keeper
+                              </button>
+                            </td>
+                            <td>
+                              <button class="btn btn-sm">
+                                Open in Explorer
+                              </button>
+                            </td>
+                          </tr>
+                          <tr
+                            data-member="2"
+                            data-path="D:\Media\Archive\Temp\camera-roll-backup (1).mp4"
+                          >
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label="Select duplicate copy"
+                              />
+                            </td>
+                            <td
+                              style="font-family: var(--mono); font-size: 12px"
+                            >
+                              D:\Media\Archive\Temp\camera-roll-backup (1).mp4
+                            </td>
+                            <td class="num">412 MB</td>
+                            <td>
+                              <button class="btn btn-sm" data-set-keeper="2">
+                                Set as Keeper
+                              </button>
+                            </td>
+                            <td>
+                              <button class="btn btn-sm">
+                                Open in Explorer
+                              </button>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- VIEW 5: SETTINGS -->
+          <section class="view" id="view-settings" aria-label="Settings">
+            <div class="detail-pane" style="max-width: 760px">
+              <div class="detail-header">
+                <div>
+                  <h2>Settings</h2>
+                  <p style="margin: 0; color: var(--text-muted)">
+                    Defaults for new folder pairs, manual sync runs, and
+                    appearance.
+                  </p>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3>Sync defaults</h3>
+                <div style="display: flex; flex-direction: column; gap: 12px">
+                  <label class="field-group" style="max-width: 320px">
+                    Default conflict policy for new pairs
+                    <select class="select">
+                      <option>Newer file wins</option>
+                      <option>Always use left</option>
+                      <option>Always use right</option>
+                      <option>Keep both files</option>
+                      <option>Ask before resolving</option>
+                    </select>
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 8px">
+                    <input type="checkbox" checked /> Confirm before starting a
+                    manual sync
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 8px">
+                    <input type="checkbox" checked /> Move deleted files to the
+                    Recycle Bin
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 8px">
+                    <input type="checkbox" /> Verify file hashes after copying
+                  </label>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3>Appearance</h3>
+                <label class="field-group" style="max-width: 240px">
+                  Theme
+                  <select class="select" id="settings-theme-select">
+                    <option value="system">System default</option>
+                    <option value="light" selected>Light</option>
+                    <option value="dark">Dark</option>
+                  </select>
+                </label>
+              </div>
+
+              <p class="field-hint" role="status">
+                Settings are saved automatically on this computer when local
+                storage is available.
+              </p>
+            </div>
+          </section>
+        </main>
+      </div>
+
+      <!-- Persistent Bottom Status Bar -->
+      <footer class="status-bar" role="status" aria-live="polite">
+        <div class="status-group">
+          <span
+            ><span class="status-dot" id="status-dot"></span
+            ><span id="status-text"
+              >Idle · Watch active on 1 pair (1 paused)</span
+            ></span
+          >
+        </div>
+        <div class="status-group">
+          <span>v0.13.0</span>
+          <span>Tray active</span>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Safe Recycle Bin Confirmation Modal -->
+    <div
+      class="modal-backdrop"
+      id="recycle-modal"
+      hidden
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="recycle-modal-title"
+      aria-describedby="recycle-modal-desc"
+    >
+      <div class="modal">
+        <h3 id="recycle-modal-title">Move to Recycle Bin?</h3>
+        <p
+          style="margin: 0; color: var(--text-secondary)"
+          id="recycle-modal-desc"
+        >
+          SyncForge will re-verify live file identity (and live Keeper copy for
+          exact duplicates) immediately before moving to the Windows Recycle
+          Bin.
+        </p>
+        <div class="modal-meta" id="recycle-modal-meta"></div>
+        <div class="modal-paths" id="recycle-modal-paths"></div>
+        <div class="modal-footer">
+          <button class="btn" id="recycle-cancel">Cancel</button>
+          <button class="btn btn-danger-solid" id="recycle-confirm">
+            Move to Recycle Bin
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const navBtns = document.querySelectorAll(".rail-btn[data-view]");
+      const views = document.querySelectorAll(".view");
+      function openView(id) {
+        navBtns.forEach((b) => {
+          const active = b.dataset.view === id;
+          b.classList.toggle("active", active);
+          if (active) b.setAttribute("aria-current", "page");
+          else b.removeAttribute("aria-current");
+        });
+        views.forEach((v) =>
+          v.classList.toggle("active", v.id === `view-${id}`),
+        );
+      }
+      navBtns.forEach((b) =>
+        b.addEventListener("click", () => openView(b.dataset.view)),
+      );
+
+      document
+        .querySelectorAll("[data-jump-sniffer]")
+        .forEach((el) =>
+          el.addEventListener("click", () => openView("sniffer")),
+        );
+      document
+        .querySelectorAll("[data-jump-dups]")
+        .forEach((el) =>
+          el.addEventListener("click", () => openView("duplicates")),
+        );
+      document
+        .querySelector("[data-jump-history]")
+        .addEventListener("click", () => openView("history"));
+      document
+        .querySelector("[data-open-pairs]")
+        .addEventListener("click", () => openView("pairs"));
+
+      // Theme toggle (supports system / light / dark)
+      const themeBtn = document.getElementById("toggle-theme");
+      const themeSelect = document.getElementById("settings-theme-select");
+      function setTheme(next) {
+        document.documentElement.dataset.theme = next;
+        const label =
+          next === "dark" ? "Dark" : next === "system" ? "System" : "Light";
+        themeBtn.textContent = `Theme: ${label}`;
+        themeSelect.value = next;
+      }
+      themeBtn.addEventListener("click", () => {
+        const cur = document.documentElement.dataset.theme;
+        setTheme(
+          cur === "light" ? "dark" : cur === "dark" ? "system" : "light",
+        );
+      });
+      themeSelect.addEventListener("change", (e) => setTheme(e.target.value));
+
+      // Active sync simulation (unlocked navigation + shell queue bar)
+      let syncing = false;
+      const syncBtn = document.getElementById("toggle-syncing");
+      const statusDot = document.getElementById("status-dot");
+      const statusText = document.getElementById("status-text");
+      const queueBar = document.getElementById("shell-queue-bar");
+      syncBtn.addEventListener("click", () => {
+        syncing = !syncing;
+        syncBtn.classList.toggle("active", syncing);
+        statusDot.classList.toggle("busy", syncing);
+        queueBar.hidden = !syncing;
+        statusText.textContent = syncing
+          ? "Syncing Work Projects (42% · 12 of 28 files) — navigation stays available"
+          : "Idle · Watch active on 1 pair (1 paused)";
+      });
+
+      // History hide no-op toggle
+      const hideNoop = document.getElementById("hide-noop-runs");
+      const noopRows = document.querySelectorAll(".noop-run");
+      const hiddenPill = document.getElementById("history-hidden-pill");
+      hideNoop.addEventListener("change", () => {
+        noopRows.forEach((r) => (r.hidden = hideNoop.checked));
+        hiddenPill.hidden = !hideNoop.checked;
+      });
+
+      // Sniffer empty / indexed toggle
+      let snifferEmpty = false;
+      const snifferEmptyBtn = document.getElementById("toggle-sniffer-empty");
+      const snifferEmptyEl = document.getElementById("sniffer-empty");
+      const snifferIndexedEl = document.getElementById("sniffer-indexed");
+      function setSnifferEmpty(v) {
+        snifferEmpty = v;
+        snifferEmptyEl.hidden = !v;
+        snifferIndexedEl.hidden = v;
+        snifferEmptyBtn.textContent = v ? "Sniffer: Empty" : "Sniffer: Indexed";
+      }
+      snifferEmptyBtn.addEventListener("click", () =>
+        setSnifferEmpty(!snifferEmpty),
+      );
+      document
+        .getElementById("sniffer-empty-cta")
+        .addEventListener("click", () => setSnifferEmpty(false));
+
+      // Sniffer collapsible filters & map
+      const filterBtn = document.getElementById("toggle-sniffer-filters");
+      const filterDrawer = document.getElementById("sniffer-filter-drawer");
+      filterBtn.addEventListener("click", () => {
+        const open = filterDrawer.hidden;
+        filterDrawer.hidden = !open;
+        filterBtn.setAttribute("aria-expanded", String(open));
+        filterBtn.textContent = open ? "Filters ▴" : "Filters ▾";
+      });
+      const toggleMapBtn = document.getElementById("toggle-map");
+      const mapBar = document.getElementById("sniffer-map-bar");
+      toggleMapBtn.addEventListener("click", () => {
+        mapBar.hidden = !mapBar.hidden;
+        toggleMapBtn.textContent = mapBar.hidden ? "Show map" : "Hide map";
+      });
+
+      // Sniffer row selection (mouse + Enter/Space keyboard)
+      let selectedSniffer = {
+        kind: "Folder",
+        name: "Screenshots",
+        size: "Folder · 1.89 GB · 1,218 files",
+        path: "C:\\Users\\Alex\\Pictures\\Screenshots",
+      };
+      function selectSnifferRow(tr) {
+        document.querySelectorAll("#sniffer-rows tr").forEach((r) => {
+          r.classList.remove("selected");
+          r.setAttribute("aria-selected", "false");
+        });
+        tr.classList.add("selected");
+        tr.setAttribute("aria-selected", "true");
+        selectedSniffer = {
+          kind: tr.dataset.kind,
+          name: tr.dataset.name,
+          size: tr.dataset.size,
+          path: tr.dataset.path,
+        };
+        document.getElementById("sniffer-sel-name").textContent =
+          selectedSniffer.name;
+        document.getElementById("sniffer-sel-meta").textContent =
+          selectedSniffer.size;
+      }
+      document.querySelectorAll("#sniffer-rows tr").forEach((tr) => {
+        tr.addEventListener("click", () => selectSnifferRow(tr));
+        tr.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            selectSnifferRow(tr);
+          }
+        });
+      });
+
+      // Duplicates state + mode safety toggle
+      let dupScanning = false;
+      const dupToggleBtn = document.getElementById("toggle-dup-state");
+      const dupScanningCard = document.getElementById("dup-scanning-card");
+      const dupResultsWrap = document.getElementById("dup-results-wrap");
+      dupToggleBtn.addEventListener("click", () => {
+        dupScanning = !dupScanning;
+        dupScanningCard.hidden = !dupScanning;
+        dupResultsWrap.style.display = dupScanning ? "none" : "flex";
+        dupToggleBtn.textContent = dupScanning
+          ? "Duplicates: Scanning"
+          : "Duplicates: Results";
+      });
+
+      const dupModeSelect = document.getElementById("dup-mode-select");
+      const dupModeHint = document.getElementById("dup-mode-hint");
+      const dupHeuristicWarn = document.getElementById("dup-heuristic-warn");
+      const dupRecycleBtn = document.getElementById("dup-recycle-btn");
+      const dupStatMode = document.getElementById("dup-stat-mode");
+      const dupGroupHeading = document.getElementById("dup-group-heading");
+      dupModeSelect.addEventListener("change", () => {
+        const m = dupModeSelect.value;
+        const isExact = m === "hash";
+        dupHeuristicWarn.hidden = isExact;
+        dupRecycleBtn.disabled = !isExact;
+        dupStatMode.textContent = isExact
+          ? "Exact hash"
+          : m === "size"
+            ? "File size"
+            : "Filename";
+        dupModeHint.textContent = isExact
+          ? "Safest option. Files are grouped by streamed BLAKE3 content hashes after a size check. In-app Recycle Bin is enabled."
+          : m === "size"
+            ? "Heuristic candidate finder. Same-sized files may have different contents; inspect in Explorer before removing."
+            : "Heuristic candidate finder. Matching filenames may differ in size and content; inspect in Explorer before removing.";
+        dupGroupHeading.textContent =
+          m === "filename"
+            ? "Filename match · 3 files (sizes may differ)"
+            : isExact
+              ? "Exact match · 3 copies (412 MB each)"
+              : "Size match · 3 files (412 MB each)";
+      });
+
+      // Accessible Recycle Bin confirmation modal (focus Cancel, Escape, restore trigger focus)
+      const modal = document.getElementById("recycle-modal");
+      const modalMeta = document.getElementById("recycle-modal-meta");
+      const modalPaths = document.getElementById("recycle-modal-paths");
+      const cancelBtn = document.getElementById("recycle-cancel");
+      let lastTrigger = null;
+
+      function openRecycleModal(trigger, metaPills, paths) {
+        lastTrigger = trigger;
+        modalMeta.innerHTML = metaPills
+          .map((t) => `<span class="pill pill-warn">${t}</span>`)
+          .join("");
+        modalPaths.innerHTML = paths.map((p) => `<div>${p}</div>`).join("");
+        modal.hidden = false;
+        cancelBtn.focus();
+      }
+      function closeRecycleModal() {
+        modal.hidden = true;
+        lastTrigger?.focus();
+      }
+      document
+        .getElementById("sniffer-recycle-btn")
+        .addEventListener("click", (e) =>
+          openRecycleModal(
+            e.currentTarget,
+            [selectedSniffer.size],
+            [selectedSniffer.path],
+          ),
+        );
+      dupRecycleBtn.addEventListener("click", (e) =>
+        openRecycleModal(
+          e.currentTarget,
+          [
+            "Exact content duplicate",
+            "1 file · 412 MB",
+            "Keeper remains protected",
+          ],
+          ["D:\\Media\\Archive\\Imports\\camera-roll-backup.mp4"],
+        ),
+      );
+      cancelBtn.addEventListener("click", closeRecycleModal);
+      document
+        .getElementById("recycle-confirm")
+        .addEventListener("click", closeRecycleModal);
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !modal.hidden) closeRecycleModal();
+      });
+    </script>
+  </body>
+</html>

@@ -6,6 +6,7 @@ import {
   clearRunSelection,
   loadHistory,
   selectRun,
+  setHideUnchanged,
   setPairFilter,
 } from "../../store/historyStore";
 import type { HistoryStoreState } from "../../store/historyStore";
@@ -18,6 +19,7 @@ function formatTimestamp(ms: number): string {
 const selectHistoryList = (s: HistoryStoreState) => ({
   runs: s.runs,
   pairFilter: s.pairFilter,
+  hideUnchanged: s.hideUnchanged,
   selectedRunId: s.selectedRunId,
   loading: s.loading,
   error: s.error,
@@ -35,18 +37,30 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
     () => pairs.map((p) => ({ id: p.id, name: p.name })),
     [pairs],
   );
-  const { runs, pairFilter, selectedRunId, loading, error } =
+  const { runs, pairFilter, hideUnchanged, selectedRunId, loading, error } =
     useHistoryStore(selectHistoryList);
   const historyLoadedRef = useRef(false);
 
   useEffect(() => {
-    if (!active || historyLoadedRef.current) {
-      return;
+    if (!active) return;
+    if (!historyLoadedRef.current) {
+      historyLoadedRef.current = true;
+      void loadHistory();
     }
-    historyLoadedRef.current = true;
-    void loadHistory();
     if (initialRunId) void selectRun(initialRunId);
   }, [active, initialRunId]);
+
+  useEffect(() => {
+    if (
+      active &&
+      !loading &&
+      runs.length > 0 &&
+      !selectedRunId &&
+      !initialRunId
+    ) {
+      void selectRun(runs[0].runId);
+    }
+  }, [active, loading, runs, selectedRunId, initialRunId]);
 
   const pairNameById = useMemo(
     () => new Map(pairNames.map((p) => [p.id, p.name])),
@@ -75,6 +89,14 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
               ))}
             </select>
           </label>
+          <label className="history-noop-toggle">
+            <input
+              type="checkbox"
+              checked={hideUnchanged}
+              onChange={(e) => setHideUnchanged(e.target.checked)}
+            />
+            Hide unchanged completed runs
+          </label>
         </header>
 
         {loading && <p className="history-status">Loading history…</p>}
@@ -84,7 +106,16 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
           </p>
         )}
 
-        {!loading && runs.length === 0 && (
+        {!loading && runs.length === 0 && hideUnchanged && (
+          <div className="history-empty-filtered">
+            <p>No runs with file changes found.</p>
+            <button type="button" onClick={() => setHideUnchanged(false)}>
+              Show unchanged runs
+            </button>
+          </div>
+        )}
+
+        {!loading && runs.length === 0 && !hideUnchanged && (
           <p className="history-status">No sync runs recorded yet.</p>
         )}
 
@@ -93,6 +124,7 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
             <li key={run.runId}>
               <button
                 type="button"
+                aria-current={run.runId === selectedRunId ? "true" : undefined}
                 className={
                   run.runId === selectedRunId
                     ? "history-run-item selected"
