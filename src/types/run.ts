@@ -12,7 +12,7 @@ export type SyncProgressPhase =
 export interface SyncProgress {
   runId: string;
   pairId: string;
-  phase: SyncProgressPhase | string;
+  phase: SyncProgressPhase | (string & {});
   current: number;
   total: number;
   path?: string;

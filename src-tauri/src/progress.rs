@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn borrowed_updates_are_coalesced_and_suppressed_after_terminal() {
         let mut emitted = 0usize;
-        let mut sink = ProgressCoalescer::with_clock(|_| emitted += 1, || Instant::now());
+        let mut sink = ProgressCoalescer::with_clock(|_| emitted += 1, Instant::now);
         sink.push_event(ProgressEvent::Update(ProgressUpdate {
             run_id: "run",
             pair_id: "pair",

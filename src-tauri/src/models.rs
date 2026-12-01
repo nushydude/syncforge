@@ -78,6 +78,34 @@ pub enum SyncAction {
     Skip { path: String, reason: String },
 }
 
+impl SyncAction {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::CopyLeftToRight { path }
+            | Self::CopyRightToLeft { path }
+            | Self::DeleteLeft { path }
+            | Self::DeleteRight { path }
+            | Self::CreateDirLeft { path }
+            | Self::CreateDirRight { path }
+            | Self::Conflict { path, .. }
+            | Self::Skip { path, .. } => path,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::CopyLeftToRight { .. } => "copyLeftToRight",
+            Self::CopyRightToLeft { .. } => "copyRightToLeft",
+            Self::DeleteLeft { .. } => "deleteLeft",
+            Self::DeleteRight { .. } => "deleteRight",
+            Self::CreateDirLeft { .. } => "createDirLeft",
+            Self::CreateDirRight { .. } => "createDirRight",
+            Self::Conflict { .. } => "conflict",
+            Self::Skip { .. } => "skip",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPlan {

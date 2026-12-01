@@ -157,6 +157,7 @@ describe("FolderSnifferView", () => {
     await act(async () => {
       eventHarness.handler?.({ payload: scan });
       resolveStart({ ...scan, status: "queued", revision: 1 });
+      await Promise.resolve();
     });
     expect(await screen.findByText("completed")).toBeInTheDocument();
   });

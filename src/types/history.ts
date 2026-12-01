@@ -31,7 +31,7 @@ export interface RunItem {
 export interface RunDetail {
   report: RunReport;
   items: RunItem[];
-  nextCursor?: number;
+  nextCursor?: number | null;
 }
 
 export type RunActionFilter =
