@@ -38,3 +38,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[lints.clippy]
+await_holding_lock = "deny"
+large_futures = "warn"

@@ -152,21 +152,7 @@ fn watch_plan_fingerprint(
     prepared: &crate::engine::PreparedPlan,
 ) -> String {
     use std::collections::BTreeSet;
-    let paths: BTreeSet<&str> = prepared
-        .plan
-        .actions
-        .iter()
-        .map(|action| match action {
-            SyncAction::CopyLeftToRight { path }
-            | SyncAction::CopyRightToLeft { path }
-            | SyncAction::DeleteLeft { path }
-            | SyncAction::DeleteRight { path }
-            | SyncAction::CreateDirLeft { path }
-            | SyncAction::CreateDirRight { path }
-            | SyncAction::Conflict { path, .. }
-            | SyncAction::Skip { path, .. } => path.as_str(),
-        })
-        .collect();
+    let paths: BTreeSet<&str> = prepared.plan.actions.iter().map(SyncAction::path).collect();
     let selected = |entries: &[crate::models::FileEntry]| {
         entries
             .iter()
@@ -189,16 +175,7 @@ const MAX_FAILED_WATCH_ACTIONS: usize = 1_024;
 const OVERFLOW_FINGERPRINT: &str = "\0whole-plan";
 
 fn watch_action_path(action: &SyncAction) -> &str {
-    match action {
-        SyncAction::CopyLeftToRight { path }
-        | SyncAction::CopyRightToLeft { path }
-        | SyncAction::DeleteLeft { path }
-        | SyncAction::DeleteRight { path }
-        | SyncAction::CreateDirLeft { path }
-        | SyncAction::CreateDirRight { path }
-        | SyncAction::Conflict { path, .. }
-        | SyncAction::Skip { path, .. } => path,
-    }
+    action.path()
 }
 
 fn watch_action_evidence(

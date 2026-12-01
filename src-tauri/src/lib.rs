@@ -136,7 +136,6 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            commands::greet,
             commands::dialog::pick_folder,
             commands::dialog::path_exists,
             commands::dialog::paths_equal,

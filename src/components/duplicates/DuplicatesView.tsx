@@ -495,7 +495,7 @@ export function DuplicatesView() {
             onClick={() => void scan()}
             disabled={scanning || cleaning || loadingJob}
           >
-            {scanning ? phaseLabel(job!) : "Scan folder"}
+            {scanning ? phaseLabel(job) : "Scan folder"}
           </button>
           {scanning && (
             <button

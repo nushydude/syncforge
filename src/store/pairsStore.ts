@@ -207,9 +207,7 @@ export function subscribePairs(listener: Listener): () => void {
   return () => listeners.delete(listener);
 }
 
-async function refreshScheduleDescription(
-  pair: FolderPair | null,
-): Promise<void> {
+function refreshScheduleDescription(pair: FolderPair | null): void {
   if (!pair?.scheduleEnabled || !pair.scheduleCron?.trim()) {
     state = { ...state, scheduleDescription: null, scheduleError: null };
     emit();
@@ -621,7 +619,7 @@ export async function saveEditing(): Promise<boolean> {
     clearPairPreview(scheduled.id);
     emit();
     refreshWatchWarning(state.editing);
-    await refreshScheduleDescription(state.editing);
+    refreshScheduleDescription(state.editing);
     return true;
   } catch (e) {
     state = {

@@ -67,9 +67,9 @@ describe("historyStore", () => {
     expect(historyApi.getHistory).toHaveBeenCalledWith(null);
   });
 
-  it("filters by pair id", async () => {
+  it("filters by pair id", () => {
     vi.mocked(historyApi.getHistory).mockResolvedValue([runA]);
-    await setPairFilter("pair-1");
+    setPairFilter("pair-1");
     expect(getHistoryState().pairFilter).toBe("pair-1");
     expect(historyApi.getHistory).toHaveBeenCalledWith("pair-1");
   });

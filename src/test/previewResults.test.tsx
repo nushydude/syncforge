@@ -86,12 +86,13 @@ describe("PreviewResults", () => {
         cursor: 200,
         actions: [{ kind: "deleteLeft", path: "stale.txt" }],
       });
+      await Promise.resolve();
     });
     expect(screen.getByText("fresh.txt")).toBeInTheDocument();
     expect(screen.queryByText("stale.txt")).not.toBeInTheDocument();
   });
 
-  it("paginates large result sets", async () => {
+  it("paginates large result sets", () => {
     const { getByRole } = render(<PreviewResults plan={plan} />);
     expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
     expect(screen.getByText("file-0.txt")).toBeInTheDocument();

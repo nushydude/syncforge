@@ -164,13 +164,15 @@ export function FolderSnifferView() {
           nextPage = undefined;
           nextSummary = undefined;
         }
-        if (!nextPage || !nextSummary)
-          throw {
+        if (!nextPage || !nextSummary) {
+          const stale: SnifferError = {
             code: "staleCursor",
             operation: "query",
             retryable: true,
             message: "The index changed while loading. Refresh the results.",
-          } satisfies SnifferError;
+          };
+          throw Object.assign(new Error(stale.message), stale);
+        }
         if (token !== requestToken.current) return;
         if (commit) {
           setPage(nextPage);

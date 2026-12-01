@@ -31,7 +31,7 @@ export interface PendingConflicts {
   conflicts: ConflictAction[];
   planId: string;
   cursor: number;
-  nextCursor?: number;
+  nextCursor?: number | null;
   total: number;
   loading: boolean;
   pageError?: { cursor: number; message: string; stale: boolean };

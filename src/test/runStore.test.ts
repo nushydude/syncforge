@@ -35,11 +35,11 @@ const listenHandlers: Record<string, (event: { payload: unknown }) => void> =
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(
-    async (event: string, handler: (event: { payload: unknown }) => void) => {
+    (event: string, handler: (event: { payload: unknown }) => void) => {
       listenHandlers[event] = handler;
-      return () => {
+      return Promise.resolve(() => {
         delete listenHandlers[event];
-      };
+      });
     },
   ),
 }));

@@ -38,8 +38,23 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify version consistency and release tag
+        shell: bash
+        run: |
+          pnpm run check:version
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v${PKG_VERSION}" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match package.json version v${PKG_VERSION}"
+            exit 1
+          fi
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0

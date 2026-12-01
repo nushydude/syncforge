@@ -42,12 +42,12 @@ export interface PreviewSummary extends SyncPlan {
   actionCounts?: Record<string, number>;
   actionCount?: number;
   conflictCount?: number;
-  nextCursor?: number;
+  nextCursor?: number | null;
 }
 
 export interface PreviewActionPage {
   planId: string;
   cursor: number;
-  nextCursor?: number;
+  nextCursor?: number | null;
   actions: SyncAction[];
 }

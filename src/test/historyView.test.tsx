@@ -2,15 +2,14 @@ import { render } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HistoryView } from "../components/history/HistoryView";
 
-const loadHistory = vi.fn().mockResolvedValue(undefined);
-const loadPairs = vi.fn().mockResolvedValue(undefined);
+const loadHistory = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+const loadPairs = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
 
 vi.mock("../store/historyStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../store/historyStore")>();
   return {
     ...actual,
-    loadHistory: (...args: Parameters<typeof loadHistory>) =>
-      loadHistory(...args),
+    loadHistory: () => loadHistory(),
   };
 });
 
@@ -18,7 +17,7 @@ vi.mock("../store/pairsStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../store/pairsStore")>();
   return {
     ...actual,
-    loadPairs: (...args: Parameters<typeof loadPairs>) => loadPairs(...args),
+    loadPairs: () => loadPairs(),
   };
 });
 
