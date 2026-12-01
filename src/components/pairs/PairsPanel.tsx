@@ -29,7 +29,7 @@ import { PairList } from "./PairList";
 
 const selectPairsPanel = (s: PairsStoreState) => ({
   pairs: s.pairs,
-  editing: s.editing,
+  hasEditing: s.editing !== null,
   editorOpen: s.editorOpen,
   selectedId: s.selectedId,
   loading: s.loading,
@@ -52,7 +52,7 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
     setReportRunId(runId);
     setSection("history");
   }, []);
-  const { pairs, editing, editorOpen, selectedId, loading, error } =
+  const { pairs, hasEditing, editorOpen, selectedId, loading, error } =
     usePairsStore(selectPairsPanel);
   const stalePairId = usePairsStore(selectStalePairId);
   const watchSkipped = useRunStore(selectWatchSkipped);
@@ -87,7 +87,7 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
     void ensureProgressListener();
   }, []);
 
-  const showEmpty = !loading && pairs.length === 0 && editing === null;
+  const showEmpty = !loading && pairs.length === 0 && !hasEditing;
 
   const skippedPairName =
     watchSkipped && pairs.find((p) => p.id === watchSkipped.pairId)?.name;
@@ -200,7 +200,7 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
                     Create your first pair
                   </button>
                 </div>
-              ) : editing && editorOpen ? (
+              ) : hasEditing && editorOpen ? (
                 <PairEditor onViewReport={openRunReport} />
               ) : selectedPair ? (
                 <PairDetails pair={selectedPair} onViewReport={openRunReport} />

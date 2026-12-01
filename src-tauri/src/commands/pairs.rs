@@ -28,19 +28,27 @@ fn validate_pair_paths(left: &str, right: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn list_pairs(state: State<'_, Arc<AppState>>) -> Result<Vec<FolderPair>, String> {
-    state.db.list_pairs().map_err(|e| e.to_string())
+pub async fn list_pairs(state: State<'_, Arc<AppState>>) -> Result<Vec<FolderPair>, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || state.db.list_pairs().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("list_pairs task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_last_synced_at_by_pair(
+pub async fn get_last_synced_at_by_pair(
     state: State<'_, Arc<AppState>>,
 ) -> Result<HashMap<String, i64>, String> {
-    state.db.last_synced_at_by_pair().map_err(|e| e.to_string())
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.db.last_synced_at_by_pair().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_last_synced_at_by_pair task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn save_pair(
+pub async fn save_pair(
     pair: FolderPair,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -57,30 +65,41 @@ pub fn save_pair(
 
     validate_pair_paths(&pair.left_path, &pair.right_path)?;
 
-    let saved = state.db.save_pair(&pair).map_err(|e| e.to_string())?;
-
-    let _ = refresh_watch_service(&app, &state);
-    refresh_schedule_service(&app, &state)?;
-    Ok(saved)
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = state.db.save_pair(&pair).map_err(|e| e.to_string())?;
+        let _ = refresh_watch_service(&app, &state);
+        refresh_schedule_service(&app, &state)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| format!("save_pair task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_pair(
+pub async fn delete_pair(
     id: String,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.db.delete_pair(&id).map_err(|e| {
-        if matches!(e, PersistenceError::PairNotFound(_)) {
-            format!("pair not found: {id}")
-        } else {
-            e.to_string()
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.db.delete_pair(&id).map_err(|e| {
+            if matches!(e, PersistenceError::PairNotFound(_)) {
+                format!("pair not found: {id}")
+            } else {
+                e.to_string()
+            }
+        })?;
+        if let Ok(mut fingerprints) = state.watch_failed_fingerprints.lock() {
+            fingerprints.remove(&id);
         }
-    })?;
-
-    let _ = refresh_watch_service(&app, &state);
-    refresh_schedule_service(&app, &state)?;
-    Ok(())
+        let _ = refresh_watch_service(&app, &state);
+        refresh_schedule_service(&app, &state)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("delete_pair task failed: {e}"))?
 }
 
 fn current_millis() -> i64 {

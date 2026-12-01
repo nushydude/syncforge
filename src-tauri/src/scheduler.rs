@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use cron::Schedule;
 use tauri::AppHandle;
 use tokio::sync::Notify;
@@ -36,14 +36,10 @@ fn normalize_cron_expression(expr: &str) -> String {
 
 fn advance_deadline(
     schedule: &Schedule,
-    previous: DateTime<Utc>,
+    _previous: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let mut next = schedule.after(&previous).next()?;
-    while next <= now {
-        next = schedule.after(&next).next()?;
-    }
-    Some(next)
+    schedule.after(&now.with_timezone(&Local)).next().map(|dt| dt.with_timezone(&Utc))
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +127,9 @@ fn build_scheduled_pairs(pairs: &[FolderPair], now: DateTime<Utc>) -> Vec<Schedu
             eprintln!("scheduler: skipping pair {} with invalid cron", pair.name);
             continue;
         };
-        let Some(next_run) = schedule.after(&now).next() else {
+        let Some(next_run) =
+            schedule.after(&now.with_timezone(&Local)).next().map(|dt| dt.with_timezone(&Utc))
+        else {
             continue;
         };
         scheduled.push(ScheduledPair {
@@ -146,7 +144,6 @@ fn build_scheduled_pairs(pairs: &[FolderPair], now: DateTime<Utc>) -> Vec<Schedu
 pub struct ScheduleService {
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
-    deadlines: Arc<std::sync::Mutex<DeadlineState>>,
 }
 
 impl ScheduleService {
@@ -162,7 +159,6 @@ impl ScheduleService {
         let wake_task = Arc::clone(&wake);
         let app_task = app.clone();
         let state_task = Arc::clone(&state);
-        let deadline_state_task = Arc::clone(&deadline_state);
         let load_clock = Arc::clone(&clock);
         let load_state = Arc::clone(&state_task);
         let enqueue_state = Arc::clone(&state_task);
@@ -171,7 +167,7 @@ impl ScheduleService {
         tauri::async_runtime::spawn(run_scheduler_loop(
             cancel_task,
             wake_task,
-            deadline_state_task,
+            deadline_state,
             clock,
             move || match load_state.db.list_pairs() {
                 Ok(pairs) => build_scheduled_pairs(&pairs, (load_clock)()),
@@ -185,12 +181,18 @@ impl ScheduleService {
             },
         ));
 
-        Ok(Self { cancel, wake, deadlines: deadline_state })
+        Ok(Self { cancel, wake })
     }
 
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.wake.notify_one();
+    }
+}
+
+impl Drop for ScheduleService {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -236,17 +238,14 @@ async fn run_scheduler_loop<L, E>(
 
 pub fn refresh_schedule_service(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
     let mut guard = state.schedule_service.lock().map_err(|e| e.to_string())?;
-    let deadline_state = if let Some(service) = guard.take() {
-        let deadlines = Arc::clone(&service.deadlines);
-        service.stop();
-        deadlines
-    } else {
-        Arc::new(std::sync::Mutex::new(DeadlineState::new()))
-    };
+    if let Some(service) = guard.as_ref() {
+        service.wake.notify_one();
+        return Ok(());
+    }
     let service = ScheduleService::start_with_deadlines(
         app.clone(),
         Arc::clone(state),
-        deadline_state,
+        Arc::new(std::sync::Mutex::new(DeadlineState::new())),
         Arc::new(Utc::now),
     )?;
     *guard = Some(service);
@@ -353,7 +352,6 @@ mod tests {
         let service = ScheduleService {
             cancel: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
-            deadlines: Arc::new(std::sync::Mutex::new(DeadlineState::new())),
         };
         let waiter_wake = Arc::clone(&service.wake);
         let waiter = tokio::spawn(async move {

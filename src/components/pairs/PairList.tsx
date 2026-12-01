@@ -1,9 +1,5 @@
 import { usePairsStore } from "../../hooks/usePairsStore";
-import {
-  isPreviewLoadingForPair,
-  selectPair,
-  startNewPair,
-} from "../../store/pairsStore";
+import { selectPair, startNewPair } from "../../store/pairsStore";
 import type { PairsStoreState } from "../../store/pairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
 import { enqueuePairRuns, type RunStoreState } from "../../store/runStore";
@@ -12,6 +8,7 @@ import { LastSyncedText } from "./LastSyncedText";
 
 const selectPairList = (s: PairsStoreState) => ({
   pairs: s.pairs,
+  previews: s.previews,
   lastSyncedAtByPair: s.lastSyncedAtByPair,
   selectedId: s.selectedId,
   loading: s.loading,
@@ -40,7 +37,7 @@ function statusBadge(run: PairRunState | undefined): string | null {
 }
 
 export function PairList() {
-  const { pairs, lastSyncedAtByPair, selectedId, loading } =
+  const { pairs, previews, lastSyncedAtByPair, selectedId, loading } =
     usePairsStore(selectPairList);
   const runsByPair = useRunStore(selectRuns);
 
@@ -52,7 +49,7 @@ export function PairList() {
       status !== "running" &&
       status !== "awaitingInput" &&
       // A pair mid-scan is rejected by the store, so do not count it here.
-      !isPreviewLoadingForPair(pair.id)
+      !previews[pair.id]?.loading
     );
   });
 

@@ -18,11 +18,13 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# Orchestrator runtime
+# Orchestrator runtime & agent local state
 orchestrator/logs/
 orchestrator/state.json
 orchestrator/STOP
 orchestrator/tmp/
+.worktrees/
+.claude/settings.local.json
 
 # Editor / OS
 .vscode/*

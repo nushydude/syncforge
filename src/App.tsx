@@ -1,11 +1,25 @@
-import { useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import "./App.css";
-import { DuplicatesView } from "./components/duplicates/DuplicatesView";
 import { PairsPanel } from "./components/pairs/PairsPanel";
-import { SettingsView } from "./components/settings/SettingsView";
 import { useRunStore } from "./hooks/useRunStore";
+import { useSettingsStore } from "./hooks/useSettingsStore";
 import { isRunExecuting } from "./store/runStore";
-import { FolderSnifferView } from "./components/sniffer/FolderSnifferView";
+
+const FolderSnifferView = lazy(() =>
+  import("./components/sniffer/FolderSnifferView").then((m) => ({
+    default: m.FolderSnifferView,
+  })),
+);
+const DuplicatesView = lazy(() =>
+  import("./components/duplicates/DuplicatesView").then((m) => ({
+    default: m.DuplicatesView,
+  })),
+);
+const SettingsView = lazy(() =>
+  import("./components/settings/SettingsView").then((m) => ({
+    default: m.SettingsView,
+  })),
+);
 
 type AppView = "pairs" | "sniffer" | "duplicates" | "settings";
 
@@ -19,8 +33,24 @@ function NavIcon({ children }: { children: string }) {
 
 function App() {
   const [view, setView] = useState<AppView>("pairs");
+  const [mountedViews, setMountedViews] = useState<Record<AppView, boolean>>({
+    pairs: true,
+    sniffer: false,
+    duplicates: false,
+    settings: false,
+  });
+  const { theme } = useSettingsStore();
   // Other heavy-scan views stay locked only while a pair is actively syncing.
   const running = useRunStore(isRunExecuting);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const openView = (next: AppView) => {
+    setView(next);
+    setMountedViews((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+  };
 
   return (
     <div className="app">
@@ -41,7 +71,7 @@ function App() {
               className={
                 view === "pairs" ? "app-nav-btn active" : "app-nav-btn"
               }
-              onClick={() => setView("pairs")}
+              onClick={() => openView("pairs")}
               disabled={running}
             >
               <NavIcon>⇄</NavIcon>Sync folder pairs
@@ -51,7 +81,7 @@ function App() {
               className={
                 view === "sniffer" ? "app-nav-btn active" : "app-nav-btn"
               }
-              onClick={() => setView("sniffer")}
+              onClick={() => openView("sniffer")}
               disabled={running}
             >
               <NavIcon>◈</NavIcon>Folder sniffer
@@ -61,7 +91,7 @@ function App() {
               className={
                 view === "duplicates" ? "app-nav-btn active" : "app-nav-btn"
               }
-              onClick={() => setView("duplicates")}
+              onClick={() => openView("duplicates")}
               disabled={running}
             >
               <NavIcon>⊞</NavIcon>Duplicates
@@ -74,7 +104,7 @@ function App() {
                   ? "app-nav-btn app-nav-settings active"
                   : "app-nav-btn app-nav-settings"
               }
-              onClick={() => setView("settings")}
+              onClick={() => openView("settings")}
               disabled={running}
             >
               <NavIcon>⚙</NavIcon>Settings
@@ -85,15 +115,27 @@ function App() {
       <div className="app-view" hidden={view !== "pairs"}>
         <PairsPanel active={view === "pairs"} />
       </div>
-      <div className="app-view" hidden={view !== "sniffer"}>
-        <FolderSnifferView />
-      </div>
-      <div className="app-view" hidden={view !== "duplicates"}>
-        <DuplicatesView />
-      </div>
-      <div className="app-view" hidden={view !== "settings"}>
-        <SettingsView />
-      </div>
+      {mountedViews.sniffer && (
+        <div className="app-view" hidden={view !== "sniffer"}>
+          <Suspense fallback={null}>
+            <FolderSnifferView />
+          </Suspense>
+        </div>
+      )}
+      {mountedViews.duplicates && (
+        <div className="app-view" hidden={view !== "duplicates"}>
+          <Suspense fallback={null}>
+            <DuplicatesView />
+          </Suspense>
+        </div>
+      )}
+      {mountedViews.settings && (
+        <div className="app-view" hidden={view !== "settings"}>
+          <Suspense fallback={null}>
+            <SettingsView />
+          </Suspense>
+        </div>
+      )}
     </div>
   );
 }

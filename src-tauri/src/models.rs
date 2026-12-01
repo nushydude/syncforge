@@ -74,7 +74,7 @@ pub enum SyncAction {
     DeleteRight { path: String },
     CreateDirLeft { path: String },
     CreateDirRight { path: String },
-    Conflict { path: String, left: FileEntry, right: FileEntry },
+    Conflict { path: String, left: Box<FileEntry>, right: Box<FileEntry> },
     Skip { path: String, reason: String },
 }
 
@@ -253,7 +253,7 @@ mod tests {
                 SyncAction::CopyLeftToRight { path: "notes.txt".into() },
                 SyncAction::Conflict {
                     path: "report.doc".into(),
-                    left: FileEntry {
+                    left: Box::new(FileEntry {
                         relative_path: "report.doc".into(),
                         size: 1024,
                         modified_secs: 100,
@@ -261,8 +261,8 @@ mod tests {
                         is_dir: false,
                         hash: None,
                         deleted: false,
-                    },
-                    right: FileEntry {
+                    }),
+                    right: Box::new(FileEntry {
                         relative_path: "report.doc".into(),
                         size: 2048,
                         modified_secs: 200,
@@ -270,7 +270,7 @@ mod tests {
                         is_dir: false,
                         hash: Some("abc".into()),
                         deleted: false,
-                    },
+                    }),
                 },
             ],
             scanned_left: 10,

@@ -110,7 +110,9 @@ function emptyState(): RunStoreState {
 let state: RunStoreState = emptyState();
 
 const listeners = new Set<Listener>();
+let progressSubscription: Promise<void> | null = null;
 let unlistenProgress: (() => void) | null = null;
+let watchSkippedSubscription: Promise<void> | null = null;
 let unlistenWatchSkipped: (() => void) | null = null;
 let watchHealthSubscription: Promise<void> | null = null;
 let unlistenWatchHealth: (() => void) | null = null;
@@ -224,53 +226,76 @@ function patchRun(pairId: string, patch: Partial<PairRunState>): void {
   };
 }
 
-export async function ensureProgressListener(): Promise<void> {
-  if (unlistenProgress) {
-    return;
+export function ensureProgressListener(): Promise<void> {
+  if (progressSubscription) {
+    return progressSubscription;
   }
-  unlistenProgress = await listen<SyncProgress>("sync://progress", (event) => {
-    const progress = event.payload;
-    const pairId = progress.pairId;
-    if (
-      progress.report?.status === "completed" &&
-      progress.report.finishedAt != null
-    ) {
-      setLastSyncedAt(pairId, progress.report.finishedAt);
+  progressSubscription = (async () => {
+    try {
+      unlistenProgress = await listen<SyncProgress>(
+        "sync://progress",
+        (event) => {
+          const progress = event.payload;
+          const pairId = progress.pairId;
+          if (
+            progress.report?.status === "completed" &&
+            progress.report.finishedAt != null
+          ) {
+            setLastSyncedAt(pairId, progress.report.finishedAt);
+          }
+          // Only UI-owned runs drive the queue view; watch/schedule runs are ignored.
+          if (state.activePairId !== pairId || !activeRunIds.has(pairId)) {
+            return;
+          }
+          const ownedRunId = activeRunIds.get(pairId) ?? null;
+          if (ownedRunId === null) {
+            activeRunIds.set(pairId, progress.runId);
+          } else if (progress.runId !== ownedRunId) {
+            return;
+          }
+          const current = state.runsByPair[pairId];
+          if (!current) {
+            return;
+          }
+          patchRun(pairId, {
+            progress,
+            report: progress.report ?? current.report,
+          });
+          emit();
+        },
+      );
+    } catch (e) {
+      unlistenProgress?.();
+      unlistenProgress = null;
+      progressSubscription = null;
+      throw e;
     }
-    // Only UI-owned runs drive the queue view; watch/schedule runs are ignored.
-    if (state.activePairId !== pairId || !activeRunIds.has(pairId)) {
-      return;
-    }
-    const ownedRunId = activeRunIds.get(pairId) ?? null;
-    if (ownedRunId === null) {
-      activeRunIds.set(pairId, progress.runId);
-    } else if (progress.runId !== ownedRunId) {
-      return;
-    }
-    const current = state.runsByPair[pairId];
-    if (!current) {
-      return;
-    }
-    patchRun(pairId, {
-      progress,
-      report: progress.report ?? current.report,
-    });
-    emit();
-  });
+  })();
+  return progressSubscription;
 }
 
 /** Subscribes to backend watch-auto-sync skip events (conflicts, errors). */
-export async function ensureWatchSkippedListener(): Promise<void> {
-  if (unlistenWatchSkipped) {
-    return;
+export function ensureWatchSkippedListener(): Promise<void> {
+  if (watchSkippedSubscription) {
+    return watchSkippedSubscription;
   }
-  unlistenWatchSkipped = await listen<WatchSkippedNotice>(
-    "sync://watch-skipped",
-    (event) => {
-      state = { ...state, watchSkipped: event.payload };
-      emit();
-    },
-  );
+  watchSkippedSubscription = (async () => {
+    try {
+      unlistenWatchSkipped = await listen<WatchSkippedNotice>(
+        "sync://watch-skipped",
+        (event) => {
+          state = { ...state, watchSkipped: event.payload };
+          emit();
+        },
+      );
+    } catch (e) {
+      unlistenWatchSkipped?.();
+      unlistenWatchSkipped = null;
+      watchSkippedSubscription = null;
+      throw e;
+    }
+  })();
+  return watchSkippedSubscription;
 }
 
 export function dismissWatchSkipped(): void {
@@ -1075,8 +1100,12 @@ export async function confirmConflictResolutionAndRun(): Promise<RunReport | nul
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetRunStoreForTests(): void {
+  unlistenProgress?.();
   unlistenProgress = null;
+  progressSubscription = null;
+  unlistenWatchSkipped?.();
   unlistenWatchSkipped = null;
+  watchSkippedSubscription = null;
   unlistenWatchHealth?.();
   unlistenWatchHealth = null;
   watchHealthSubscription = null;

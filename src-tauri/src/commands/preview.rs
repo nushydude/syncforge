@@ -136,20 +136,38 @@ fn build_preview_inner(
     let right_path = path_normalization::to_long_path(&pair.right_path);
     path_normalization::validate_pair_roots(Path::new(&left_path), Path::new(&right_path))?;
 
-    let mut left_scan = scan_directory_observed(
-        Path::new(&left_path),
-        &pair.filters,
-        cancel,
-        &mut |entries, path| on_scan("left", entries, path),
-    )
-    .map_err(|e| format!("scan left failed: {e}"))?;
-    let mut right_scan = scan_directory_observed(
-        Path::new(&right_path),
-        &pair.filters,
-        cancel,
-        &mut |entries, path| on_scan("right", entries, path),
-    )
-    .map_err(|e| format!("scan right failed: {e}"))?;
+    let left_root = Path::new(&left_path);
+    let right_root = Path::new(&right_path);
+    #[cfg(test)]
+    let counting = crate::scanner::is_counting_scans();
+    let (left_res, right_res) = std::thread::scope(|s| {
+        let on_left = Arc::clone(on_scan);
+        let left_handle = s.spawn(move || {
+            let run = || {
+                scan_directory_observed(left_root, &pair.filters, cancel, &mut |entries, path| {
+                    on_left("left", entries, path)
+                })
+            };
+            #[cfg(test)]
+            {
+                crate::scanner::with_inherited_scan_counting(counting, run)
+            }
+            #[cfg(not(test))]
+            {
+                run()
+            }
+        });
+        let right_res =
+            scan_directory_observed(right_root, &pair.filters, cancel, &mut |entries, path| {
+                on_scan("right", entries, path)
+            });
+        let left_res = left_handle.join().unwrap_or_else(|_| {
+            Err(crate::scanner::ScanError::Io(std::io::Error::other("scan left panicked")))
+        });
+        (left_res, right_res)
+    });
+    let mut left_scan = left_res.map_err(|e| format!("scan left failed: {e}"))?;
+    let mut right_scan = right_res.map_err(|e| format!("scan right failed: {e}"))?;
 
     assert_destructive_scan_allowed(pair.mode, &left_scan, &right_scan)?;
     validate_name_mapping_cancellable(
@@ -254,19 +272,20 @@ fn populate_preview_hashes_for_actions(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        let under_deleted_directory = entry
-            .relative_path
-            .split('/')
-            .scan(String::new(), |prefix, part| {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-                Some(deleted_directories.contains(prefix.as_str()))
-            })
-            .any(|is_match| is_match);
+        let under_deleted_directory = !deleted_directories.is_empty()
+            && entry
+                .relative_path
+                .split('/')
+                .scan(String::new(), |prefix, part| {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    Some(deleted_directories.contains(prefix.as_str()))
+                })
+                .any(|is_match| is_match);
         let is_selected = paths.contains(entry.relative_path.as_str()) || under_deleted_directory;
-        if !is_selected || entry.is_dir || entry.size == 0 {
+        if !is_selected || entry.is_dir || entry.size == 0 || entry.hash.is_some() {
             continue;
         }
         *hashed_files += 1;

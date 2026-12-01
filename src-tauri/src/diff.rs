@@ -409,8 +409,8 @@ fn apply_conflict_policy(
         ConflictPolicy::Ask => {
             actions.push(SyncAction::Conflict {
                 path: path.to_string(),
-                left: left.clone(),
-                right: right.clone(),
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
             });
         }
         ConflictPolicy::NewerWins => {
@@ -1312,8 +1312,8 @@ mod tests {
         let right = file("x.txt", 2, 2);
         let mut actions = vec![SyncAction::Conflict {
             path: "x.txt".into(),
-            left: left.clone(),
-            right: right.clone(),
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
         }];
         let mut resolutions = HashMap::new();
         resolutions.insert("x.txt".into(), ConflictResolution::Right);

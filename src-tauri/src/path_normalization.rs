@@ -108,17 +108,25 @@ pub fn pair_root_keys(
     left: &std::path::Path,
     right: &std::path::Path,
 ) -> Result<[String; 2], String> {
-    validate_pair_roots(left, right)?;
-    let key = |path: &std::path::Path| -> Result<String, String> {
-        let value =
-            std::fs::canonicalize(path).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    let left_canon = std::fs::canonicalize(left)
+        .map_err(|e| format!("Invalid folder pair: cannot resolve left folder: {e}"))?;
+    let right_canon = std::fs::canonicalize(right)
+        .map_err(|e| format!("Invalid folder pair: cannot resolve right folder: {e}"))?;
+    let left_str = left_canon.to_string_lossy();
+    let right_str = right_canon.to_string_lossy();
+    if pair_roots_nested(&left_str, &right_str) {
+        return Err("Invalid folder pair: choose separate folders; the sync roots must not be the same or nested.".into());
+    }
+    let key = |canon: &std::path::Path, s: &str| -> Result<String, String> {
         #[cfg(windows)]
-        let value = value.to_lowercase();
+        let value = s.to_lowercase();
+        #[cfg(not(windows))]
+        let value = s.to_string();
         let identity =
-            root_identity(path).map_err(|e| format!("Cannot identify sync root: {e}"))?;
+            root_identity(canon).map_err(|e| format!("Cannot identify sync root: {e}"))?;
         Ok(format!("{value}|{identity}"))
     };
-    Ok([key(left)?, key(right)?])
+    Ok([key(&left_canon, &left_str)?, key(&right_canon, &right_str)?])
 }
 
 #[cfg(unix)]
@@ -159,7 +167,7 @@ pub fn to_long_path(path: &str) -> String {
             let rest = normalized.trim_start_matches('\\');
             return format!(r"\\?\UNC\{rest}");
         }
-        if normalized.len() >= MAX_PATH || normalized.contains("..") {
+        if normalized.len() >= MAX_PATH && !normalized.contains("..") {
             return format!(r"\\?\{}", normalized);
         }
         normalized

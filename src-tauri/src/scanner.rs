@@ -302,6 +302,20 @@ mod scan_test_hooks {
         SCAN_INVOCATIONS.store(0, Ordering::Relaxed);
     }
 
+    pub fn is_counting_scans() -> bool {
+        COUNT_SCANS.with(|c| c.get())
+    }
+
+    pub fn with_inherited_scan_counting<F, R>(counting: bool, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let prev = COUNT_SCANS.with(|c| c.replace(counting));
+        let result = f();
+        COUNT_SCANS.with(|c| c.set(prev));
+        result
+    }
+
     /// Runs `f` on the current thread while counting [`super::scan_directory`] calls.
     pub fn with_scan_counting<F, R>(f: F) -> (R, usize)
     where
@@ -316,7 +330,7 @@ mod scan_test_hooks {
 }
 
 #[cfg(test)]
-pub use scan_test_hooks::with_scan_counting;
+pub use scan_test_hooks::{is_counting_scans, with_inherited_scan_counting, with_scan_counting};
 
 /// How often the walk checks the cancel flag — cheap enough to stay responsive.
 const CANCEL_CHECK_INTERVAL: usize = 512;

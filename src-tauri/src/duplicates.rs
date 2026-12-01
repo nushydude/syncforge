@@ -426,7 +426,7 @@ fn collect_files(
             }
         };
 
-        if !metadata.is_file() {
+        if !metadata.is_file() || is_link(&metadata) || is_cloud_placeholder(&metadata) {
             continue;
         }
 
@@ -441,13 +441,12 @@ fn collect_files(
             continue;
         };
 
-        let observed_fingerprint = fingerprint(&path).ok();
         files.push(CandidateFile {
             absolute_path: path,
             relative_path,
             name,
             size: metadata.len(),
-            fingerprint: observed_fingerprint,
+            fingerprint: None,
         });
         let file = files.last().expect("just pushed file");
         on_file(file, files.len() as u64);
@@ -457,19 +456,63 @@ fn collect_files(
     Ok((files, skipped_files, warnings))
 }
 
-fn group_key(file: &CandidateFile, mode: DuplicateMatchMode) -> String {
-    match mode {
-        DuplicateMatchMode::Filename => file.name.to_lowercase(),
-        DuplicateMatchMode::Size | DuplicateMatchMode::Hash => file.size.to_string(),
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GroupKey {
+    Name(String),
+    Size(u64),
+}
+
+impl GroupKey {
+    fn into_string(self) -> String {
+        match self {
+            Self::Name(name) => name,
+            Self::Size(size) => size.to_string(),
+        }
     }
 }
 
-fn to_duplicate_file(file: &CandidateFile, hash: Option<String>) -> DuplicateFile {
+fn group_key(file: &CandidateFile, mode: DuplicateMatchMode) -> GroupKey {
+    match mode {
+        DuplicateMatchMode::Filename => GroupKey::Name(file.name.to_lowercase()),
+        DuplicateMatchMode::Size | DuplicateMatchMode::Hash => GroupKey::Size(file.size),
+    }
+}
+
+fn physical_file_identity(fp: &str) -> Option<&str> {
+    let mut colons = fp.match_indices(':');
+    let _first = colons.next()?;
+    let (second_idx, _) = colons.next()?;
+    Some(&fp[..second_idx])
+}
+
+fn deduplicate_hardlinks(candidates: Vec<&CandidateFile>) -> Vec<(&CandidateFile, Option<String>)> {
+    let mut seen_inodes = std::collections::HashSet::new();
+    let mut unique = Vec::with_capacity(candidates.len());
+    for file in candidates {
+        let fp = file.fingerprint.clone().or_else(|| fingerprint(&file.absolute_path).ok());
+        if let Some(ref value) = fp {
+            if let Some(inode) = physical_file_identity(value) {
+                if !seen_inodes.insert(inode.to_string()) {
+                    continue;
+                }
+            }
+        }
+        unique.push((file, fp));
+    }
+    unique
+}
+
+fn to_duplicate_file(
+    file: &CandidateFile,
+    observed_fingerprint: Option<String>,
+    hash: Option<String>,
+) -> DuplicateFile {
+    let fp = observed_fingerprint
+        .or_else(|| file.fingerprint.clone())
+        .or_else(|| fingerprint(&file.absolute_path).ok());
     DuplicateFile {
         id: Some(uuid::Uuid::new_v4().to_string()),
-        fingerprint: file.fingerprint.clone().filter(|expected| {
-            fingerprint(&file.absolute_path).ok().as_deref() == Some(expected.as_str())
-        }),
+        fingerprint: fp,
         relative_path: file.relative_path.clone(),
         name: file.name.clone(),
         size: file.size,
@@ -477,9 +520,13 @@ fn to_duplicate_file(file: &CandidateFile, hash: Option<String>) -> DuplicateFil
     }
 }
 
-fn make_group(key: String, files: Vec<&CandidateFile>, hash: Option<String>) -> DuplicateGroup {
+fn make_group(
+    key: String,
+    files: Vec<(&CandidateFile, Option<String>)>,
+    hash: Option<String>,
+) -> DuplicateGroup {
     let files: Vec<DuplicateFile> =
-        files.iter().map(|file| to_duplicate_file(file, hash.clone())).collect();
+        files.into_iter().map(|(file, fp)| to_duplicate_file(file, fp, hash.clone())).collect();
     let potential_savings_bytes = files.iter().skip(1).map(|file| file.size).sum();
 
     DuplicateGroup {
@@ -490,6 +537,9 @@ fn make_group(key: String, files: Vec<&CandidateFile>, hash: Option<String>) -> 
     }
 }
 
+const HASH_PROGRESS_STRIDE: u64 = 4 * 1024 * 1024;
+const PARTIAL_HASH_THRESHOLD: u64 = 32 * 1024;
+
 fn build_groups(
     files: &[CandidateFile],
     mode: DuplicateMatchMode,
@@ -497,7 +547,7 @@ fn build_groups(
     cancel: &AtomicBool,
     on_hash_progress: &mut dyn FnMut(&CandidateFile, u64, u64, bool),
 ) -> (Vec<DuplicateGroup>, u32) {
-    let mut candidates: HashMap<String, Vec<&CandidateFile>> = HashMap::new();
+    let mut candidates: HashMap<GroupKey, Vec<&CandidateFile>> = HashMap::new();
     for file in files {
         candidates.entry(group_key(file, mode)).or_default().push(file);
     }
@@ -505,29 +555,69 @@ fn build_groups(
     let mut hashed_files = 0;
     let mut groups = Vec::new();
 
-    for (key, candidates) in candidates {
-        if candidates.len() < 2 {
+    for (key, bucket) in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if bucket.len() < 2 {
+            continue;
+        }
+
+        let unique = deduplicate_hardlinks(bucket);
+        if unique.len() < 2 {
             continue;
         }
 
         if mode == DuplicateMatchMode::Hash {
-            let mut by_hash: HashMap<String, Vec<&CandidateFile>> = HashMap::new();
-            for file in candidates {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut file_bytes = 0;
-                match hashing::hash_file_with_progress(&file.absolute_path, |processed, total| {
-                    file_bytes = processed;
-                    on_hash_progress(file, processed, total, false);
-                    !cancel.load(Ordering::Relaxed)
-                }) {
-                    Ok(hash) => {
-                        hashed_files += 1;
-                        on_hash_progress(file, file_bytes, file.size, true);
-                        by_hash.entry(hash).or_default().push(file);
+            let needs_partial = unique[0].0.size > PARTIAL_HASH_THRESHOLD;
+            let partial_buckets: Vec<Vec<(&CandidateFile, Option<String>)>> = if needs_partial {
+                let mut by_partial: HashMap<String, Vec<(&CandidateFile, Option<String>)>> =
+                    HashMap::new();
+                for (file, fp) in unique {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
                     }
-                    Err(error) => warning(warnings, &file.absolute_path, error),
+                    match hashing::hash_file_partial(&file.absolute_path, file.size, || {
+                        !cancel.load(Ordering::Relaxed)
+                    }) {
+                        Ok(partial) => by_partial.entry(partial).or_default().push((file, fp)),
+                        Err(error) => warning(warnings, &file.absolute_path, error),
+                    }
+                }
+                by_partial.into_values().filter(|v| v.len() >= 2).collect()
+            } else {
+                vec![unique]
+            };
+
+            let mut by_hash: HashMap<String, Vec<(&CandidateFile, Option<String>)>> =
+                HashMap::new();
+            for sub_bucket in partial_buckets {
+                for (file, fp) in sub_bucket {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut file_bytes = 0;
+                    let mut last_reported = 0;
+                    match hashing::hash_file_with_progress(
+                        &file.absolute_path,
+                        |processed, total| {
+                            file_bytes = processed;
+                            if processed == 0
+                                || processed.saturating_sub(last_reported) >= HASH_PROGRESS_STRIDE
+                            {
+                                last_reported = processed;
+                                on_hash_progress(file, processed, total, false);
+                            }
+                            !cancel.load(Ordering::Relaxed)
+                        },
+                    ) {
+                        Ok(hash) => {
+                            hashed_files += 1;
+                            on_hash_progress(file, file_bytes, file.size, true);
+                            by_hash.entry(hash).or_default().push((file, fp));
+                        }
+                        Err(error) => warning(warnings, &file.absolute_path, error),
+                    }
                 }
             }
 
@@ -537,7 +627,7 @@ fn build_groups(
                 }
             }
         } else {
-            groups.push(make_group(key, candidates, None));
+            groups.push(make_group(key.into_string(), unique, None));
         }
     }
 
@@ -717,6 +807,23 @@ fn validate_file(root: &Path, path: &Path, file: &DuplicateFile) -> Result<(), S
     Ok(())
 }
 #[cfg(windows)]
+fn is_cloud_placeholder(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    m.file_attributes()
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
+}
+#[cfg(not(windows))]
+fn is_cloud_placeholder(_m: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn is_link(m: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -734,27 +841,34 @@ fn lock_ancestors(root: &Path, path: &Path) -> Result<Vec<std::fs::File>, String
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    let mut handles = Vec::new();
+    let mut ancestors = Vec::new();
     let mut current = path.parent();
     let mut found_root = false;
     while let Some(parent) = current {
-        let handle = std::fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)
-            .map_err(|e| e.to_string())?;
-        if is_link(&handle.metadata().map_err(|e| e.to_string())?) {
-            return Err("ancestor is a link or reparse point".into());
-        }
-        handles.push(handle);
+        ancestors.push(parent.to_path_buf());
         if parent == root {
             found_root = true;
+            break;
         }
         current = parent.parent();
     }
     if !found_root {
         return Err("path is outside the selected folder".into());
+    }
+    // Lock top-down from root to immediate parent to prevent ancestor swaps.
+    ancestors.reverse();
+    let mut handles = Vec::with_capacity(ancestors.len());
+    for parent in ancestors {
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&parent)
+            .map_err(|e| e.to_string())?;
+        if is_link(&handle.metadata().map_err(|e| e.to_string())?) {
+            return Err("ancestor is a link or reparse point".into());
+        }
+        handles.push(handle);
     }
     Ok(handles)
 }

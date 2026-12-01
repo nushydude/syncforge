@@ -31,7 +31,9 @@ Enter one glob per line. Empty include rules allow all paths that pass the exclu
 
 Enable **Watch for changes (auto-sync)** or **Enable scheduled sync** on an enabled pair. Watch batches filesystem changes. If Watch loses access to a folder, the affected pair pauses, retries registration, and checks for changes after recovery. Other healthy pairs can continue. Inspect the Watch status in the Sync workspace.
 
-The schedule editor uses five fields in the order `minute hour day-of-month month weekday`. Schedules run in **UTC**. For example, `0 9 * * *` runs daily at 09:00 UTC. Closing or minimizing the window leaves SyncForge in the tray. Use **Quit** from the tray to exit and stop automatic runs.
+The schedule editor uses five fields in the order `minute hour day-of-month month weekday`. Schedules run in **UTC**. For example, `0 9 * * *` runs daily at 09:00 UTC.
+
+Closing or minimizing the window leaves SyncForge in the tray. If you launch the same profile again, a Windows notice directs you to **Show SyncForge** in the tray. Use **Quit** from the tray to exit and stop automatic runs. Fully quit SyncForge before switching between versions, including when rolling back.
 
 ## Explore storage with Folder Sniffer
 
