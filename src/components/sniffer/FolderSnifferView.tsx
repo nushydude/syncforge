@@ -372,10 +372,18 @@ export function FolderSnifferView() {
     };
   }, [acceptScan]);
 
+  const skipNextLoadRef = useRef<string | null>(null);
+
   useEffect(() => {
     const activeScan = scanRef.current;
     if (!activeScan?.rootNodeId || !directoryId) return;
-    void loadResults(activeScan, directoryId, cursors[pageIndex]);
+    const cursor = cursors[pageIndex];
+    const key = `${activeScan.id}:${directoryId}:${cursor ?? ""}`;
+    if (skipNextLoadRef.current === key) {
+      skipNextLoadRef.current = null;
+      return;
+    }
+    void loadResults(activeScan, directoryId, cursor);
   }, [
     scan?.id,
     scan?.rootNodeId,
@@ -422,6 +430,7 @@ export function FolderSnifferView() {
         setHistory((items) => [...items, trail]);
         setForward([]);
       }
+      skipNextLoadRef.current = `${scan.id}:${targetId}:`;
       setTrail(nextTrail);
       setDirectoryId(targetId);
       setCursors([undefined]);

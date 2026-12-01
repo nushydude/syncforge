@@ -16,9 +16,23 @@ import {
   type PairsStoreState,
 } from "../../store/pairsStore";
 
-// Selectors must return stable references — deriving a list here would build a
-// fresh array on every snapshot read and loop useSyncExternalStore.
-const selectQueue = (s: RunStoreState) => s;
+const selectQueue = (s: RunStoreState) => {
+  const active = getPairRun(s, s.activePairId);
+  return {
+    activePairId: s.activePairId,
+    activePairName: s.activePairName ?? active?.pairName ?? s.activePairId,
+    activeKind: s.activeKind,
+    queue: s.queue,
+    activeStatus: active?.status,
+    activePhase: active?.progress?.phase,
+    activeCurrent: active?.progress?.current ?? 0,
+    activeTotal: active?.progress?.total ?? 0,
+    pendingConflictPlanId: s.pendingConflicts?.planId ?? null,
+    isActive: isQueueActive(s),
+  };
+};
+
+type QueueSlice = ReturnType<typeof selectQueue>;
 
 const SCAN_PHASE_LABEL: Record<string, string> = {
   left: "Scanning left",
@@ -35,25 +49,20 @@ function scanLabel(preview: PairPreviewState): string {
     : `${phase}…`;
 }
 
-function activeLabel(
-  runState: RunStoreState,
-  preview: PairPreviewState,
-): string {
-  if (runState.activeKind === "preview") {
+function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
+  if (slice.activeKind === "preview") {
     return scanLabel(preview);
   }
-  const active = getPairRun(runState, runState.activePairId);
-  if (active?.status === "awaitingInput") {
+  if (slice.activeStatus === "awaitingInput") {
     return "Needs conflict choices";
   }
-  if (active?.progress?.phase === "scanning") {
+  if (slice.activePhase === "scanning") {
     return "Scanning…";
   }
-  const total = active?.progress?.total ?? 0;
-  if (total > 0) {
+  if (slice.activeTotal > 0) {
     const percent = Math.min(
       100,
-      Math.round(((active?.progress?.current ?? 0) / total) * 100),
+      Math.round((slice.activeCurrent / slice.activeTotal) * 100),
     );
     return `Syncing ${percent}%`;
   }
@@ -73,19 +82,16 @@ export function RunQueuePanel({
   const activePreview = usePairsStore(
     useCallback(
       (s: PairsStoreState) =>
-        (runState.activePairId
+        (runState.activeKind === "preview" && runState.activePairId
           ? s.previews[runState.activePairId]
           : undefined) ?? emptyPairPreview,
-      [runState.activePairId],
+      [runState.activeKind, runState.activePairId],
     ),
   );
-  const activePairName =
-    runState.activePairName ??
-    getPairRun(runState, runState.activePairId)?.pairName ??
-    runState.activePairId;
+  const activePairName = runState.activePairName;
   const queued = runState.queue;
 
-  if (!isQueueActive(runState)) {
+  if (!runState.isActive) {
     return null;
   }
 
@@ -123,13 +129,13 @@ export function RunQueuePanel({
             <span className="run-queue-status">
               {activeLabel(runState, activePreview)}
             </span>
-            {runState.pendingConflicts && (
+            {runState.pendingConflictPlanId && (
               <button
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  if (runState.pendingConflicts) {
-                    onResolveConflict(runState.pendingConflicts.planId);
+                  if (runState.pendingConflictPlanId) {
+                    onResolveConflict(runState.pendingConflictPlanId);
                   }
                 }}
               >

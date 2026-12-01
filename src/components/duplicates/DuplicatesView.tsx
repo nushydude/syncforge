@@ -90,8 +90,9 @@ function progressPercent(job: DuplicateScanJob): number | null {
 
 function progressDetail(job: DuplicateScanJob): string {
   if (job.phase === "hashing") {
-    const files = job.totalFiles
-      ? `${job.hashedFiles.toLocaleString()} of ${job.totalFiles.toLocaleString()} candidate files hashed`
+    const hashTarget = job.hashTotal ?? job.totalFiles;
+    const files = hashTarget
+      ? `${job.hashedFiles.toLocaleString()} of ${hashTarget.toLocaleString()} candidate files hashed`
       : `${job.hashedFiles.toLocaleString()} files hashed`;
     const bytes = job.bytesTotal
       ? `${formatBytes(job.bytesProcessed)} of ${formatBytes(job.bytesTotal)}`

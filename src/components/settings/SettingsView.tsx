@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
 import { updateAppSettings } from "../../store/settingsStore";
 import type { ConflictPolicy } from "../../types";
@@ -13,13 +12,6 @@ const conflictPolicies: Array<{ value: ConflictPolicy; label: string }> = [
 
 export function SettingsView() {
   const settings = useSettingsStore();
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = settings.theme;
-    return () => {
-      delete document.documentElement.dataset.theme;
-    };
-  }, [settings.theme]);
 
   return (
     <section className="settings-view" aria-labelledby="settings-title">

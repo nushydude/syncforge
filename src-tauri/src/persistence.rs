@@ -49,6 +49,14 @@ pub type Result<T> = std::result::Result<T, PersistenceError>;
 
 /// Maximum snapshot rows retained per folder pair (newest by `captured_at`).
 const SNAPSHOT_RETAIN_COUNT: usize = 3;
+/// Maximum terminal run reports retained per folder pair.
+const RUN_RETAIN_PER_PAIR: i64 = 200;
+/// Maximum terminal duplicate scans retained in the primary database.
+const DUPLICATE_SCAN_RETAIN_COUNT: i64 = 10;
+/// Maximum persistent read-only SQLite connections pooled by `DatabaseManager`.
+const MAX_READ_POOL: usize = 4;
+/// Schema version stored in `PRAGMA user_version` to skip redundant startup DDL.
+const SCHEMA_VERSION: i64 = 1;
 
 /// Default cap for history list queries (newest runs first).
 const HISTORY_RUNS_LIMIT: i64 = 100;
@@ -59,10 +67,11 @@ pub struct Database {
 }
 
 /// Database access facade used by the application. Writes share one short-lived
-/// serialized connection, while reads open independent WAL connections.
+/// serialized connection, while reads reuse a bounded pool of read-only WAL connections.
 pub struct DatabaseManager {
     path: PathBuf,
     writer: Mutex<Database>,
+    readers: Mutex<Vec<Connection>>,
 }
 
 /// Small compatibility surface for synchronous engine code and unit tests.
@@ -114,13 +123,37 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
+             PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
+        )?;
+        Ok(conn)
+    }
+
+    fn open_reader_connection(path: &Path) -> Result<Connection> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
         )?;
         Ok(conn)
     }
 
     fn migrate(&self) -> Result<()> {
+        let current_version: i64 =
+            self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current_version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+
         let initialized: bool = self
             .conn
             .query_row(
@@ -359,7 +392,23 @@ impl Database {
         }
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS duplicate_member_id ON duplicate_member_index(job_id,revision,item_id) WHERE item_id IS NOT NULL", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_duplicate_scans_sequence ON duplicate_scans(sequence DESC)", [])?;
-        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS duplicate_sequence (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL); INSERT OR IGNORE INTO duplicate_sequence(id,value) VALUES(1,0);")?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS duplicate_sequence (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
+             INSERT OR IGNORE INTO duplicate_sequence(id,value) VALUES(1,0);
+             DROP INDEX IF EXISTS idx_snapshots_pair_id;
+             DROP INDEX IF EXISTS idx_runs_pair_id;
+             DROP INDEX IF EXISTS idx_run_items_run_id;
+             CREATE INDEX IF NOT EXISTS idx_runs_pair_completed_finished
+                 ON runs(pair_id, finished_at DESC)
+                 WHERE status = 'completed' AND finished_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_runs_running
+                 ON runs(id)
+                 WHERE status = 'running';
+             CREATE INDEX IF NOT EXISTS idx_duplicate_scans_running
+                 ON duplicate_scans(id)
+                 WHERE status = 'running';
+             PRAGMA user_version = 1;",
+        )?;
         Ok(())
     }
 
@@ -510,8 +559,45 @@ impl Database {
         if let Some(result) = &job.result {
             Self::write_duplicate_index(&tx, &job.id, result)?;
         }
+        let pruned_dups = if job.status != duplicates::DuplicateScanStatus::Running {
+            Self::prune_duplicate_scans(&tx)?
+        } else {
+            false
+        };
         tx.commit()?;
+        if pruned_dups {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
         Ok(sequence as u64)
+    }
+
+    fn prune_duplicate_scans(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+        let deleted = tx.execute(
+            "DELETE FROM duplicate_scans
+             WHERE status <> 'running'
+               AND id IN (
+                   SELECT id FROM duplicate_scans
+                   WHERE status <> 'running'
+                   ORDER BY sequence DESC
+                   LIMIT -1 OFFSET ?1
+               )",
+            params![DUPLICATE_SCAN_RETAIN_COUNT],
+        )?;
+        if deleted > 0 {
+            tx.execute(
+                "DELETE FROM duplicate_member_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM duplicate_group_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM duplicate_result_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+                [],
+            )?;
+        }
+        Ok(deleted > 0)
     }
 
     /// Build an additive index exactly once, including for historical JSON rows.
@@ -521,7 +607,10 @@ impl Database {
         job_id: &str,
         result: &duplicates::DuplicateScanResult,
     ) -> Result<String> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let revision = Self::write_duplicate_index(&tx, job_id, result)?;
         tx.commit()?;
         Ok(revision)
@@ -539,13 +628,33 @@ impl Database {
             |r| r.get(0),
         )?;
         if !exists {
+            let mut group_stmt = tx.prepare_cached(
+                "INSERT INTO duplicate_group_index(job_id,revision,ordinal,group_id,key,file_count,potential_savings,first_size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )?;
+            let mut member_stmt = tx.prepare_cached(
+                "INSERT INTO duplicate_member_index(job_id,revision,group_id,ordinal,file_json,item_id) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
             for (ordinal, group) in result.groups.iter().enumerate() {
                 let id = group.id.clone().unwrap_or_else(|| format!("legacy-group:{ordinal}"));
-                tx.execute("INSERT INTO duplicate_group_index(job_id,revision,ordinal,group_id,key,file_count,potential_savings,first_size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![job_id,revision,ordinal as i64,id,group.key,group.files.len() as i64,group.potential_savings_bytes as i64,group.files.first().map_or(0, |f| f.size) as i64])?;
+                group_stmt.execute(params![
+                    job_id,
+                    revision,
+                    ordinal as i64,
+                    id,
+                    group.key,
+                    group.files.len() as i64,
+                    group.potential_savings_bytes as i64,
+                    group.files.first().map_or(0, |f| f.size) as i64
+                ])?;
                 for (member_ordinal, file) in group.files.iter().enumerate() {
-                    tx.execute("INSERT INTO duplicate_member_index(job_id,revision,group_id,ordinal,file_json,item_id) VALUES(?1,?2,?3,?4,?5,?6)",
-                        params![job_id,revision,id,member_ordinal as i64,serde_json::to_string(file)?,file.id])?;
+                    member_stmt.execute(params![
+                        job_id,
+                        revision,
+                        id,
+                        member_ordinal as i64,
+                        serde_json::to_string(file)?,
+                        file.id
+                    ])?;
                 }
             }
             tx.execute(
@@ -1071,6 +1180,23 @@ impl Database {
                 summary_json,
             ],
         )?;
+        if report.status != RunStatus::Running {
+            let deleted = self.conn.execute(
+                "DELETE FROM runs
+                 WHERE pair_id = ?1
+                   AND status <> 'running'
+                   AND id IN (
+                       SELECT id FROM runs
+                       WHERE pair_id = ?1 AND status <> 'running'
+                       ORDER BY started_at DESC
+                       LIMIT -1 OFFSET ?2
+                   )",
+                params![report.pair_id, RUN_RETAIN_PER_PAIR],
+            )?;
+            if deleted > 0 {
+                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            }
+        }
         Ok(())
     }
 
@@ -1109,11 +1235,13 @@ impl Database {
             RUN_ITEM_BATCH_INSERTS.with(|count| count.set(count.get() + 1));
         }
         let tx = self.conn.unchecked_transaction()?;
-        for item in items {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO run_items (id, run_id, path, action, status, message, bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
+            )?;
+            for item in items {
+                stmt.execute(params![
                     item.id,
                     item.run_id,
                     item.path,
@@ -1121,8 +1249,8 @@ impl Database {
                     item.status,
                     item.message,
                     item.bytes.map(|b| b as i64),
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1286,6 +1414,19 @@ impl Database {
         items.truncate(limit);
         Ok((items, has_more))
     }
+
+    fn needs_duplicate_index(&self, id: &str) -> Result<bool> {
+        let needs: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT (summary_json IS NULL AND result_json IS NOT NULL)
+                 FROM duplicate_scans WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(needs.unwrap_or(false))
+    }
 }
 
 impl std::convert::From<std::io::Error> for PersistenceError {
@@ -1298,16 +1439,29 @@ impl DatabaseManager {
     pub fn open(path: &Path) -> Result<Self> {
         let path = path.to_path_buf();
         let writer = Database::open(&path)?;
-        Ok(Self { path, writer: Mutex::new(writer) })
+        Ok(Self { path, writer: Mutex::new(writer), readers: Mutex::new(Vec::new()) })
     }
 
     fn read<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Database) -> Result<T>,
     {
-        let conn = Database::open_connection(&self.path)?;
+        let conn = {
+            let mut pool = self.readers.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            pool.pop()
+        };
+        let conn = match conn {
+            Some(c) => c,
+            None => Database::open_reader_connection(&self.path)?,
+        };
         let db = Database { conn };
-        f(&db)
+        let result = f(&db);
+        if let Ok(mut pool) = self.readers.lock() {
+            if pool.len() < MAX_READ_POOL {
+                pool.push(db.conn);
+            }
+        }
+        result
     }
 
     fn write<T, F>(&self, f: F) -> Result<T>
@@ -1360,11 +1514,15 @@ impl DatabaseManager {
         let Some(id) = self.read(Database::latest_duplicate_id)? else {
             return Ok(None);
         };
-        self.write(|db| db.ensure_duplicate_index(&id))?;
+        if self.read(|db| db.needs_duplicate_index(&id))? {
+            self.write(|db| db.ensure_duplicate_index(&id))?;
+        }
         self.read(|db| db.duplicate_snapshot(&id))
     }
     pub fn duplicate_snapshot(&self, id: &str) -> Result<Option<duplicates::DuplicateJobSnapshot>> {
-        self.write(|db| db.ensure_duplicate_index(id))?;
+        if self.read(|db| db.needs_duplicate_index(id))? {
+            self.write(|db| db.ensure_duplicate_index(id))?;
+        }
         self.read(|db| db.duplicate_snapshot(id))
     }
     pub fn interrupt_abandoned_duplicate(&self, id: &str, attempt: u64) -> Result<()> {
@@ -1977,7 +2135,8 @@ mod tests {
         let (dir, db) = temp_db();
         db.conn
             .execute_batch(
-                "ALTER TABLE pairs DROP COLUMN continue_on_error;
+                "PRAGMA user_version = 0;
+                 ALTER TABLE pairs DROP COLUMN continue_on_error;
                  INSERT INTO pairs (id, name, left_path, right_path, mode, filters_json,
                                     conflict_policy, created_at, updated_at)
                  VALUES ('legacy', 'Existing pair', 'left', 'right', 'echo',

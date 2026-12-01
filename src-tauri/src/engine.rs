@@ -1,9 +1,22 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const COPY_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_REPORT_ERRORS: usize = 500;
+
+fn push_report_error(errors: &mut Vec<String>, message: String) {
+    if errors.len() < MAX_REPORT_ERRORS {
+        errors.push(message);
+    } else if errors.len() == MAX_REPORT_ERRORS {
+        errors.push(format!(
+            "Additional errors omitted after {MAX_REPORT_ERRORS} entries; see run items for full details"
+        ));
+    }
+}
 
 use jwalk::WalkDir;
 use uuid::Uuid;
@@ -199,22 +212,46 @@ fn safe_copy_file_cancellable(
     verify: bool,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
     ensure_parent(dest)?;
-    let stage_dir = loop {
-        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-        let candidate = parent.join(format!(".syncforge-{}.stage", Uuid::new_v4()));
-        match fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let (temp, mut dest_file) = loop {
+        let candidate = parent.join(format!(".syncforge-{}.tmp", Uuid::new_v4()));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     };
-    let temp = stage_dir.join("payload");
     let result = (|| {
-        let bytes = fs::copy(src, &temp)?;
-        if verify {
-            let src_hash =
-                hashing::hash_file_with_progress(src, |_, _| !cancel.load(Ordering::Relaxed))?;
+        let mut src_file = File::open(src)?;
+        let src_meta = src_file.metadata()?;
+        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+        let mut hasher = verify.then(blake3::Hasher::new);
+        let mut bytes: u64 = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let read = src_file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            if let Some(ref mut h) = hasher {
+                h.update(&buffer[..read]);
+            }
+            dest_file.write_all(&buffer[..read])?;
+            bytes += read as u64;
+        }
+        dest_file.flush()?;
+        if let Ok(modified) = src_meta.modified() {
+            let _ = dest_file.set_modified(modified);
+        }
+        drop(dest_file);
+        if let Some(h) = hasher {
+            let src_hash = h.finalize().to_hex().to_string();
             let dest_hash =
                 hashing::hash_file_with_progress(&temp, |_, _| !cancel.load(Ordering::Relaxed))?;
             if src_hash != dest_hash {
@@ -238,8 +275,6 @@ fn safe_copy_file_cancellable(
         }
         let _ = fs::remove_file(&temp);
     }
-    // Never recursively remove a stage: anything unexpected is left untouched.
-    let _ = fs::remove_dir(&stage_dir);
     result
 }
 
@@ -280,10 +315,28 @@ fn save_post_run_snapshot(
     root_keys: &[String; 2],
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<(FileEntry, FileEntry)>>, String> {
-    let left_after = scan_directory_cancellable(left_root, &pair.filters, cancel)
-        .map_err(|e| format!("post-run scan left failed: {e}"))?;
-    let right_after = scan_directory_cancellable(right_root, &pair.filters, cancel)
-        .map_err(|e| format!("post-run scan right failed: {e}"))?;
+    #[cfg(test)]
+    let counting = crate::scanner::is_counting_scans();
+    let (left_res, right_res) = std::thread::scope(|s| {
+        let left_handle = s.spawn(move || {
+            let run = || scan_directory_cancellable(left_root, &pair.filters, cancel);
+            #[cfg(test)]
+            {
+                crate::scanner::with_inherited_scan_counting(counting, run)
+            }
+            #[cfg(not(test))]
+            {
+                run()
+            }
+        });
+        let right_res = scan_directory_cancellable(right_root, &pair.filters, cancel);
+        let left_res = left_handle.join().unwrap_or_else(|_| {
+            Err(crate::scanner::ScanError::Io(io::Error::other("post-run scan left panicked")))
+        });
+        (left_res, right_res)
+    });
+    let left_after = left_res.map_err(|e| format!("post-run scan left failed: {e}"))?;
+    let right_after = right_res.map_err(|e| format!("post-run scan right failed: {e}"))?;
     let mut verified_entries = None;
     if pair.mode == crate::models::SyncMode::Synchronize {
         if left_after.skipped_entries != 0 || right_after.skipped_entries != 0 {
@@ -324,24 +377,29 @@ fn save_post_run_snapshot(
             if cancel.load(Ordering::Relaxed) {
                 return Err("post-run verification cancelled".into());
             }
-            // Re-read both hashes after comparison to detect changes during verification.
-            let mut verification_budget = ValidationBudget { cancel: Some(cancel) };
-            validate_precondition(
-                left_root,
-                Some(&l),
-                &l.relative_path,
-                "post-run left",
-                &mut verification_budget,
-            )
-            .map_err(|e| format!("Post-run verification failed: {e}"))?;
-            validate_precondition(
-                right_root,
-                Some(&r),
-                &r.relative_path,
-                "post-run right",
-                &mut verification_budget,
-            )
-            .map_err(|e| format!("Post-run verification failed: {e}"))?;
+            // Re-check metadata after hashing to detect concurrent modifications without re-hashing.
+            for (root, expected, label) in
+                [(left_root, &l, "post-run left"), (right_root, &r, "post-run right")]
+            {
+                let meta = fs::symlink_metadata(join_relative(root, &expected.relative_path))
+                    .map_err(|e| format!("Post-run verification failed ({label}): {e}"))?;
+                let (secs, nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                if meta.is_dir() != expected.is_dir
+                    || (!expected.is_dir
+                        && (meta.len() != expected.size
+                            || secs != expected.modified_secs
+                            || nanos != expected.modified_nanos))
+                {
+                    return Err(format!(
+                        "Post-run verification failed: {label} changed during verification"
+                    ));
+                }
+            }
             entries.push((l, r));
         }
         if crate::path_normalization::pair_root_keys(left_root, right_root)? != *root_keys {
@@ -828,7 +886,7 @@ where
                     );
                 }
                 let msg = e.to_string();
-                report.errors.push(format!("{path}: {msg}"));
+                push_report_error(&mut report.errors, format!("{path}: {msg}"));
                 let is_conflict = matches!(action, SyncAction::Conflict { .. });
                 let run_item = RunItem {
                     id: item_id,
@@ -1360,7 +1418,7 @@ where
     F: FnMut(ProgressEvent<'_>),
 {
     if !report.errors.iter().any(|e| e == error) {
-        report.errors.push(error.to_string());
+        push_report_error(&mut report.errors, error.to_string());
     }
     report.status = RunStatus::Failed;
     report.finished_at = Some(now_millis());
