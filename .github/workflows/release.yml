@@ -1,8 +1,23 @@
 name: Release
+
 on:
   push:
-    tags:
-      - "v*"
+    branches: ["main"]
+    paths:
+      - "package.json"
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+      - "src-tauri/tauri.conf.json"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Keep the GitHub release as a draft instead of publishing automatically"
+        type: boolean
+        default: false
+      force:
+        description: "Run the release build even if the v<version> tag already exists"
+        type: boolean
+        default: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -12,10 +27,65 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  detect-release:
+    name: Detect Release Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Verify version consistency and check existing tag
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RELEASE: ${{ inputs.force == true }}
+        run: |
+          node scripts/check-version-consistency.mjs
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_RELEASE" = "true" ]; then
+              echo "Tag ${TAG} already exists, but force=true was requested."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Tag ${TAG} already exists; skipping release build."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Detected new unreleased version ${VERSION} (${TAG})."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   publish-tauri:
+    name: Build & Publish Windows Release
+    needs: detect-release
+    if: needs.detect-release.outputs.should_release == 'true'
     permissions:
       contents: write
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +94,10 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Verify cleanup boundaries in disposable Windows fixtures
+        shell: powershell
+        run: .\scripts\test-cleanup-generated.ps1
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
@@ -46,25 +120,49 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify version consistency and release tag
+      - name: Verify version consistency
+        run: pnpm run check:version
+
+      - name: Generate release notes
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
         run: |
-          pnpm run check:version
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$GITHUB_REF_NAME" != "v${PKG_VERSION}" ]; then
-            echo "Release tag ${GITHUB_REF_NAME} does not match package.json version v${PKG_VERSION}"
-            exit 1
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq .body > release-notes.md; then
+            printf 'Release %s.\n' "${RELEASE_TAG}" > release-notes.md
           fi
 
       - name: Build Tauri app
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: app-v__VERSION__
+          tagName: v__VERSION__
           releaseName: "SyncForge v__VERSION__"
-          releaseBody: "See the assets to download the installer."
+          releaseBody: "Staging release artifacts..."
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ needs.detect-release.outputs.prerelease == 'true' }}
+
+      - name: Update release notes and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+          KEEP_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          if [ "$KEEP_DRAFT" = "true" ]; then
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --notes-file release-notes.md
+          else
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --notes-file release-notes.md \
+              --draft=false
+          fi
