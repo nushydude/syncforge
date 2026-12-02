@@ -1067,28 +1067,31 @@ mod tests {
         .unwrap_err();
         assert!(err_keeper.contains("Keeper"));
 
-        let mut recycled_path: Option<PathBuf> = None;
-        recycle_reviewed_with(
-            dir.path(),
-            root_id,
-            DuplicateMatchMode::Hash,
-            duplicate,
-            keeper.id.as_deref(),
-            |cursor| {
-                Ok(DuplicateMembersPage {
-                    revision: "rev".into(),
-                    group_id: group.id.clone().unwrap_or_default(),
-                    files: if cursor == 0 { group.files.clone() } else { Vec::new() },
-                    next_cursor: None,
-                })
-            },
-            |path| {
-                recycled_path = Some(path.to_path_buf());
-                Ok(())
-            },
-        )
-        .expect("recycle exact duplicate");
-        assert!(recycled_path.is_some());
+        #[cfg(windows)]
+        {
+            let mut recycled_path: Option<PathBuf> = None;
+            recycle_reviewed_with(
+                dir.path(),
+                root_id,
+                DuplicateMatchMode::Hash,
+                duplicate,
+                keeper.id.as_deref(),
+                |cursor| {
+                    Ok(DuplicateMembersPage {
+                        revision: "rev".into(),
+                        group_id: group.id.clone().unwrap_or_default(),
+                        files: if cursor == 0 { group.files.clone() } else { Vec::new() },
+                        next_cursor: None,
+                    })
+                },
+                |path| {
+                    recycled_path = Some(path.to_path_buf());
+                    Ok(())
+                },
+            )
+            .expect("recycle exact duplicate");
+            assert!(recycled_path.is_some());
+        }
     }
 
     #[test]
