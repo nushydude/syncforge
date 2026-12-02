@@ -1,137 +1,38 @@
 # SyncForge release guide
 
-SyncForge publishes Windows installers through [the release workflow](../.github/workflows/release.yml). A `v<version>` source tag starts the build. The workflow attaches installers to a draft GitHub release tagged `app-v<version>`. Confirm authorization before publishing Git refs or the release.
+SyncForge publishes Windows installers automatically through [the release workflow](../.github/workflows/release.yml). Merging a PR to `main` with a bumped version triggers the build, creates the single `v<version>` tag, generates release notes from GitHub, attaches the Windows installers, and publishes the release.
 
-## 1. Establish the release
+## 1. Bump the version
 
-1. Start from a clean working tree and update local `main`:
-
-   ```powershell
-   git status --short
-   git switch main
-   git pull --ff-only origin main
-   ```
-
-2. Choose the next semantic version. Use a patch release for fixes, a minor release for backwards-compatible features, and a major release for breaking changes.
-3. Confirm the previous shipped version and its source tag. Inspect the previous two published GitHub release bodies and match their tone and structure. Use the source tag for the commit range.
-
-## 2. Update versions
-
-Create a focused release branch from `main`. Update all four version locations to exactly the same value.
-
-- `package.json`
-- `src-tauri/Cargo.toml`
-- `src-tauri/Cargo.lock` (the `syncforge` package entry)
-- `src-tauri/tauri.conf.json`
-
-Run `pnpm run check:version` to verify alignment.
-
-## 3. Validate
-
-Run the complete local quality gate using an isolated Cargo target.
+You can include the version bump in your final feature PR or on a short release branch from `main`. Run one command to update all four version sources (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`):
 
 ```powershell
-pnpm run validate:disposable ci:local
+pnpm run version:bump patch   # or minor, major, or an explicit semver like 0.14.0-beta.1
+pnpm run check:version
 ```
 
-Build the production Tauri bundle on Windows. This runs the frontend production build and produces the native installers.
+Use `--dry-run` to preview the bump without writing files.
 
-```powershell
-pnpm tauri build
-```
+## 2. Merge to `main`
 
-Resolve failures before committing the version bump. With the default Cargo target, look under `src-tauri/target/release/bundle/` for the `nsis/` and `msi/` outputs. Keep any installers needed for later evidence outside disposable targets. See [Tauri's Windows installer requirements](https://v2.tauri.app/distribute/windows-installer/#building).
+Open the PR, wait for the required CI checks (`Frontend Quality Gate` and `Rust Quality Gate`) to pass, and merge to `main`.
 
-## 4. Merge and identify the release commit
+Once merged, [the release workflow](../.github/workflows/release.yml) runs automatically:
 
-Commit the version change on the release branch, open the authorized PR, and merge after the required checks pass. Update local `main`.
+1. `detect-release` checks that all four version files match and verifies that `v<version>` does not already exist on `origin` (non-release edits to `package.json` exit cleanly as a no-op).
+2. `publish-tauri` runs the Windows cleanup fixture suite, builds the Windows installers with `tauri-apps/tauri-action@v1` (with Rust caching), generates release notes via GitHub's `generate-notes` API, creates the `v<version>` release, and publishes it automatically.
+3. Versions containing a hyphen (for example `0.14.0-beta.1`) are marked as prereleases automatically.
 
-```powershell
-git switch main
-git pull --ff-only origin main
-git status --short --branch
-git log -1 --oneline
-```
+No local `pnpm tauri build`, manual `git tag`, or manual draft-publishing step is required for routine releases.
 
-Identify the merged release commit and verify that its tree matches the validated candidate. If the contents differ, rerun the quality gate and production bundle on the release commit before tagging.
+## 3. Manual / draft fallback
 
-## 5. Draft release notes from the source range
+If you want to stage a release as a draft or re-run the build for an existing tag, trigger **Release** manually from the GitHub Actions tab (or via `gh workflow run release.yml`) with:
 
-Review the commits and diff between the previous source tag and the merged release commit. Replace the placeholders before running these commands.
+- `draft=true` to leave the GitHub release as a draft for manual note edits before publishing.
+- `force=true` to rebuild even if `v<version>` already exists.
 
-```powershell
-git log --oneline "v<previous-version>..<release-commit>"
-git diff --stat "v<previous-version>..<release-commit>"
-```
+## 4. Signing & closeout notes
 
-Use this structure when applicable:
-
-```markdown
-# SyncForge v<version>
-
-One-sentence summary of the release value.
-
-## Added
-
-### Feature area
-
-- User-visible additions, grouped by area.
-
-## Improved
-
-- Meaningful usability, performance, or reliability improvements.
-
-## Fixed
-
-- Important bug fixes, especially user-visible or data-safety fixes.
-
-## Quality
-
-- Frontend and Rust checks that actually passed.
-- Platform-specific validation or known limitations.
-
-## Downloads
-
-- Direct links to the generated installers.
-```
-
-Use these rules for the final notes.
-
-- Describe user outcomes, not internal implementation details alone.
-- Include only changes supported by the tag range, PR, or verified build output.
-- Do not invent test counts, platform support, or signing status.
-- Use “Added”, “Improved”, “Fixed”, and “Quality” sections only when they contain real information.
-- Mention notable limitations or unsigned artifacts explicitly.
-- Link the exact `.exe` and `.msi` assets from the release.
-- Preserve the style of the previous releases; do not replace structured notes with a generic placeholder.
-
-## 6. Tag and verify the draft
-
-Create an annotated source tag at the verified commit and push that tag. Replace the placeholders before running the commands.
-
-```powershell
-git tag -a "v<version>" "<release-commit>" -m "SyncForge v<version>"
-git push origin "v<version>"
-```
-
-After the Windows release workflow completes, verify the draft.
-
-1. Confirm the run passed for the expected source tag and commit.
-2. Open `app-v<version>` and verify the draft tag, title, and version.
-3. Download both Windows installers. Verify the asset names and compare `Get-FileHash -Algorithm SHA256 "<downloaded installer>"` with the published digest when available.
-4. Replace the placeholder body with the structured notes. Add direct links to the verified `.exe` and `.msi` assets and review the rendered draft.
-5. Publish once these checks pass.
-
-   ```powershell
-   gh release edit "app-v<version>" --draft=false
-   ```
-
-6. Report the release URL, installer links, workflow result, and any signing limitations.
-
-The workflow passes Tauri updater-signing environment variables through to the build. The current Tauri config does not enable updater artifacts or configure Windows installer code signing. Verify signing claims against the actual assets. See [Tauri updater signing](https://v2.tauri.app/plugin/updater/) and [Windows code signing](https://v2.tauri.app/distribute/sign/windows/).
-
-## 7. Close out local build output
-
-1. Record verified installer names, release URLs and checksum results when digests are available. Keep local installers or supporting evidence needed for verification in a named location outside Cargo targets.
-2. Run `pnpm run clean:preview`. The disposable quality gate clears its Cargo output after success. If validation fails or is interrupted, record the exact retained target path printed at launch. Apply manual checkout cleanup only to an authorized absolute path using the [cleanup procedure](../CONTRIBUTING.md#cleaning-generated-files-on-windows).
-3. Record what was cleared and where retained evidence lives. Use the [closeout checklist](../CONTRIBUTING.md#close-out-the-work) for any release worktrees.
+- The workflow passes Tauri updater-signing environment variables through to the build. The current Tauri config does not enable updater artifacts or configure Windows Authenticode code signing.
+- If you run local validation (`pnpm run validate:disposable ci:local`) before opening the PR, run `pnpm run clean:preview` at handoff and follow the [closeout checklist](../CONTRIBUTING.md#close-out-the-work) for any task worktrees.
