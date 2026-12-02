@@ -4,6 +4,7 @@ import type { RunActionFilter, RunDetail, RunReport } from "../types";
 export interface HistoryStoreState {
   runs: RunReport[];
   pairFilter: string | null;
+  hideUnchanged: boolean;
   selectedRunId: string | null;
   actionFilter: RunActionFilter | null;
   detail: RunDetail | null;
@@ -21,6 +22,7 @@ type Listener = () => void;
 let state: HistoryStoreState = {
   runs: [],
   pairFilter: null,
+  hideUnchanged: true,
   selectedRunId: null,
   actionFilter: null,
   detail: null,
@@ -51,9 +53,14 @@ export function subscribeHistory(listener: Listener): () => void {
   return () => listeners.delete(listener);
 }
 
-export async function loadHistory(pairFilter?: string | null): Promise<void> {
+export async function loadHistory(
+  pairFilter?: string | null,
+  hideUnchanged?: boolean,
+): Promise<void> {
   const filter =
     pairFilter === undefined ? state.pairFilter : (pairFilter ?? null);
+  const hide =
+    hideUnchanged === undefined ? state.hideUnchanged : hideUnchanged;
   const requestId = ++historyLoadRequestId;
   historyDetailRequestId++;
   state = {
@@ -61,6 +68,7 @@ export async function loadHistory(pairFilter?: string | null): Promise<void> {
     loading: true,
     error: null,
     pairFilter: filter,
+    hideUnchanged: hide,
     selectedRunId: null,
     actionFilter: null,
     detail: null,
@@ -73,7 +81,7 @@ export async function loadHistory(pairFilter?: string | null): Promise<void> {
   emit();
 
   try {
-    const runs = await historyApi.getHistory(filter);
+    const runs = await historyApi.getHistory(filter, hide);
     if (requestId !== historyLoadRequestId) {
       return;
     }
@@ -97,6 +105,10 @@ export async function loadHistory(pairFilter?: string | null): Promise<void> {
 
 export function setPairFilter(pairId: string | null): void {
   void loadHistory(pairId);
+}
+
+export function setHideUnchanged(hideUnchanged: boolean): void {
+  void loadHistory(undefined, hideUnchanged);
 }
 
 export async function selectRun(
@@ -224,6 +236,7 @@ export function resetHistoryStoreForTests(): void {
   state = {
     runs: [],
     pairFilter: null,
+    hideUnchanged: true,
     selectedRunId: null,
     actionFilter: null,
     detail: null,

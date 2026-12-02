@@ -265,18 +265,20 @@ fn run_scan(
     let phase_progress = Arc::clone(&progress);
     let app_for_phase = app.clone();
     let state_for_phase = Arc::clone(&state);
-    let mut on_phase =
-        move |phase: DuplicateScanPhase, total_files: Option<u64>, hash_total: Option<u64>| {
-            if let Ok(mut current) = phase_progress.lock() {
-                current.job.phase = Some(phase);
-                current.job.total_files = total_files;
-                current.job.hash_total = hash_total;
-                current.job.bytes_total = hash_total;
-                current.job.bytes_processed = 0;
-                current.hash_bytes_before_file = 0;
-                let _ = persist_progress(&app_for_phase, &state_for_phase, &mut current, true);
-            }
-        };
+    let mut on_phase = move |phase: DuplicateScanPhase,
+                             total_files: Option<u64>,
+                             hash_total_files: Option<u64>,
+                             bytes_total: Option<u64>| {
+        if let Ok(mut current) = phase_progress.lock() {
+            current.job.phase = Some(phase);
+            current.job.total_files = total_files;
+            current.job.hash_total = hash_total_files;
+            current.job.bytes_total = bytes_total;
+            current.job.bytes_processed = 0;
+            current.hash_bytes_before_file = 0;
+            let _ = persist_progress(&app_for_phase, &state_for_phase, &mut current, true);
+        }
+    };
 
     let hash_progress = Arc::clone(&progress);
     let app_for_hash = app.clone();
@@ -600,6 +602,90 @@ pub async fn reveal_duplicate(
     })
     .await
     .map_err(|e| format!("Could not send the Explorer request: {e}"))?
+}
+
+#[tauri::command]
+pub async fn recycle_duplicate(
+    job_id: String,
+    result_revision: String,
+    item_id: String,
+    keeper_item_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    let snapshot = state
+        .db
+        .duplicate_snapshot(&job_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("This scan is no longer available. Scan again.")?;
+    let job_root = Path::new(&snapshot.job.root).to_path_buf();
+    {
+        let mut jobs = state.active_duplicate_jobs.lock().map_err(|e| e.to_string())?;
+        if !jobs.is_empty() {
+            return Err("a duplicate operation is already queued".into());
+        }
+        jobs.insert(job_root.clone());
+    }
+    let roots = canonical_job_roots(&[&snapshot.job.root]);
+    let registration =
+        HandoffRegistration { app: app.clone(), state: Arc::clone(&state), root: job_root };
+    tauri::async_runtime::spawn_blocking(move || {
+        let registration = registration;
+        let operation = (|| {
+            let _permit = state.work_coordinator.acquire_manual(WorkRequest::new(
+                roots,
+                true,
+                HeavyJobKind::Duplicate,
+            ))?;
+            let snapshot = state
+                .db
+                .duplicate_snapshot(&job_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("This scan is no longer available. Scan again.")?;
+            let summary =
+                snapshot.summary.ok_or("This scan is no longer available. Scan again.")?;
+            if snapshot.job.status != DuplicateScanStatus::Completed
+                || summary.revision != result_revision
+                || !summary.cleanup_available
+                || summary.root != snapshot.job.root
+                || summary.mode != snapshot.job.mode
+            {
+                return Err("These scan results changed. Scan again before recycling.".into());
+            }
+            let root_identity =
+                summary.root_identity.ok_or("This saved scan is too old. Scan again.")?;
+            let (group_id, file) = state
+                .db
+                .duplicate_member_by_id(&job_id, &result_revision, &item_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("This item is no longer in the scan. Scan again.")?;
+            duplicates::recycle_reviewed_with(
+                Path::new(&snapshot.job.root),
+                &root_identity,
+                snapshot.job.mode,
+                &file,
+                keeper_item_id.as_deref(),
+                |cursor| {
+                    state
+                        .db
+                        .duplicate_members_page(
+                            &job_id,
+                            &result_revision,
+                            &group_id,
+                            cursor,
+                            duplicates::DUPLICATE_PAGE_LIMIT,
+                        )
+                        .map_err(|e| e.to_string())
+                },
+                |path| trash::delete(path).map_err(|e| e.to_string()),
+            )
+        })();
+        drop(registration);
+        operation
+    })
+    .await
+    .map_err(|e| format!("Could not move file to Recycle Bin: {e}"))?
 }
 
 #[cfg(test)]

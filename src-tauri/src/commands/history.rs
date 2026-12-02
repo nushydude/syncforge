@@ -17,11 +17,19 @@ pub struct RunDetail {
 #[tauri::command]
 pub async fn get_history(
     pair_id: Option<String>,
+    hide_unchanged: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<RunReport>, String> {
     let db = std::sync::Arc::clone(&state.db);
+    let hide = hide_unchanged.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        db.list_runs(pair_id.as_deref()).map_err(|e| e.to_string())
+        if hide {
+            db.list_runs_filtered(pair_id.as_deref(), true)
+                .map(|(runs, _)| runs)
+                .map_err(|e| e.to_string())
+        } else {
+            db.list_runs(pair_id.as_deref()).map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| format!("history task failed: {e}"))?

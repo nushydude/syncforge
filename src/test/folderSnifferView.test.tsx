@@ -152,14 +152,16 @@ describe("FolderSnifferView", () => {
     });
     render(<FolderSnifferView />);
     await waitFor(() => expect(eventHarness.handler).not.toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Choose a folder" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
     await waitFor(() => expect(startSnifferScan).toHaveBeenCalled());
     await act(async () => {
       eventHarness.handler?.({ payload: scan });
       resolveStart({ ...scan, status: "queued", revision: 1 });
       await Promise.resolve();
     });
-    expect(await screen.findByText("completed")).toBeInTheDocument();
+    expect(await screen.findByText(/Complete/)).toBeInTheDocument();
   });
 
   it("retries until table and summary revisions match", async () => {
@@ -219,7 +221,9 @@ describe("FolderSnifferView", () => {
         stale: false,
       });
     render(<FolderSnifferView />);
-    fireEvent.click(screen.getByRole("button", { name: "Choose a folder" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
     await screen.findByText(/0 matches/);
     expect(querySnifferEntries).toHaveBeenCalledTimes(2);
   });
@@ -262,7 +266,9 @@ describe("FolderSnifferView", () => {
       });
 
     render(<FolderSnifferView />);
-    fireEvent.click(screen.getByRole("button", { name: "Choose a folder" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
     await screen.findByText("file-0.txt");
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(
@@ -292,7 +298,9 @@ describe("FolderSnifferView", () => {
       stale: false,
     });
     const { container } = render(<FolderSnifferView />);
-    fireEvent.click(screen.getByRole("button", { name: "Choose a folder" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
     expect(await screen.findByText(/Partial/)).toBeInTheDocument();
     expect(
       screen.getAllByText("250", { selector: ".sniffer-summary strong" }),
@@ -329,7 +337,9 @@ describe("FolderSnifferView", () => {
     });
 
     render(<FolderSnifferView />);
-    fireEvent.click(screen.getByRole("button", { name: "Choose a folder" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
     await screen.findByText("Nested");
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     await waitFor(() =>

@@ -42,16 +42,39 @@ const selectStalePairId = (s: PairsStoreState) =>
   s.pairs.find((pair) => isPreviewRefreshRequired(s.previews[pair.id]?.error))
     ?.id;
 
-export function PairsPanel({ active = true }: { active?: boolean }) {
+export interface PairsPanelProps {
+  active?: boolean;
+  externalShell?: boolean;
+  onViewReport?: (runId: string) => void;
+  onViewPairHistory?: (pairId: string) => void;
+  onInspectInSniffer?: (path: string) => void;
+  onFindDuplicates?: (path: string) => void;
+}
+
+export function PairsPanel({
+  active = true,
+  externalShell = false,
+  onViewReport,
+  onViewPairHistory,
+  onInspectInSniffer,
+  onFindDuplicates,
+}: PairsPanelProps) {
   const [section, setSection] = useState<"pairs" | "history">("pairs");
   const [reportRunId, setReportRunId] = useState<string>();
   const [openConflictPlan, setOpenConflictPlan] = useState<string>();
   const pairsTab = useRef<HTMLButtonElement>(null);
   const historyTab = useRef<HTMLButtonElement>(null);
-  const openRunReport = useCallback((runId: string) => {
-    setReportRunId(runId);
-    setSection("history");
-  }, []);
+  const openRunReport = useCallback(
+    (runId: string) => {
+      if (onViewReport) {
+        onViewReport(runId);
+        return;
+      }
+      setReportRunId(runId);
+      setSection("history");
+    },
+    [onViewReport],
+  );
   const { pairs, hasEditing, editorOpen, selectedId, loading, error } =
     usePairsStore(selectPairsPanel);
   const stalePairId = usePairsStore(selectStalePairId);
@@ -60,12 +83,13 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
   const pendingConflicts = useRunStore((state) => state.pendingConflicts);
   const conflictResolutions = useRunStore((state) => state.conflictResolutions);
   const showConflict =
+    !externalShell &&
     active &&
     pendingConflicts &&
     (pendingConflicts.planId === openConflictPlan ||
       (section === "pairs" && selectedId === pendingConflicts.pair.id));
   const stalePair =
-    section === "history"
+    !externalShell && section === "history"
       ? pairs.find((pair) => pair.id === stalePairId)
       : undefined;
   const restoreWorkspaceFocus = useCallback(() => {
@@ -81,11 +105,18 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
   };
 
   useEffect(() => {
+    if (externalShell) return;
     void loadPairs();
     void ensureWatchSkippedListener();
     void ensureWatchHealthListener();
     void ensureProgressListener();
-  }, []);
+  }, [externalShell]);
+
+  useEffect(() => {
+    if (!loading && pairs.length > 0 && !selectedId && !hasEditing) {
+      selectPair(pairs[0].id);
+    }
+  }, [loading, pairs, selectedId, hasEditing]);
 
   const showEmpty = !loading && pairs.length === 0 && !hasEditing;
 
@@ -101,37 +132,41 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
 
   return (
     <>
-      <div
-        className="pairs-workspace-tabs"
-        role="tablist"
-        aria-label="Sync folder pairs"
-      >
-        <button
-          ref={pairsTab}
-          type="button"
-          role="tab"
-          aria-selected={section === "pairs"}
-          className={section === "pairs" ? "active" : ""}
-          onClick={() => setSection("pairs")}
-        >
-          Folder pairs
-        </button>
-        <button
-          ref={historyTab}
-          type="button"
-          role="tab"
-          aria-selected={section === "history"}
-          className={section === "history" ? "active" : ""}
-          onClick={() => {
-            setReportRunId(undefined);
-            setSection("history");
-          }}
-        >
-          Sync history
-        </button>
-      </div>
-      {/* Visible on both tabs so a parked queue is never a mystery. */}
-      <RunQueuePanel onResolveConflict={setOpenConflictPlan} />
+      {!externalShell && (
+        <>
+          <div
+            className="pairs-workspace-tabs"
+            role="tablist"
+            aria-label="Sync folder pairs"
+          >
+            <button
+              ref={pairsTab}
+              type="button"
+              role="tab"
+              aria-selected={section === "pairs"}
+              className={section === "pairs" ? "active" : ""}
+              onClick={() => setSection("pairs")}
+            >
+              Folder pairs
+            </button>
+            <button
+              ref={historyTab}
+              type="button"
+              role="tab"
+              aria-selected={section === "history"}
+              className={section === "history" ? "active" : ""}
+              onClick={() => {
+                setReportRunId(undefined);
+                setSection("history");
+              }}
+            >
+              Sync history
+            </button>
+          </div>
+          {/* Visible on both tabs so a parked queue is never a mystery. */}
+          <RunQueuePanel onResolveConflict={setOpenConflictPlan} />
+        </>
+      )}
       {stalePair && (
         <div className="watch-skipped-banner" role="alert">
           <p>Preview needs refreshing for “{stalePair.name}”.</p>
@@ -203,7 +238,13 @@ export function PairsPanel({ active = true }: { active?: boolean }) {
               ) : hasEditing && editorOpen ? (
                 <PairEditor onViewReport={openRunReport} />
               ) : selectedPair ? (
-                <PairDetails pair={selectedPair} onViewReport={openRunReport} />
+                <PairDetails
+                  pair={selectedPair}
+                  onViewReport={openRunReport}
+                  onViewPairHistory={onViewPairHistory}
+                  onInspectInSniffer={onInspectInSniffer}
+                  onFindDuplicates={onFindDuplicates}
+                />
               ) : (
                 <div className="pairs-hint">
                   <p>Select a pair from the list or create a new one.</p>

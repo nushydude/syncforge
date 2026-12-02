@@ -36,6 +36,7 @@ export interface DuplicateGroupSummary {
   fileCount: number;
   potentialSavingsBytes: number;
   firstSize: number;
+  sampleName?: string | null;
 }
 export interface DuplicateGroupsPage {
   revision: string;

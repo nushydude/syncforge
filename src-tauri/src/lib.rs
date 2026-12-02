@@ -146,6 +146,7 @@ pub fn run() {
             commands::duplicates::resume_duplicate_scan,
             commands::duplicates::cancel_duplicate_scan,
             commands::duplicates::reveal_duplicate,
+            commands::duplicates::recycle_duplicate,
             commands::pairs::list_pairs,
             commands::pairs::get_last_synced_at_by_pair,
             commands::pairs::save_pair,
