@@ -11,6 +11,8 @@
       "allow": [{ "path": "**" }]
     },
     "notification:default",
-    "autostart:default"
+    "autostart:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

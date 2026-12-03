@@ -15,6 +15,7 @@ mod scanner;
 mod scheduler;
 mod sniffer;
 mod state;
+mod update_channels;
 mod watcher;
 
 #[cfg(test)]
@@ -60,7 +61,9 @@ pub fn run() {
         .plugin(profile_ownership::plugin(admission_failure.clone()))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
     if !development {
         builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
     }
@@ -174,6 +177,7 @@ pub fn run() {
             commands::sniffer::prepare_sniffer_action,
             commands::sniffer::execute_sniffer_action,
             commands::sniffer::show_sniffer_item_properties,
+            update_channels::check_update_channel,
         ])
         .run(context);
     if let Err(error) = result {

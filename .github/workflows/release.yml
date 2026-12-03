@@ -166,3 +166,56 @@ jobs:
               --notes-file release-notes.md \
               --draft=false
           fi
+
+  publish-preview-manifest:
+    name: Sync Preview Channel Manifest
+    needs: [detect-release, publish-tauri]
+    if: >
+      needs.detect-release.outputs.should_release == 'true' &&
+      needs.detect-release.outputs.prerelease == 'true' &&
+      inputs.draft != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PREVIEW_CHANNEL_TAG: app-preview-channel
+
+    steps:
+      - name: Download prerelease updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.detect-release.outputs.tag }}
+        run: |
+          mkdir -p preview-channel
+          gh release download "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern latest.json \
+            --dir preview-channel \
+            --clobber
+
+      - name: Publish preview channel manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$PREVIEW_CHANNEL_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --draft=false \
+              --prerelease \
+              --latest=false \
+              --title "SyncForge Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          else
+            gh release create "$PREVIEW_CHANNEL_TAG" \
+              --repo "$GH_REPO" \
+              --prerelease \
+              --latest=false \
+              --title "SyncForge Preview Channel" \
+              --notes "Machine-maintained updater manifest for opt-in preview builds."
+          fi
+
+          gh release upload "$PREVIEW_CHANNEL_TAG" preview-channel/latest.json \
+            --repo "$GH_REPO" \
+            --clobber

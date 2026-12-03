@@ -34,6 +34,9 @@ function loadSettings(): AppSettings {
           ? parsed.verifyHashesAfterCopy
           : defaults.verifyHashesAfterCopy,
       theme: isTheme(parsed.theme) ? parsed.theme : defaults.theme,
+      updateChannel: isUpdateChannel(parsed.updateChannel)
+        ? parsed.updateChannel
+        : defaults.updateChannel,
     };
   } catch {
     return defaultAppSettings();
@@ -58,6 +61,12 @@ function isConflictPolicy(
 
 function isTheme(value: unknown): value is AppSettings["theme"] {
   return value === "system" || value === "light" || value === "dark";
+}
+
+function isUpdateChannel(
+  value: unknown,
+): value is AppSettings["updateChannel"] {
+  return value === "stable" || value === "preview";
 }
 
 function emit() {
