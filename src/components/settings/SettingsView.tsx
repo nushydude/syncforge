@@ -1,6 +1,12 @@
+import { useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
+import {
+  checkUpdateChannel,
+  downloadAndInstallChannelUpdate,
+  updateChannelLabel,
+} from "../../services/updateService";
 import { updateAppSettings } from "../../store/settingsStore";
-import type { ConflictPolicy } from "../../types";
+import type { ConflictPolicy, UpdateChannel } from "../../types";
 
 const conflictPolicies: Array<{ value: ConflictPolicy; label: string }> = [
   { value: "newerWins", label: "Newer file wins" },
@@ -10,8 +16,66 @@ const conflictPolicies: Array<{ value: ConflictPolicy; label: string }> = [
   { value: "ask", label: "Ask before resolving" },
 ];
 
+function formatUpdateError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "Unknown error";
+}
+
 export function SettingsView() {
   const settings = useSettingsStore();
+  const [updateCheckState, setUpdateCheckState] = useState<
+    | { kind: "idle" }
+    | { kind: "checking" }
+    | { kind: "upToDate" }
+    | { kind: "available"; version: string; channel: UpdateChannel }
+    | { kind: "downloading"; progress: number }
+    | { kind: "error"; message: string }
+  >({ kind: "idle" });
+
+  const handleCheckForUpdates = async () => {
+    const channel = settings.updateChannel;
+    setUpdateCheckState({ kind: "checking" });
+    try {
+      const update = await checkUpdateChannel(channel);
+      try {
+        if (!update) {
+          setUpdateCheckState({ kind: "upToDate" });
+        } else {
+          setUpdateCheckState({
+            kind: "available",
+            version: update.version,
+            channel,
+          });
+        }
+      } finally {
+        await update?.close();
+      }
+    } catch (error) {
+      setUpdateCheckState({
+        kind: "error",
+        message: formatUpdateError(error),
+      });
+    }
+  };
+
+  const handleInstallUpdate = async (channel: UpdateChannel) => {
+    setUpdateCheckState({ kind: "downloading", progress: 0 });
+    try {
+      const installed = await downloadAndInstallChannelUpdate(
+        channel,
+        (progress) => setUpdateCheckState({ kind: "downloading", progress }),
+      );
+      if (!installed) {
+        setUpdateCheckState({ kind: "upToDate" });
+      }
+    } catch (error) {
+      setUpdateCheckState({
+        kind: "error",
+        message: formatUpdateError(error),
+      });
+    }
+  };
 
   return (
     <section className="settings-view" aria-labelledby="settings-title">
@@ -95,6 +159,58 @@ export function SettingsView() {
             <option value="dark">Dark</option>
           </select>
         </label>
+      </div>
+
+      <div className="settings-card">
+        <h3>Updates</h3>
+        <label className="field">
+          Update channel
+          <select
+            value={settings.updateChannel}
+            onChange={(event) => {
+              updateAppSettings({
+                updateChannel: event.target.value as UpdateChannel,
+              });
+              setUpdateCheckState({ kind: "idle" });
+            }}
+          >
+            <option value="stable">Stable (recommended)</option>
+            <option value="preview">Preview (early beta builds)</option>
+          </select>
+        </label>
+        <div className="settings-update-row">
+          <button
+            type="button"
+            onClick={() => void handleCheckForUpdates()}
+            disabled={
+              updateCheckState.kind === "checking" ||
+              updateCheckState.kind === "downloading"
+            }
+          >
+            {updateCheckState.kind === "checking"
+              ? "Checking…"
+              : "Check for updates"}
+          </button>
+          {updateCheckState.kind === "available" && (
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void handleInstallUpdate(updateCheckState.channel)}
+            >
+              Update to v{updateCheckState.version} &amp; Relaunch
+            </button>
+          )}
+          <span className="settings-update-status" role="status">
+            {updateCheckState.kind === "upToDate" &&
+              `You're up to date (${updateChannelLabel(settings.updateChannel)}).`}
+            {updateCheckState.kind === "available" &&
+              `${updateChannelLabel(updateCheckState.channel)} v${updateCheckState.version} is available.`}
+            {updateCheckState.kind === "downloading" &&
+              `Downloading update… ${updateCheckState.progress}%`}
+            {updateCheckState.kind === "error" &&
+              `Update check failed: ${updateCheckState.message}`}
+          </span>
+        </div>
       </div>
 
       <p className="settings-saved" role="status">

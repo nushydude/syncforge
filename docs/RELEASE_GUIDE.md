@@ -32,7 +32,8 @@ If you want to stage a release as a draft or re-run the build for an existing ta
 - `draft=true` to leave the GitHub release as a draft for manual note edits before publishing.
 - `force=true` to rebuild even if `v<version>` already exists.
 
-## 4. Signing & closeout notes
+## 4. Updater, signing & closeout notes
 
-- The workflow passes Tauri updater-signing environment variables through to the build. The current Tauri config does not enable updater artifacts or configure Windows Authenticode code signing.
+- Tauri updater artifacts (`latest.json` and `.sig` signatures) are enabled via `bundle.createUpdaterArtifacts: true` in `src-tauri/tauri.conf.json` and signed in CI with `TAURI_SIGNING_PRIVATE_KEY`. Stable builds check `releases/latest/download/latest.json`; opt-in Preview builds also check `app-preview-channel/latest.json`, which is updated automatically when a prerelease is published.
+- Windows Authenticode code signing is not yet configured (separate from Tauri updater signature verification).
 - If you run local validation (`pnpm run validate:disposable ci:local`) before opening the PR, run `pnpm run clean:preview` at handoff and follow the [closeout checklist](../CONTRIBUTING.md#close-out-the-work) for any task worktrees.

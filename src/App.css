@@ -3589,3 +3589,68 @@ html[data-theme="dark"] {
     grid-template-columns: repeat(2, minmax(120px, 1fr));
   }
 }
+
+/* Auto-update notification banner & settings controls */
+.sf-update-banner {
+  position: fixed;
+  right: 1rem;
+  bottom: 2.5rem;
+  z-index: 40;
+  max-width: 24rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--sf-border, #cbd5e1);
+  border-radius: 0.6rem;
+  background: var(--sf-surface, #ffffff);
+  color: var(--sf-text, #0f172a);
+  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+}
+
+.sf-update-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.sf-update-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.sf-update-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.sf-update-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sf-bg-subtle, #e2e8f0);
+  overflow: hidden;
+}
+
+.sf-update-progress-fill {
+  height: 100%;
+  background: var(--sf-accent, #2563eb);
+  transition: width 150ms ease;
+}
+
+.settings-update-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-top: 0.5rem;
+}
+
+.settings-update-status {
+  font-size: 0.85rem;
+  color: var(--sf-text-secondary, #64748b);
+}
+
+html[data-theme="dark"] .sf-update-banner {
+  background: #1e293b;
+  border-color: #334155;
+  color: #e2e8f0;
+}

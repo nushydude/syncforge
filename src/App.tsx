@@ -11,6 +11,7 @@ import { ConflictDialog } from "./components/conflicts/ConflictDialog";
 import { HistoryView } from "./components/history/HistoryView";
 import { PairsPanel } from "./components/pairs/PairsPanel";
 import { RunQueuePanel } from "./components/run/RunQueuePanel";
+import { UpdateNotification } from "./components/updates/UpdateNotification";
 import { usePairsStore } from "./hooks/usePairsStore";
 import { useRunStore } from "./hooks/useRunStore";
 import { useSettingsStore } from "./hooks/useSettingsStore";
@@ -325,6 +326,8 @@ function App() {
           <span>Tray ready</span>
         </div>
       </footer>
+
+      <UpdateNotification />
 
       {showConflict && pendingConflicts && (
         <ConflictDialog
