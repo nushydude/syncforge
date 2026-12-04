@@ -21,13 +21,13 @@ Apply throughout the repository. Follow stricter nested instructions.
 - Use a focused `codex/` or `story/` branch for feature work. Stage task files explicitly. Write focused commits that explain the change.
 - Deleting, overwriting, resetting, or force-pushing user work requires explicit authorization and verification of the exact target.
 - Push or open a PR only when requested or explicitly in scope. First verify branch, upstream, diff, and worktree. After pushing, inspect PR checks and address failures before handoff.
-- Follow the [release guide](docs/RELEASE_GUIDE.md). Review the previous two releases and compare the previous source tag to the release commit. Align all four version sources and pass quality gates and the native build before tagging. Verify the draft, installers, available digests, and structured notes before publishing.
+- Follow the [release guide](docs/RELEASE_GUIDE.md). Use `pnpm run version:bump` to align all four version sources and keep `@tauri-apps/api` / `@tauri-apps/cli` minor versions aligned with the `tauri` crate in `src-tauri/Cargo.lock`; merging to `main` automatically tags, builds, signs, and publishes the release.
 
 ## Close out
 
 - Run `pnpm run clean:preview` at handoff. Record removals and retentions. Disposable validation clears its target on success and reports the path on failure. Keep source, installers, and evidence outside disposable targets.
 - Manual cache cleanup requires authorization for one exact absolute path in the current checkout. `-AllWorktrees` is preview only. Exclude worktrees, commits, `.codex` files, app data, and unrelated global temporary folders from cache cleanup.
-- After merge, release, or abandonment, the owner records each task-created worktree and build directory's disposition. Follow the [closeout checklist](CONTRIBUTING.md#close-out-the-work) and obtain exact-path authorization before retiring worktrees. Name the owner and pending action if closeout must wait.
+- **Mandatory post-merge hygiene:** Once a PR is merged (or abandoned), immediately retire its task worktree and remove **all** build and temporary artifacts created during that PR (`src-tauri/target`, `dist`, `node_modules/.vite`, and any disposable Cargo targets), verify that no leftover worktree folder remains on disk (providing an exact-path command if Windows leaves `node_modules` behind), and fast-forward local `main` to `origin/main`. Follow the [closeout checklist](CONTRIBUTING.md#close-out-the-work) and name the owner and pending action if closeout must wait.
 
 ## Optional story runner
 
