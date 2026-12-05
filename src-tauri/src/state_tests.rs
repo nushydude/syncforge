@@ -214,8 +214,15 @@ fn preview_plan_store_pages_bounds_and_validates_handles() {
 fn every_heavy_job_command_route_uses_the_same_admission_gate() {
     let coordinator = Arc::new(WorkCoordinator::new());
     let roots = vec![PathBuf::from("C:\\syncforge-route-test")];
-    drop(crate::commands::run::admit_manual_run(&coordinator, roots.clone()).expect("manual"));
-    drop(crate::commands::preview::admit_preview(&coordinator, roots.clone()).expect("preview"));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    drop(
+        crate::commands::run::admit_manual_run(&coordinator, roots.clone(), &cancel)
+            .expect("manual"),
+    );
+    drop(
+        crate::commands::preview::admit_preview(&coordinator, roots.clone(), &cancel)
+            .expect("preview"),
+    );
     drop(
         crate::run_coordinator::admit_watch(&coordinator, roots.clone())
             .expect("watch")
@@ -227,10 +234,39 @@ fn every_heavy_job_command_route_uses_the_same_admission_gate() {
             .expect("scheduled capacity"),
     );
     drop(
-        crate::commands::duplicates::admit_duplicate(&coordinator, roots.clone())
+        crate::commands::duplicates::admit_duplicate(&coordinator, roots.clone(), &cancel)
             .expect("duplicate"),
     );
     drop(crate::commands::sniffer::admit_sniffer(&coordinator, roots, true).expect("sniffer"));
+}
+
+#[test]
+fn cancelled_waiter_wakes_immediately_without_holding_slot() {
+    let coordinator = Arc::new(WorkCoordinator::new());
+    let _p1 =
+        coordinator.acquire(WorkRequest::new(Vec::new(), false, HeavyJobKind::Watch)).expect("p1");
+    let _p2 =
+        coordinator.acquire(WorkRequest::new(Vec::new(), false, HeavyJobKind::Watch)).expect("p2");
+
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let coord_waiter = Arc::clone(&coordinator);
+    let cancel_waiter = Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+        coord_waiter.acquire_manual_cancellable(
+            WorkRequest::new(Vec::new(), true, HeavyJobKind::ManualRun),
+            &cancel_waiter,
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    coordinator.notify_cancel();
+
+    let result = handle.join().expect("join");
+    let Err(err) = result else {
+        panic!("expected cancelled admission");
+    };
+    assert_eq!(err, "cancelled");
 }
 
 #[test]

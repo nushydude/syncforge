@@ -751,8 +751,18 @@ impl SnifferService {
                 }
             }
             if !removed.is_empty() {
-                let _ =
-                    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;");
+                let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                if let Ok(mut stmt) = db.prepare("PRAGMA incremental_vacuum") {
+                    if let Ok(mut rows) = stmt.query([]) {
+                        for _ in 0..4096 {
+                            match rows.next() {
+                                Ok(Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                let _ = db.execute_batch("PRAGMA shrink_memory;");
             }
             removed
         };

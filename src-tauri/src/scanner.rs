@@ -387,7 +387,12 @@ pub fn scan_directory_observed(
     let mut warnings = Vec::new();
 
     let mut visited = 0usize;
-    for entry in WalkDir::new(&root).follow_links(false).into_iter() {
+    let walk_threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(4);
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .parallelism(jwalk::Parallelism::RayonNewPool(walk_threads))
+        .into_iter()
+    {
         visited += 1;
         if visited.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
             return Err(ScanError::Cancelled);
@@ -442,6 +447,12 @@ pub fn scan_directory_observed(
 
         let (modified_secs, modified_nanos) = metadata_modified(&metadata);
 
+        if !metadata.is_dir()
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(is_syncforge_temp_file)
+        {
+            continue;
+        }
+
         entries.push(FileEntry {
             relative_path,
             size: if metadata.is_file() { metadata.len() } else { 0 },
@@ -457,6 +468,16 @@ pub fn scan_directory_observed(
     on_progress(visited as u64, "");
     entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(ScanOutput { entries, skipped_entries, warnings })
+}
+
+/// Returns true when `name` is an application-owned staging or export temp file.
+fn is_syncforge_temp_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let uuid_part =
+        stem.strip_prefix(".syncforge-export-").or_else(|| stem.strip_prefix(".syncforge-"));
+    uuid_part.is_some_and(|raw| uuid::Uuid::parse_str(raw).is_ok())
 }
 
 /// Returns true when `relative_path` passes include/exclude glob rules.
@@ -703,5 +724,27 @@ mod tests {
         let (secs, nanos) = metadata_modified(&meta);
         assert_eq!(entry.modified_secs, secs);
         assert_eq!(entry.modified_nanos, nanos);
+    }
+
+    #[test]
+    fn scan_skips_syncforge_temp_files_but_keeps_user_files() {
+        let copy_tmp = format!(".syncforge-{}.tmp", uuid::Uuid::new_v4());
+        let export_tmp = format!(".syncforge-export-{}.tmp", uuid::Uuid::new_v4());
+        assert!(is_syncforge_temp_file(&copy_tmp));
+        assert!(is_syncforge_temp_file(&export_tmp));
+        assert!(!is_syncforge_temp_file(".syncforge-notes.txt"));
+        assert!(!is_syncforge_temp_file("normal.txt"));
+
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        fs::write(root.join(&copy_tmp), "partial").expect("write");
+        fs::write(root.join(&export_tmp), "export").expect("write");
+        fs::write(root.join("normal.txt"), "data").expect("write");
+
+        let output = scan_directory(root, &Filters::default()).expect("scan");
+        let names: Vec<_> = output.entries.iter().map(|e| e.relative_path.as_str()).collect();
+        assert!(!names.contains(&copy_tmp.as_str()));
+        assert!(!names.contains(&export_tmp.as_str()));
+        assert!(names.contains(&"normal.txt"));
     }
 }

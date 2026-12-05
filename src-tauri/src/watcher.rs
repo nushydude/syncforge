@@ -16,7 +16,6 @@ use crate::state::{AppState, RegisteredWatch};
 pub const DEBOUNCE_MS: u64 = 2000;
 const MAX_DEBOUNCE_MS: u64 = 10_000;
 const REGISTRATION_RETRY: Duration = Duration::from_secs(5);
-const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
 
 /// Bounded per-pair debounce: continuous changes are serviced by a maximum deadline.
 #[derive(Debug)]
@@ -47,6 +46,9 @@ impl DebounceScheduler {
             self.deadlines.remove(id);
         }
         ready
+    }
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.values().map(|(deadline, _)| *deadline).min()
     }
 }
 
@@ -217,6 +219,7 @@ fn snapshot_health<W>(slots: &HashMap<RootKey, RootSlot<W>>) -> Vec<WatchHealth>
 
 enum Control {
     Refresh(Vec<FolderPair>, u64),
+    Wake,
     Stop,
 }
 pub struct WatchService {
@@ -235,6 +238,7 @@ impl Drop for WatchService {
 impl WatchService {
     fn start(app: AppHandle, state: Arc<AppState>, pairs: Vec<FolderPair>, epoch: u64) -> Self {
         let (control, rx) = mpsc::channel();
+        let control_thread = control.clone();
         let health = Arc::new(Mutex::new(Vec::new()));
         let health_thread = Arc::clone(&health);
         let thread = std::thread::spawn(move || {
@@ -247,22 +251,68 @@ impl WatchService {
             let mut debounce = DebounceScheduler::new(Duration::from_millis(DEBOUNCE_MS));
             let mut retry_at = Instant::now();
             let mut last_health = Vec::new();
+            let mut first_pass = true;
             loop {
-                match rx.recv_timeout(SUPERVISOR_TICK) {
-                    Ok(Control::Refresh(pairs, epoch)) => {
-                        current_epoch = epoch;
-                        desired = desired_roots(&pairs);
-                        configs = watch_configs(&pairs);
-                        let active_pairs: HashSet<_> =
-                            desired.iter().map(|root| root.pair_id.as_str()).collect();
-                        if let Ok(mut failed) = state.watch_failed_fingerprints.lock() {
-                            failed.retain(|pair_id, _| active_pairs.contains(pair_id.as_str()));
+                if !first_pass {
+                    let now = Instant::now();
+                    let next_wake = match (
+                        debounce.next_deadline(),
+                        (!desired.is_empty() || !slots.is_empty()).then_some(retry_at),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let msg = match next_wake {
+                        Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(now)),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    let mut stop = false;
+                    let mut handle_msg = |msg: Control| -> bool {
+                        match msg {
+                            Control::Refresh(pairs, epoch) => {
+                                current_epoch = epoch;
+                                desired = desired_roots(&pairs);
+                                configs = watch_configs(&pairs);
+                                let active_pairs: HashSet<_> =
+                                    desired.iter().map(|root| root.pair_id.as_str()).collect();
+                                if let Ok(mut failed) = state.watch_failed_fingerprints.lock() {
+                                    failed.retain(|pair_id, _| {
+                                        active_pairs.contains(pair_id.as_str())
+                                    });
+                                }
+                                retry_at = Instant::now();
+                                true
+                            }
+                            Control::Wake => true,
+                            Control::Stop => false,
                         }
-                        retry_at = Instant::now();
+                    };
+                    match msg {
+                        Ok(first) => {
+                            if !handle_msg(first) {
+                                stop = true;
+                            }
+                            while !stop {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        if !handle_msg(next) {
+                                            stop = true;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
-                    Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
+                    if stop {
+                        break;
+                    }
                 }
+                first_pass = false;
                 let mut probe_now = false;
                 // Consume faults under the gate lock, matching the callback's lock order.
                 // A fault arriving later leaves recheck set and blocks stale publication.
@@ -298,6 +348,7 @@ impl WatchService {
                         let dirty_callback = Arc::clone(&dirty);
                         let faults_callback = Arc::clone(&faults);
                         let state_callback = Arc::clone(&state);
+                        let control_callback = control_thread.clone();
                         if !key.path.is_dir() {
                             return Err("folder is unavailable".into());
                         }
@@ -314,7 +365,9 @@ impl WatchService {
                                     ) =>
                                 {
                                     if let Ok(mut dirty) = dirty_callback.lock() {
-                                        dirty.insert(key_callback.pair_id.clone());
+                                        if dirty.insert(key_callback.pair_id.clone()) {
+                                            let _ = control_callback.send(Control::Wake);
+                                        }
                                     }
                                 }
                                 Err(error) => {
@@ -324,6 +377,7 @@ impl WatchService {
                                             faults.insert(key_callback.clone(), error.to_string());
                                         }
                                     }
+                                    let _ = control_callback.send(Control::Wake);
                                 }
                                 _ => {}
                             },

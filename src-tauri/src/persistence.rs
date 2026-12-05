@@ -48,6 +48,7 @@ pub enum PersistenceError {
 pub type Result<T> = std::result::Result<T, PersistenceError>;
 
 /// Maximum snapshot rows retained per folder pair (newest by `captured_at`).
+#[allow(dead_code)]
 const SNAPSHOT_RETAIN_COUNT: usize = 3;
 /// Maximum terminal run reports retained per folder pair.
 const RUN_RETAIN_PER_PAIR: i64 = 200;
@@ -103,6 +104,7 @@ pub trait DatabaseHandle {
     ) -> Result<bool>;
     #[allow(dead_code)] // Retained for legacy history consumers.
     fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>>;
+    #[allow(dead_code)] // Retained for legacy snapshot tests.
     fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()>;
     fn save_run(&self, report: &RunReport) -> Result<()>;
     fn insert_run_items(&self, items: &[RunItem]) -> Result<()>;
@@ -128,8 +130,8 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;
-             PRAGMA mmap_size = 67108864;",
+             PRAGMA cache_size = -8000;
+             PRAGMA mmap_size = 33554432;",
         )?;
         Ok(conn)
     }
@@ -141,8 +143,8 @@ impl Database {
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;
-             PRAGMA mmap_size = 67108864;",
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 33554432;",
         )?;
         Ok(conn)
     }
@@ -850,6 +852,7 @@ impl Database {
         Ok(changed == 1)
     }
 
+    #[allow(dead_code)]
     fn save_snapshot_json(&self, snapshot: &Snapshot, entries_json: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -1112,6 +1115,7 @@ impl Database {
         Ok(None)
     }
 
+    #[allow(dead_code)]
     pub fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         let entries_json = serde_json::to_string(&snapshot.entries)?;
         let tx = self.conn.unchecked_transaction()?;
@@ -1129,6 +1133,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn prune_snapshots_for_pair(conn: &Connection, pair_id: &str) -> Result<()> {
         let retain = SNAPSHOT_RETAIN_COUNT as i64;
         conn.execute(
@@ -1214,6 +1219,7 @@ impl Database {
                 let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
             }
         }
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
         Ok(())
     }
 

@@ -5,6 +5,11 @@ use std::path::Path;
 const HASH_BUFFER_BYTES: usize = 256 * 1024;
 const PARTIAL_HASH_WINDOW: u64 = 16 * 1024;
 
+thread_local! {
+    static HASH_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(vec![0u8; HASH_BUFFER_BYTES]);
+}
+
 #[cfg(test)]
 thread_local! {
     static HASH_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -37,21 +42,29 @@ pub fn hash_file_with_progress(
     }
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
     let total = file.metadata()?.len();
     let mut processed = 0;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
+    let mut hash_with_buf = |buffer: &mut [u8]| -> io::Result<String> {
+        loop {
+            let read = file.read(buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            processed += read as u64;
+            if !on_progress(processed, total) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
         }
-        hasher.update(&buffer[..read]);
-        processed += read as u64;
-        if !on_progress(processed, total) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        Ok(hasher.finalize().to_hex().to_string())
+    };
+    HASH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => hash_with_buf(&mut buf),
+        Err(_) => {
+            let mut fallback = vec![0u8; HASH_BUFFER_BYTES];
+            hash_with_buf(&mut fallback)
         }
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+    })
 }
 
 /// Fast partial BLAKE3 digest (first 16 KiB + last 16 KiB) used to prune

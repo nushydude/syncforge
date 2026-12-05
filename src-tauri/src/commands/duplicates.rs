@@ -43,8 +43,9 @@ fn recover_pending_failure(state: &Arc<AppState>) -> Result<(), String> {
 pub(crate) fn admit_duplicate(
     coordinator: &Arc<WorkCoordinator>,
     roots: Vec<PathBuf>,
+    cancel: &AtomicBool,
 ) -> Result<HeavyJobPermit, String> {
-    coordinator.acquire(WorkRequest::new(roots, false, HeavyJobKind::Duplicate))
+    coordinator.acquire_cancellable(WorkRequest::new(roots, false, HeavyJobKind::Duplicate), cancel)
 }
 
 fn current_millis() -> i64 {
@@ -209,10 +210,15 @@ fn run_scan(
         finished: false,
     };
     let roots = canonical_job_roots(&[&job.root]);
-    let _permit = match admit_duplicate(&state.work_coordinator, roots) {
+    let _permit = match admit_duplicate(&state.work_coordinator, roots, &cancel) {
         Ok(permit) => permit,
         Err(error) => {
-            finish_job(&app, &state, &mut job, DuplicateScanStatus::Failed, None, Some(error));
+            let (status, err_msg) = if cancel.load(Ordering::Relaxed) {
+                (DuplicateScanStatus::Cancelled, None)
+            } else {
+                (DuplicateScanStatus::Failed, Some(error))
+            };
+            finish_job(&app, &state, &mut job, status, None, err_msg);
             registration.finished = true;
             return;
         }
@@ -477,6 +483,7 @@ fn request_active_cancel(state: &AppState, id: &str, attempt: u64) -> Result<boo
     let changed = state.db.request_duplicate_cancel(id, attempt).map_err(|e| e.to_string())?;
     if changed {
         flag.store(true, Ordering::Relaxed);
+        state.work_coordinator.notify_cancel();
     }
     Ok(changed)
 }

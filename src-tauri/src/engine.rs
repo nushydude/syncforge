@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const COPY_BUFFER_BYTES: usize = 256 * 1024;
+
+thread_local! {
+    static COPY_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(vec![0u8; COPY_BUFFER_BYTES]);
+}
 const MAX_REPORT_ERRORS: usize = 500;
 
 fn push_report_error(errors: &mut Vec<String>, message: String) {
@@ -24,8 +29,7 @@ use uuid::Uuid;
 use crate::diff::apply_conflict_resolutions;
 use crate::hashing;
 use crate::models::{
-    ConflictResolution, FileEntry, FolderPair, RunItem, RunReport, RunStatus, Snapshot, SyncAction,
-    SyncPlan,
+    ConflictResolution, FileEntry, FolderPair, RunItem, RunReport, RunStatus, SyncAction, SyncPlan,
 };
 use crate::path_normalization;
 use crate::persistence::DatabaseHandle;
@@ -207,6 +211,16 @@ fn safe_copy_file_cancellable(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     ensure_parent(dest)?;
+    let dest_before = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(io::Error::other("destination is a link or directory"));
+            }
+            Some((meta.len(), meta.modified().ok()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let (temp, mut dest_file) = loop {
         let candidate = parent.join(format!(".syncforge-{}.tmp", Uuid::new_v4()));
@@ -219,23 +233,32 @@ fn safe_copy_file_cancellable(
     let result = (|| {
         let mut src_file = File::open(src)?;
         let src_meta = src_file.metadata()?;
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         let mut hasher = verify.then(blake3::Hasher::new);
         let mut bytes: u64 = 0;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        let mut copy_with_buf = |buffer: &mut [u8]| -> io::Result<()> {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                let read = src_file.read(buffer)?;
+                if read == 0 {
+                    break;
+                }
+                if let Some(ref mut h) = hasher {
+                    h.update(&buffer[..read]);
+                }
+                dest_file.write_all(&buffer[..read])?;
+                bytes += read as u64;
             }
-            let read = src_file.read(&mut buffer)?;
-            if read == 0 {
-                break;
+            Ok(())
+        };
+        COPY_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut buf) => copy_with_buf(&mut buf),
+            Err(_) => {
+                let mut fallback = vec![0u8; COPY_BUFFER_BYTES];
+                copy_with_buf(&mut fallback)
             }
-            if let Some(ref mut h) = hasher {
-                h.update(&buffer[..read]);
-            }
-            dest_file.write_all(&buffer[..read])?;
-            bytes += read as u64;
-        }
+        })?;
         dest_file.flush()?;
         if let Ok(modified) = src_meta.modified() {
             let _ = dest_file.set_modified(modified);
@@ -250,6 +273,28 @@ fn safe_copy_file_cancellable(
                     io::ErrorKind::InvalidData,
                     format!("hash mismatch after copy: {src:?} -> {dest:?}"),
                 ));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let src_now = fs::symlink_metadata(src)?;
+        if src_now.file_type().is_symlink()
+            || !src_now.is_file()
+            || src_now.len() != src_meta.len()
+            || src_now.modified().ok() != src_meta.modified().ok()
+        {
+            return Err(io::Error::other("source changed during copy staging"));
+        }
+        match (dest_before, fs::symlink_metadata(dest)) {
+            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            (Some((len, modified)), Ok(now))
+                if !now.file_type().is_symlink()
+                    && !now.is_dir()
+                    && now.len() == len
+                    && now.modified().ok() == modified => {}
+            _ => {
+                return Err(io::Error::other("destination changed during copy staging"));
             }
         }
         commit_temp_file(&temp, dest)?;
@@ -299,13 +344,16 @@ pub fn create_directory(path: &Path) -> io::Result<()> {
 /// previous baseline so the next run can reconcile unresolved paths safely.
 #[allow(clippy::too_many_arguments)]
 fn save_post_run_snapshot(
-    db: &dyn DatabaseHandle,
+    _db: &dyn DatabaseHandle,
     pair: &FolderPair,
     left_root: &Path,
     right_root: &Path,
     root_keys: &[String; 2],
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<(FileEntry, FileEntry)>>, String> {
+    if pair.mode != crate::models::SyncMode::Synchronize {
+        return Ok(None);
+    }
     #[cfg(test)]
     let counting = crate::scanner::is_counting_scans();
     let (left_res, right_res) = std::thread::scope(|s| {
@@ -328,92 +376,77 @@ fn save_post_run_snapshot(
     });
     let left_after = left_res.map_err(|e| format!("post-run scan left failed: {e}"))?;
     let right_after = right_res.map_err(|e| format!("post-run scan right failed: {e}"))?;
-    let mut verified_entries = None;
-    if pair.mode == crate::models::SyncMode::Synchronize {
-        if left_after.skipped_entries != 0 || right_after.skipped_entries != 0 {
-            return Err("Post-run verification incomplete; baseline retained".into());
+    if left_after.skipped_entries != 0 || right_after.skipped_entries != 0 {
+        return Err("Post-run verification incomplete; baseline retained".into());
+    }
+    if left_after.entries.len() != right_after.entries.len() {
+        return Err("Post-run folders did not converge; baseline retained".into());
+    }
+    let mut entries = Vec::with_capacity(left_after.entries.len());
+    for (l_ref, r_ref) in left_after.entries.iter().zip(right_after.entries.iter()) {
+        let mut l = l_ref.clone();
+        let mut r = r_ref.clone();
+        if cancel.load(Ordering::Relaxed) {
+            return Err("post-run verification cancelled".into());
         }
-        let mut left = left_after.entries.clone();
-        let mut right = right_after.entries.clone();
-        left.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        right.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        if left.len() != right.len() {
+        if l.relative_path != r.relative_path || l.is_dir != r.is_dir || l.size != r.size {
             return Err("Post-run folders did not converge; baseline retained".into());
         }
-        let mut entries = Vec::with_capacity(left.len());
-        for (mut l, mut r) in left.into_iter().zip(right) {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("post-run verification cancelled".into());
+        if !l.is_dir {
+            let lh = hashing::hash_file_with_progress(
+                &join_relative(left_root, &l.relative_path),
+                |_, _| !cancel.load(Ordering::Relaxed),
+            )
+            .map_err(|e| format!("Post-run verification failed: {e}"))?;
+            let rh = hashing::hash_file_with_progress(
+                &join_relative(right_root, &r.relative_path),
+                |_, _| !cancel.load(Ordering::Relaxed),
+            )
+            .map_err(|e| format!("Post-run verification failed: {e}"))?;
+            if lh != rh {
+                return Err("Post-run content did not converge; baseline retained".into());
             }
-            if l.relative_path != r.relative_path || l.is_dir != r.is_dir || l.size != r.size {
-                return Err("Post-run folders did not converge; baseline retained".into());
-            }
-            if !l.is_dir {
-                let lh = hashing::hash_file_with_progress(
-                    &join_relative(left_root, &l.relative_path),
-                    |_, _| !cancel.load(Ordering::Relaxed),
-                )
-                .map_err(|e| format!("Post-run verification failed: {e}"))?;
-                let rh = hashing::hash_file_with_progress(
-                    &join_relative(right_root, &r.relative_path),
-                    |_, _| !cancel.load(Ordering::Relaxed),
-                )
-                .map_err(|e| format!("Post-run verification failed: {e}"))?;
-                if lh != rh {
-                    return Err("Post-run content did not converge; baseline retained".into());
-                }
-                l.hash = Some(lh);
-                r.hash = Some(rh);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                return Err("post-run verification cancelled".into());
-            }
-            // Re-check metadata after hashing to detect concurrent modifications without re-hashing.
-            for (root, expected, label) in
-                [(left_root, &l, "post-run left"), (right_root, &r, "post-run right")]
-            {
-                let meta = fs::symlink_metadata(join_relative(root, &expected.relative_path))
-                    .map_err(|e| format!("Post-run verification failed ({label}): {e}"))?;
-                let (secs, nanos) = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-                    .unwrap_or((0, 0));
-                if meta.is_dir() != expected.is_dir
-                    || (!expected.is_dir
-                        && (meta.len() != expected.size
-                            || secs != expected.modified_secs
-                            || nanos != expected.modified_nanos))
-                {
-                    return Err(format!(
-                        "Post-run verification failed: {label} changed during verification"
-                    ));
-                }
-            }
-            entries.push((l, r));
-        }
-        if crate::path_normalization::pair_root_keys(left_root, right_root)? != *root_keys {
-            return Err("Post-run roots changed; baseline retained".into());
+            l.hash = Some(lh);
+            r.hash = Some(rh);
         }
         if cancel.load(Ordering::Relaxed) {
             return Err("post-run verification cancelled".into());
         }
-        verified_entries = Some(entries);
+        // Re-check metadata after hashing to detect concurrent modifications without re-hashing.
+        for (root, expected, label) in
+            [(left_root, &l, "post-run left"), (right_root, &r, "post-run right")]
+        {
+            let meta = fs::symlink_metadata(join_relative(root, &expected.relative_path))
+                .map_err(|e| format!("Post-run verification failed ({label}): {e}"))?;
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            if meta.is_dir() != expected.is_dir
+                || (!expected.is_dir
+                    && (meta.len() != expected.size
+                        || secs != expected.modified_secs
+                        || nanos != expected.modified_nanos))
+            {
+                return Err(format!(
+                    "Post-run verification failed: {label} changed during verification"
+                ));
+            }
+        }
+        entries.push((l, r));
+    }
+    if crate::path_normalization::pair_root_keys(left_root, right_root)? != *root_keys {
+        return Err("Post-run roots changed; baseline retained".into());
     }
     if cancel.load(Ordering::Relaxed) {
         return Err("post-run verification cancelled".into());
     }
-    let snapshot = Snapshot {
-        id: Uuid::new_v4().to_string(),
-        pair_id: pair.id.clone(),
-        captured_at: now_millis(),
-        entries: build_snapshot_entries(&left_after.entries, &right_after.entries),
-    };
-    with_db(db, |db| db.save_snapshot(&snapshot).map_err(|e| e.to_string()))?;
-    Ok(verified_entries)
+    Ok(Some(entries))
 }
 
+#[cfg(test)]
 fn build_snapshot_entries(left: &[FileEntry], right: &[FileEntry]) -> Vec<FileEntry> {
     use std::collections::BTreeMap;
     let mut map: BTreeMap<String, FileEntry> = BTreeMap::new();
@@ -1218,7 +1251,13 @@ fn validate_subtree(
 ) -> Result<(), PreconditionError> {
     let prefix = format!("{directory}/");
     let subtree_root = join_relative(root, directory);
-    for entry_result in WalkDir::new(&subtree_root).follow_links(false).into_iter() {
+    for entry_result in WalkDir::new(&subtree_root)
+        .follow_links(false)
+        .parallelism(jwalk::Parallelism::RayonNewPool(
+            std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(4),
+        ))
+        .into_iter()
+    {
         budget.check_cancel()?;
         let entry = entry_result.map_err(|error| {
             PreconditionError::FileAccess(format!(
