@@ -57,13 +57,7 @@ function RailIcon({ children }: { children: string }) {
 
 function App() {
   const [view, setView] = useState<AppView>("pairs");
-  const [mountedViews, setMountedViews] = useState<Record<AppView, boolean>>({
-    pairs: true,
-    history: false,
-    sniffer: false,
-    duplicates: false,
-    settings: false,
-  });
+  const [historyMounted, setHistoryMounted] = useState(false);
   const [reportRunId, setReportRunId] = useState<string>();
   const [openConflictPlan, setOpenConflictPlan] = useState<string>();
   const [snifferJump, setSnifferJump] = useState<{
@@ -98,7 +92,7 @@ function App() {
 
   const openView = useCallback((next: AppView) => {
     setView(next);
-    setMountedViews((prev) => (prev[next] ? prev : { ...prev, [next]: true }));
+    if (next === "history") setHistoryMounted(true);
   }, []);
 
   const openRunReport = useCallback(
@@ -277,7 +271,7 @@ function App() {
             />
           </div>
 
-          {mountedViews.history && (
+          {historyMounted && (
             <div className="app-view" hidden={view !== "history"}>
               <HistoryView
                 active={view === "history"}
@@ -286,24 +280,24 @@ function App() {
             </div>
           )}
 
-          {mountedViews.sniffer && (
-            <div className="app-view" hidden={view !== "sniffer"}>
+          {view === "sniffer" && (
+            <div className="app-view">
               <Suspense fallback={null}>
                 <FolderSnifferView externalTarget={snifferJump} />
               </Suspense>
             </div>
           )}
 
-          {mountedViews.duplicates && (
-            <div className="app-view" hidden={view !== "duplicates"}>
+          {view === "duplicates" && (
+            <div className="app-view">
               <Suspense fallback={null}>
                 <DuplicatesView externalTarget={duplicatesJump} />
               </Suspense>
             </div>
           )}
 
-          {mountedViews.settings && (
-            <div className="app-view" hidden={view !== "settings"}>
+          {view === "settings" && (
+            <div className="app-view">
               <Suspense fallback={null}>
                 <SettingsView />
               </Suspense>

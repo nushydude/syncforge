@@ -41,7 +41,7 @@ Choose a folder to start a scan. Browse the results table or storage map, drill 
 
 Sizes represent logical file lengths observed during the scan. Sparse files, compression, and hard links can make physical disk usage differ from the reported total. Inspect **Scan issues** and coverage before drawing conclusions about unreadable or skipped paths. A cancelled scan can retain partial results. Use **Refresh** when the index is stale or you want to recheck the selected directory.
 
-Use the selection details to inspect an item, open or reveal it, or copy its path. An eligible Windows item can be renamed after reviewing its old and new paths. The **Move to Recycle Bin** action currently returns an unavailable-operation message. Use **Show in Explorer** to inspect and remove a file in Windows.
+Use the selection details to inspect an item, open or reveal it, or copy its path. An eligible Windows item can be renamed or moved to the Recycle Bin after reviewing its details. Use **Show in Explorer** to inspect a file in Windows.
 
 ## Find duplicate candidates
 

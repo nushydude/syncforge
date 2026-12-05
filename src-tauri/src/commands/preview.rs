@@ -71,8 +71,10 @@ fn preview_summary(
 pub(crate) fn admit_preview(
     coordinator: &Arc<WorkCoordinator>,
     roots: Vec<PathBuf>,
+    cancel: &AtomicBool,
 ) -> Result<HeavyJobPermit, String> {
-    coordinator.acquire_manual(WorkRequest::new(roots, false, HeavyJobKind::Preview))
+    coordinator
+        .acquire_manual_cancellable(WorkRequest::new(roots, false, HeavyJobKind::Preview), cancel)
 }
 
 /// Core preview logic shared by the Tauri command, watcher, scheduler, and tests.
@@ -348,7 +350,7 @@ pub async fn preview_pair(
     let cancel_pair_id = pair.id.clone();
     let cancel_state = Arc::clone(&state);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let _permit = admit_preview(&work_coordinator, roots)?;
+        let _permit = admit_preview(&work_coordinator, roots, &cancel)?;
         let root_keys = path_normalization::pair_root_keys(
             Path::new(&pair.left_path),
             Path::new(&pair.right_path),
@@ -442,6 +444,7 @@ pub fn cancel_preview(pair_id: String, state: State<'_, Arc<AppState>>) -> Resul
         return Err(format!("no preview in progress for pair {pair_id}"));
     };
     flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    state.work_coordinator.notify_cancel();
     Ok(())
 }
 

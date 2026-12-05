@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -20,8 +20,10 @@ use crate::state::{
 pub(crate) fn admit_manual_run(
     coordinator: &Arc<WorkCoordinator>,
     roots: Vec<PathBuf>,
+    cancel: &AtomicBool,
 ) -> Result<HeavyJobPermit, String> {
-    coordinator.acquire_manual(WorkRequest::new(roots, true, HeavyJobKind::ManualRun))
+    coordinator
+        .acquire_manual_cancellable(WorkRequest::new(roots, true, HeavyJobKind::ManualRun), cancel)
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,7 +111,7 @@ pub async fn run_pair(
     let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
 
     let task_result = tauri::async_runtime::spawn_blocking(move || {
-        let _permit = admit_manual_run(&work_coordinator, roots)?;
+        let _permit = admit_manual_run(&work_coordinator, roots, &cancel_for_run)?;
         let mut progress_sink = ProgressCoalescer::system(|progress| {
             let _ = emit_event(&app_emit, "sync://progress", &progress);
         });
@@ -148,6 +150,7 @@ pub fn cancel_run(pair_id: Option<String>, state: State<'_, Arc<AppState>>) -> R
                 return Err(format!("no sync run in progress for pair {id}"));
             };
             flag.store(true, Ordering::Relaxed);
+            state.work_coordinator.notify_cancel();
             Ok(())
         }
         None => {
@@ -157,6 +160,7 @@ pub fn cancel_run(pair_id: Option<String>, state: State<'_, Arc<AppState>>) -> R
             for flag in guard.values() {
                 flag.store(true, Ordering::Relaxed);
             }
+            state.work_coordinator.notify_cancel();
             Ok(())
         }
     }

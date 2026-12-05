@@ -480,7 +480,7 @@ fn run_pair_impl_rechecks_names_when_plan_provided() {
         )
         .expect("run with plan")
     });
-    assert_eq!(run_scans, 4, "cached runs recheck names and capture the post-run snapshot");
+    assert_eq!(run_scans, 2, "cached echo runs recheck names without redundant post-run rescans");
 
     let (_, full_run_scans) = with_scan_counting(|| {
         run_pair_impl(
@@ -493,8 +493,8 @@ fn run_pair_impl_rechecks_names_when_plan_provided() {
         .expect("run without plan")
     });
     assert_eq!(
-        full_run_scans, 4,
-        "manual run without plan should pre-scan and post-scan both sides"
+        full_run_scans, 2,
+        "manual echo run without plan should pre-scan both sides without redundant post-run rescans"
     );
 }
 
@@ -547,7 +547,6 @@ fn run_pair_impl_echo_integration() {
     assert_eq!(report.status, RunStatus::Completed);
     assert!(right_dir.join("sync.txt").exists());
     assert!(!right_dir.join("orphan.txt").exists());
-    assert!(db.lock().expect("lock").latest_snapshot(&pair.id).expect("snapshot").is_some());
     assert!(events.contains(&"completed".to_string()));
 }
 
@@ -691,8 +690,10 @@ fn cancel_mid_run_preserves_previous_snapshot_baseline() {
     assert_eq!(report.status, RunStatus::Cancelled);
     assert!(report.files_copied > 0 || report.files_deleted > 0);
 
-    let snapshot = db.lock().expect("lock").latest_snapshot(&pair.id).expect("snapshot");
-    assert!(snapshot.is_none(), "partial cancellation must not advance the baseline");
+    let root_keys = crate::path_normalization::pair_root_keys(&left_dir, &right_dir).expect("keys");
+    let baseline =
+        db.lock().expect("lock").load_sync_baseline(&pair, &root_keys).expect("baseline");
+    assert!(baseline.baseline.is_none(), "partial cancellation must not advance the baseline");
 }
 
 #[test]

@@ -333,9 +333,25 @@ impl WorkCoordinator {
         }
     }
 
+    #[cfg(test)]
     pub fn acquire(self: &Arc<Self>, request: WorkRequest) -> Result<HeavyJobPermit, String> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.acquire_cancellable(request, &cancel)
+    }
+
+    pub fn acquire_cancellable(
+        self: &Arc<Self>,
+        request: WorkRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HeavyJobPermit, String> {
         let mut slots = self.heavy_jobs.lock().map_err(|e| e.to_string())?;
-        while !can_admit(&slots, &request) || (slots.manual_waiters > 0 && slots.available <= 1) {
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            if can_admit(&slots, &request) && !(slots.manual_waiters > 0 && slots.available <= 1) {
+                break;
+            }
             slots = self.wake.wait(slots).map_err(|e| e.to_string())?;
         }
         self.admit(&mut slots, request)
@@ -345,13 +361,35 @@ impl WorkCoordinator {
         self: &Arc<Self>,
         request: WorkRequest,
     ) -> Result<HeavyJobPermit, String> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.acquire_manual_cancellable(request, &cancel)
+    }
+
+    pub fn acquire_manual_cancellable(
+        self: &Arc<Self>,
+        request: WorkRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<HeavyJobPermit, String> {
         let mut slots = self.heavy_jobs.lock().map_err(|e| e.to_string())?;
         slots.manual_waiters += 1;
         while !can_admit(&slots, &request) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                slots.manual_waiters -= 1;
+                return Err("cancelled".into());
+            }
             slots = self.wake.wait(slots).map_err(|e| e.to_string())?;
         }
         slots.manual_waiters -= 1;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         self.admit(&mut slots, request)
+    }
+
+    pub fn notify_cancel(&self) {
+        if let Ok(_slots) = self.heavy_jobs.lock() {
+            self.wake.notify_all();
+        }
     }
 
     pub fn try_acquire(
