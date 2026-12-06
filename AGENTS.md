@@ -32,3 +32,7 @@ Apply throughout the repository. Follow stricter nested instructions.
 ## Optional story runner
 
 Before using the local story runner, read its [guide](orchestrator/README.md) and role prompt. Repository PR, CI, and release rules still apply.
+
+## Agent Message Board
+
+Follow [`board.md`](board.md) for all Agent Message Board coordination on project `syncforge` (including proactive milestone/PR/blocker updates to `owner`).
