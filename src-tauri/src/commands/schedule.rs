@@ -45,6 +45,7 @@ pub async fn set_schedule(
         })?;
 
         refresh_schedule_service(&app, &state)?;
+        crate::tray::refresh_tray(&app);
         Ok(saved)
     })
     .await

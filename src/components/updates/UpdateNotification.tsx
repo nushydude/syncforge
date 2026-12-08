@@ -1,11 +1,21 @@
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
 import {
   checkUpdateChannel,
   downloadAndInstallChannelUpdate,
+  syncUpdateChannel,
   updateChannelLabel,
 } from "../../services/updateService";
 import type { UpdateChannel } from "../../types";
+
+interface TrayUpdateEvent {
+  status: "available" | "upToDate" | "error";
+  channel: UpdateChannel;
+  version?: string;
+  body?: string;
+  error?: string;
+}
 
 interface AvailableUpdate {
   version: string;
@@ -30,6 +40,8 @@ export function UpdateNotification({
 
   useEffect(() => {
     let isCancelled = false;
+
+    void syncUpdateChannel(updateChannel);
 
     async function refreshAvailableUpdate() {
       try {
@@ -67,6 +79,39 @@ export function UpdateNotification({
       clearInterval(interval);
     };
   }, [initialCheckDelayMs, updateChannel]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    void listen<TrayUpdateEvent>("tray://update-status", ({ payload }) => {
+      if (disposed) return;
+      if (payload.status === "available" && payload.version) {
+        setUpdateInfo({
+          version: payload.version,
+          body: payload.body,
+          channel: payload.channel,
+        });
+      } else if (payload.status === "upToDate") {
+        setUpdateInfo(null);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Non-Tauri web preview or unit test environment.
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const handleUpdate = async () => {
     const channel = updateInfo?.channel ?? updateChannel;

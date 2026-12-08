@@ -73,6 +73,7 @@ pub async fn run_pair(
     // that before a failed acquisition would destroy a plan for a run that
     // never starts.
     let cancel = try_acquire_pair_run(&state, &pair_id)?;
+    crate::tray::refresh_tray(&app);
 
     let prepared = match &options.intent {
         RunIntent::Fresh if !options.conflict_resolutions.is_empty() => {

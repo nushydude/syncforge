@@ -16,6 +16,14 @@ export function updateChannelLabel(channel: UpdateChannel): string {
   return channel === "preview" ? "Preview" : "Stable";
 }
 
+export async function syncUpdateChannel(channel: UpdateChannel): Promise<void> {
+  try {
+    await invoke("set_update_channel", { channel });
+  } catch {
+    // Ignore when running outside Tauri (e.g. web preview or unit tests).
+  }
+}
+
 export async function checkUpdateChannel(
   channel: UpdateChannel,
 ): Promise<Update | null> {

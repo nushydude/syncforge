@@ -9,7 +9,9 @@ use crate::models::PreviewActionPage;
 use crate::persistence::{DatabaseManager, PersistenceError};
 use crate::scheduler::ScheduleService;
 use crate::sniffer::SnifferService;
+use crate::update_channels::UpdateChannel;
 use crate::watcher::WatchService;
+use crate::window_state::WindowStateStore;
 
 /// Global heavy-job concurrency cap to protect disks, shares, CPU hashing, and SQLite.
 pub const HEAVY_JOB_CAPACITY: usize = 2;
@@ -480,9 +482,25 @@ impl Drop for HeavyJobPermit {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TrayUpdateStatus {
+    #[default]
+    Unknown,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        channel: UpdateChannel,
+    },
+    Error(String),
+}
+
 pub struct AppState {
     pub work_coordinator: Arc<WorkCoordinator>,
     pub db: Arc<DatabaseManager>,
+    pub window_state: Arc<WindowStateStore>,
+    pub update_channel: Mutex<UpdateChannel>,
+    pub tray_update_status: Mutex<TrayUpdateStatus>,
     /// Cancellation flags for active duplicate analysis jobs.
     pub duplicate_scan_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Roots with an active legacy duplicate operation; rejecting repeats bounds queued work.
@@ -521,9 +539,13 @@ impl AppState {
         let sniffer = Arc::new(sniffer);
         let coordinator = Arc::new(WorkCoordinator::new());
         *coordinator.sniffer.lock().expect("new coordinator") = Some(Arc::downgrade(&sniffer));
+        let window_state = Arc::new(WindowStateStore::load(&data_dir));
         Ok(Self {
             work_coordinator: coordinator,
             db: Arc::new(db),
+            window_state,
+            update_channel: Mutex::new(UpdateChannel::Stable),
+            tray_update_status: Mutex::new(TrayUpdateStatus::Unknown),
             duplicate_scan_cancels: Mutex::new(HashMap::new()),
             active_duplicate_jobs: Mutex::new(HashSet::new()),
             sniffer,

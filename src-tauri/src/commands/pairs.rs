@@ -70,6 +70,7 @@ pub async fn save_pair(
         let saved = state.db.save_pair(&pair).map_err(|e| e.to_string())?;
         let _ = refresh_watch_service(&app, &state);
         refresh_schedule_service(&app, &state)?;
+        crate::tray::refresh_tray(&app);
         Ok(saved)
     })
     .await
@@ -96,6 +97,7 @@ pub async fn delete_pair(
         }
         let _ = refresh_watch_service(&app, &state);
         refresh_schedule_service(&app, &state)?;
+        crate::tray::refresh_tray(&app);
         Ok(())
     })
     .await
