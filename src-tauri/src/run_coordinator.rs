@@ -12,9 +12,10 @@ use crate::notifications::{notify_sync_error, notify_sync_report};
 use crate::progress::ProgressCoalescer;
 use crate::state::{
     acquire_or_enqueue, canonical_job_roots, defer_for_capacity, release_pair_run_slot,
-    take_pending_sync, watch_is_ready_or_defer, AppState, AutomaticReason, HeavyJobKind,
-    HeavyJobPermit, WorkCoordinator, WorkRequest,
+    take_pending_sync, try_acquire_pair_run, watch_is_ready_or_defer, AppState, AutomaticReason,
+    HeavyJobKind, HeavyJobPermit, WorkCoordinator, WorkRequest,
 };
+use crate::tray::refresh_tray;
 use serde::Serialize;
 
 #[cfg(test)]
@@ -97,6 +98,7 @@ pub(crate) fn release_sync_slot(
     else {
         return;
     };
+    refresh_tray(&app);
     if watch_pending {
         run_watch_sync(app.clone(), Arc::clone(state), pair_id.to_string());
     }
@@ -307,6 +309,7 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
     let pair_id_for_release = pair_id.clone();
+    refresh_tray(&app);
 
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
         let run_result = (|| -> Result<(), String> {
@@ -498,6 +501,7 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
     let pair_id_for_release = pair_id.clone();
+    refresh_tray(&app);
 
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
         let run_result = (|| -> Result<(), String> {
@@ -525,6 +529,97 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
                     &app_emit,
                     &pair_name,
                     "Scheduled sync skipped: conflicts require manual resolution.",
+                );
+                return Ok(());
+            }
+
+            let options = RunOptions {
+                verify_hashes: false,
+                use_recycle_bin: true,
+                conflict_resolutions: Default::default(),
+                prepared: Some(prepared),
+                ..Default::default()
+            };
+
+            let mut progress_sink = ProgressCoalescer::system(|progress| {
+                let _ = emit_event(&app_emit, "sync://progress", &progress);
+            });
+            let result = run_pair_impl(db.as_ref(), &pair, options, &cancel, |progress| {
+                progress_sink.push_event(progress);
+            });
+            progress_sink.flush();
+            let report = result?;
+
+            if matches!(
+                report.status,
+                RunStatus::Completed | RunStatus::CompletedWithErrors | RunStatus::Failed
+            ) {
+                notify_sync_report(&app_emit, &pair_name, &report);
+            }
+            Ok(())
+        })();
+
+        release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
+
+        if let Err(e) = run_result {
+            let pair_name = db
+                .get_pair(&pair_id_for_release)
+                .ok()
+                .flatten()
+                .map(|p| p.name)
+                .unwrap_or_else(|| pair_id_for_release.clone());
+            notify_sync_error(&app_emit, &pair_name, &e);
+        }
+    }));
+}
+
+pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: String) {
+    let Ok(cancel) = try_acquire_pair_run(&state, &pair_id) else {
+        return;
+    };
+    refresh_tray(&app);
+
+    let pair = match state.db.get_pair(&pair_id).ok().flatten().filter(|p| p.enabled) {
+        Some(pair) => pair,
+        None => {
+            release_sync_slot(app.clone(), &state, &pair_id, &cancel);
+            return;
+        }
+    };
+
+    let db = Arc::clone(&state.db);
+    let app_emit = app.clone();
+    let pair_id_for_release = pair_id.clone();
+    let work_coordinator = Arc::clone(&state.work_coordinator);
+    let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
+
+    std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+        let run_result = (|| -> Result<(), String> {
+            let _permit =
+                crate::commands::run::admit_manual_run(&work_coordinator, roots, &cancel)?;
+            let pair_name = pair.name.clone();
+
+            let root_keys = crate::path_normalization::pair_root_keys(
+                std::path::Path::new(&pair.left_path),
+                std::path::Path::new(&pair.right_path),
+            )?;
+            let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
+            let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
+            let prepared = crate::engine::PreparedPlan {
+                plan,
+                preconditions: crate::engine::PlanPreconditions { left, right },
+                root_keys,
+                baseline_generation: baseline.generation,
+                baseline_revision: baseline.baseline.map(|b| b.revision),
+            };
+
+            if pair.conflict_policy == ConflictPolicy::Ask
+                && plan_has_conflicts(&prepared.plan.actions)
+            {
+                notify_sync_error(
+                    &app_emit,
+                    &pair_name,
+                    "Tray sync skipped: conflicts require manual resolution.",
                 );
                 return Ok(());
             }

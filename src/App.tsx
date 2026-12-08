@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import {
   Suspense,
   lazy,
@@ -94,6 +95,30 @@ function App() {
     setView(next);
     if (next === "history") setHistoryMounted(true);
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    void listen("tray://open-updates", () => {
+      if (!disposed) openView("settings");
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Non-Tauri web preview or unit test environment.
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [openView]);
 
   const openRunReport = useCallback(
     (runId: string) => {

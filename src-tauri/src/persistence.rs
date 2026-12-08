@@ -1393,6 +1393,17 @@ impl Database {
             .map_err(Into::into)
     }
 
+    fn latest_run_json(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT summary_json FROM runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     #[allow(dead_code)]
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
         let mut stmt = self.conn.prepare("SELECT summary_json FROM runs WHERE id = ?1")?;
@@ -1653,6 +1664,11 @@ impl DatabaseManager {
     }
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
         self.read(|db| db.get_run_json(run_id))?
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+    pub fn latest_run(&self) -> Result<Option<RunReport>> {
+        self.read(Database::latest_run_json)?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .transpose()
     }

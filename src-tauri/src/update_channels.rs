@@ -1,17 +1,36 @@
+use std::sync::Arc;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, ResourceId, Runtime, Webview};
+use tauri::{AppHandle, Emitter, Manager, ResourceId, State, Webview};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::UpdaterExt;
 use url::Url;
+
+use crate::state::{AppState, TrayUpdateStatus};
+use crate::tray::refresh_tray;
 
 const PREVIEW_UPDATE_ENDPOINT: &str =
     "https://github.com/nushydude/syncforge/releases/download/app-preview-channel/latest.json";
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     Stable,
     Preview,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayUpdateEvent {
+    pub status: &'static str,
+    pub channel: UpdateChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -84,29 +103,25 @@ async fn check_preview_feeds<T>(
     combine_preview_candidates(current_version, stable, preview)
 }
 
-#[tauri::command]
-pub async fn check_update_channel<R: Runtime>(
-    webview: Webview<R>,
+async fn check_update_for_app(
+    app: &AppHandle,
     channel: UpdateChannel,
-) -> Result<Option<ChannelUpdateMetadata>, String> {
-    let current_version = webview.app_handle().package_info().version.to_string();
-    let update = match channel {
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let current_version = app.package_info().version.to_string();
+    match channel {
         UpdateChannel::Stable => {
-            let updater = webview
+            let updater = app
                 .updater_builder()
                 .build()
                 .map_err(|error| format!("Failed to create updater: {error}"))?;
-            updater
-                .check()
-                .await
-                .map_err(|error| format!("Failed to check for updates: {error}"))?
+            updater.check().await.map_err(|error| format!("Failed to check for updates: {error}"))
         }
         UpdateChannel::Preview => {
             let preview_endpoint = Url::parse(PREVIEW_UPDATE_ENDPOINT)
                 .map_err(|error| format!("Invalid preview update endpoint: {error}"))?;
 
             let stable_check = async {
-                match webview.updater_builder().build() {
+                match app.updater_builder().build() {
                     Ok(updater) => updater
                         .check()
                         .await
@@ -116,7 +131,7 @@ pub async fn check_update_channel<R: Runtime>(
                 }
             };
             let preview_check = async {
-                match webview
+                match app
                     .updater_builder()
                     .endpoints(vec![preview_endpoint])
                     .map_err(|error| format!("{error}"))
@@ -131,18 +146,156 @@ pub async fn check_update_channel<R: Runtime>(
                 }
             };
 
-            check_preview_feeds(&current_version, stable_check, preview_check).await?
+            check_preview_feeds(&current_version, stable_check, preview_check).await
         }
-    };
+    }
+}
 
-    Ok(update.map(|update| ChannelUpdateMetadata {
-        current_version: update.current_version.clone(),
-        version: update.version.clone(),
-        date: None,
-        body: update.body.clone(),
-        raw_json: update.raw_json.clone(),
-        rid: webview.resources_table().add(update),
-    }))
+fn set_tray_update_status(app: &AppHandle, state: &AppState, status: TrayUpdateStatus) {
+    if let Ok(mut guard) = state.tray_update_status.lock() {
+        *guard = status;
+    }
+    refresh_tray(app);
+}
+
+#[tauri::command]
+pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    let changed = state
+        .update_channel
+        .lock()
+        .map(|mut current| {
+            if *current != channel {
+                *current = channel;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if changed {
+        set_tray_update_status(&app, &state, TrayUpdateStatus::Unknown);
+    }
+}
+
+#[tauri::command]
+pub async fn check_update_channel(
+    webview: Webview,
+    channel: UpdateChannel,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<ChannelUpdateMetadata>, String> {
+    if let Ok(mut current) = state.update_channel.lock() {
+        *current = channel;
+    }
+    let app = webview.app_handle().clone();
+    set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
+
+    match check_update_for_app(&app, channel).await {
+        Ok(Some(update)) => {
+            set_tray_update_status(
+                &app,
+                &state,
+                TrayUpdateStatus::Available { version: update.version.clone(), channel },
+            );
+            Ok(Some(ChannelUpdateMetadata {
+                current_version: update.current_version.clone(),
+                version: update.version.clone(),
+                date: None,
+                body: update.body.clone(),
+                raw_json: update.raw_json.clone(),
+                rid: webview.resources_table().add(update),
+            }))
+        }
+        Ok(None) => {
+            set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
+            Ok(None)
+        }
+        Err(error) => {
+            set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
+            Err(error)
+        }
+    }
+}
+
+pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
+    let channel = state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+    set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
+
+    std::mem::drop(tauri::async_runtime::spawn(async move {
+        let window_hidden = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .is_some_and(|visible| !visible);
+
+        match check_update_for_app(&app, channel).await {
+            Ok(Some(update)) => {
+                let version = update.version.clone();
+                let body = update.body.clone();
+                set_tray_update_status(
+                    &app,
+                    &state,
+                    TrayUpdateStatus::Available { version: version.clone(), channel },
+                );
+                let _ = app.emit(
+                    "tray://update-status",
+                    TrayUpdateEvent {
+                        status: "available",
+                        channel,
+                        version: Some(version.clone()),
+                        body,
+                        error: None,
+                    },
+                );
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("SyncForge update available")
+                    .body(format!("Version v{version} is ready to install."))
+                    .show();
+            }
+            Ok(None) => {
+                set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
+                let _ = app.emit(
+                    "tray://update-status",
+                    TrayUpdateEvent {
+                        status: "upToDate",
+                        channel,
+                        version: None,
+                        body: None,
+                        error: None,
+                    },
+                );
+                if window_hidden {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("SyncForge is up to date")
+                        .body(format!("You are running v{}.", app.package_info().version))
+                        .show();
+                }
+            }
+            Err(error) => {
+                set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
+                let _ = app.emit(
+                    "tray://update-status",
+                    TrayUpdateEvent {
+                        status: "error",
+                        channel,
+                        version: None,
+                        body: None,
+                        error: Some(error.clone()),
+                    },
+                );
+                if window_hidden {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Update check failed")
+                        .body(error)
+                        .show();
+                }
+            }
+        }
+    }));
 }
 
 #[cfg(test)]

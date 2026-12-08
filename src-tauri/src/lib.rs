@@ -15,8 +15,10 @@ mod scanner;
 mod scheduler;
 mod sniffer;
 mod state;
+mod tray;
 mod update_channels;
 mod watcher;
+mod window_state;
 
 #[cfg(test)]
 mod perf_harness;
@@ -25,18 +27,20 @@ use std::sync::Arc;
 
 use scheduler::refresh_schedule_service;
 use state::AppState;
-use tauri::{
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, Window, WindowEvent,
-};
+use tauri::{Manager, Window, WindowEvent};
+use tray::setup_tray;
 use watcher::refresh_watch_service;
+use window_state::{capture_window_resize, restore_main_window_geometry};
 
 /// When the user minimizes the window, hide it and leave the app in the tray.
-fn minimize_to_tray(window: &Window) {
+/// Returns true if the window was minimized and hidden.
+fn minimize_to_tray(window: &Window) -> bool {
     if window.is_minimized().unwrap_or(false) {
         let _ = window.hide();
         let _ = window.unminimize();
+        true
+    } else {
+        false
     }
 }
 
@@ -76,41 +80,11 @@ pub fn run() {
             );
             app.manage(app_state.clone());
 
-            let show_i = MenuItem::with_id(app, "show", "Show SyncForge", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+            if let Some(window) = app.get_webview_window("main") {
+                restore_main_window_geometry(&window, &app_state.window_state);
+            }
 
-            let _tray = TrayIconBuilder::with_id("main-tray")
-                .icon(app.default_window_icon().ok_or("missing default window icon")?.clone())
-                .menu(&tray_menu)
-                .tooltip("SyncForge")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                    }
-                })
-                .build(app)?;
+            setup_tray(app, &app_state)?;
 
             let _ = refresh_watch_service(app.handle(), &app_state);
             refresh_schedule_service(app.handle(), &app_state)?;
@@ -125,15 +99,30 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
+                if let Some(state) = window.try_state::<Arc<AppState>>() {
+                    state.window_state.flush(None);
+                }
                 let _ = window.hide();
                 api.prevent_close();
             }
-            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+            WindowEvent::Focused(false) => {
                 // Defer so `is_minimized()` is updated (Tao has no dedicated minimize event).
                 let window = window.clone();
                 let window_for_tray = window.clone();
                 let _ = window.run_on_main_thread(move || {
-                    minimize_to_tray(&window_for_tray);
+                    let _ = minimize_to_tray(&window_for_tray);
+                });
+            }
+            WindowEvent::Resized(_) => {
+                // Defer so `is_minimized()` is updated before we either hide to tray or persist size.
+                let window = window.clone();
+                let window_for_tray = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    if !minimize_to_tray(&window_for_tray) {
+                        if let Some(state) = window_for_tray.try_state::<Arc<AppState>>() {
+                            capture_window_resize(&window_for_tray, &state.window_state);
+                        }
+                    }
                 });
             }
             _ => {}
@@ -178,6 +167,7 @@ pub fn run() {
             commands::sniffer::execute_sniffer_action,
             commands::sniffer::show_sniffer_item_properties,
             update_channels::check_update_channel,
+            update_channels::set_update_channel,
         ])
         .run(context);
     if let Err(error) = result {
