@@ -3,7 +3,6 @@ import { useHistoryStore } from "../../hooks/useHistoryStore";
 import { selectPairsList, usePairsStore } from "../../hooks/usePairsStore";
 import { runStatusLabel } from "../../lib/syncStats";
 import {
-  clearRunSelection,
   loadHistory,
   selectRun,
   setHideUnchanged,
@@ -14,6 +13,21 @@ import { RunDetail } from "./RunDetail";
 
 function formatTimestamp(ms: number): string {
   return new Date(ms).toLocaleString();
+}
+
+function runStatusPillClass(status: string): string {
+  switch (status) {
+    case "completed":
+      return "sf-pill sf-pill-success";
+    case "failed":
+      return "sf-pill sf-pill-danger";
+    case "completedWithErrors":
+      return "sf-pill sf-pill-warn";
+    case "interrupted":
+      return "sf-pill sf-pill-purple";
+    default:
+      return "sf-pill";
+  }
 }
 
 const selectHistoryList = (s: HistoryStoreState) => ({
@@ -132,9 +146,15 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
                 }
                 onClick={() => void selectRun(run.runId)}
               >
-                <span className="history-run-pair">{pairName(run.pairId)}</span>
-                <span className={`history-run-status status-${run.status}`}>
-                  {runStatusLabel(run.status)}
+                <span className="history-run-header">
+                  <span className="history-run-pair">
+                    {pairName(run.pairId)}
+                  </span>
+                  <span
+                    className={`history-run-status status-${run.status} ${runStatusPillClass(run.status)}`}
+                  >
+                    {runStatusLabel(run.status)}
+                  </span>
                 </span>
                 <span className="history-run-time">
                   {formatTimestamp(run.startedAt)}
@@ -150,16 +170,7 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
 
       <section className="history-main">
         {selectedRunId ? (
-          <>
-            <button
-              type="button"
-              className="history-back"
-              onClick={clearRunSelection}
-            >
-              ← Back to list
-            </button>
-            <RunDetail />
-          </>
+          <RunDetail />
         ) : (
           <div className="history-hint">
             <p>Select a run to view details and export a report.</p>

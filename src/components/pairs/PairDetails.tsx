@@ -125,7 +125,14 @@ export function PairDetails({
     <section className="pair-details" aria-labelledby="pair-details-title">
       <header className="pair-details-header">
         <div>
-          <h2 id="pair-details-title">{pair.name}</h2>
+          <div className="pair-details-title-row">
+            <h2 id="pair-details-title">{pair.name}</h2>
+            <span
+              className={pair.enabled ? "sf-pill sf-pill-success" : "sf-pill"}
+            >
+              {pair.enabled ? "Enabled" : "Disabled"}
+            </span>
+          </div>
           <p className="pair-details-subtitle">Folder pair details</p>
         </div>
         {/* While a scan is queued or running, cancelling is the only action —
@@ -143,7 +150,7 @@ export function PairDetails({
             </button>
             <button
               type="button"
-              className="btn-primary"
+              className="btn-secondary"
               onClick={() => enqueuePairPreview(pair)}
             >
               {previewNeedsRefresh ? "Refresh preview" : "Preview sync"}
@@ -235,16 +242,19 @@ export function PairDetails({
             </section>
           )}
 
-          <dl className="pair-details-grid">
-            <div>
-              <dt>Left folder</dt>
-              <dd className="pair-details-value-path">
-                {formatDisplayPath(pair.leftPath)}
+          <div className="pair-details-grid">
+            <dl className="pair-roots-grid">
+              <div className="sf-card">
+                <dt>Left folder</dt>
+                <dd className="pair-details-value-path">
+                  {formatDisplayPath(pair.leftPath)}
+                </dd>
                 {(onInspectInSniffer || onFindDuplicates) && (
-                  <div className="pair-root-actions">
+                  <dd className="pair-root-actions">
                     {onInspectInSniffer && (
                       <button
                         type="button"
+                        className="btn-sm"
                         onClick={() => onInspectInSniffer(pair.leftPath)}
                       >
                         Sniff
@@ -253,24 +263,26 @@ export function PairDetails({
                     {onFindDuplicates && (
                       <button
                         type="button"
+                        className="btn-sm"
                         onClick={() => onFindDuplicates(pair.leftPath)}
                       >
                         Duplicates
                       </button>
                     )}
-                  </div>
+                  </dd>
                 )}
-              </dd>
-            </div>
-            <div>
-              <dt>Right folder</dt>
-              <dd className="pair-details-value-path">
-                {formatDisplayPath(pair.rightPath)}
+              </div>
+              <div className="sf-card">
+                <dt>Right folder</dt>
+                <dd className="pair-details-value-path">
+                  {formatDisplayPath(pair.rightPath)}
+                </dd>
                 {(onInspectInSniffer || onFindDuplicates) && (
-                  <div className="pair-root-actions">
+                  <dd className="pair-root-actions">
                     {onInspectInSniffer && (
                       <button
                         type="button"
+                        className="btn-sm"
                         onClick={() => onInspectInSniffer(pair.rightPath)}
                       >
                         Sniff
@@ -279,64 +291,71 @@ export function PairDetails({
                     {onFindDuplicates && (
                       <button
                         type="button"
+                        className="btn-sm"
                         onClick={() => onFindDuplicates(pair.rightPath)}
                       >
                         Duplicates
                       </button>
                     )}
-                  </div>
+                  </dd>
                 )}
-              </dd>
-            </div>
-            <div>
-              <dt>Sync mode</dt>
-              <dd>{modeLabel(pair.mode)}</dd>
-            </div>
-            <div>
-              <dt>Conflict policy</dt>
-              <dd>{conflictPolicyLabel(pair.conflictPolicy)}</dd>
-            </div>
-            <div>
-              <dt>On file errors</dt>
-              <dd>{pair.continueOnError ? "Continue syncing" : "Stop sync"}</dd>
-            </div>
-            <div>
-              <dt>Status</dt>
-              <dd>{pair.enabled ? "Enabled" : "Disabled"}</dd>
-            </div>
-            <div>
-              <dt>Last synced</dt>
-              <dd>
-                <LastSyncedText timestamp={lastSyncedAt} />
-              </dd>
-            </div>
-            <div>
-              <dt>Watch for changes</dt>
-              <dd>
-                {!pair.watchEnabled || !pair.enabled
-                  ? "Disabled"
-                  : watchStatus === "watching"
-                    ? "Watching"
-                    : watchStatus === "degraded"
-                      ? "Paused"
-                      : "Enabled"}
-              </dd>
-            </div>
-            <div>
-              <dt>Scheduled sync</dt>
-              <dd>
-                {pair.scheduleEnabled
-                  ? `Enabled${pair.scheduleCron ? ` (${pair.scheduleCron})` : ""}`
-                  : "Disabled"}
-              </dd>
-            </div>
-            <div className="pair-details-filters">
-              <dt>Include filters</dt>
-              <dd>{listLabel(pair.filters.include)}</dd>
-              <dt>Exclude filters</dt>
-              <dd>{listLabel(pair.filters.exclude)}</dd>
-            </div>
-          </dl>
+              </div>
+            </dl>
+
+            <dl className="pair-meta-grid">
+              <div className="sf-card">
+                <dt>Sync mode</dt>
+                <dd>{modeLabel(pair.mode)}</dd>
+              </div>
+              <div className="sf-card">
+                <dt>Conflict policy</dt>
+                <dd>{conflictPolicyLabel(pair.conflictPolicy)}</dd>
+              </div>
+              <div className="sf-card">
+                <dt>On file errors</dt>
+                <dd>
+                  {pair.continueOnError ? "Continue syncing" : "Stop sync"}
+                </dd>
+              </div>
+              <div className="sf-card">
+                <dt>Last synced</dt>
+                <dd>
+                  <LastSyncedText timestamp={lastSyncedAt} />
+                </dd>
+              </div>
+              <div className="sf-card">
+                <dt>Watch for changes</dt>
+                <dd>
+                  {!pair.watchEnabled || !pair.enabled
+                    ? "Disabled"
+                    : watchStatus === "watching"
+                      ? "Watching"
+                      : watchStatus === "degraded"
+                        ? "Paused"
+                        : "Enabled"}
+                </dd>
+              </div>
+              <div className="sf-card">
+                <dt>Scheduled sync</dt>
+                <dd>
+                  {pair.scheduleEnabled
+                    ? `Enabled${pair.scheduleCron ? ` (${pair.scheduleCron})` : ""}`
+                    : "Disabled"}
+                </dd>
+              </div>
+            </dl>
+
+            <dl className="sf-card pair-details-filters">
+              <div>
+                <dt>Include filters</dt>
+                <dd>{listLabel(pair.filters.include)}</dd>
+              </div>
+              <div>
+                <dt>Exclude filters</dt>
+                <dd>{listLabel(pair.filters.exclude)}</dd>
+              </div>
+            </dl>
+          </div>
           {previewError && (
             <p className="preview-error" role="alert">
               {previewError}
