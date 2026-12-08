@@ -1,0 +1,1410 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SyncForge UI Polish — Proposed Design (Rev 2)</title>
+    <style>
+      :root,
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      :root {
+        --sf-font-sans:
+          "Segoe UI Variable", "Segoe UI", Inter, -apple-system,
+          BlinkMacSystemFont, system-ui, sans-serif;
+        --sf-font-mono:
+          "Cascadia Mono", "Cascadia Code", Consolas, "SFMono-Regular", Menlo,
+          ui-monospace, monospace;
+
+        --sf-bg-app: #f8fafc;
+        --sf-bg-surface: #ffffff;
+        --sf-bg-subtle: #f1f5f9;
+        --sf-bg-hover: #f1f5f9;
+        --sf-bg-selected: #eff6ff;
+        --sf-border: #e2e8f0;
+        --sf-border-strong: #cbd5e1;
+
+        --sf-text-primary: #0f172a;
+        --sf-text-secondary: #475569;
+        --sf-text-muted: #64748b;
+
+        --sf-accent: #2563eb;
+        --sf-accent-hover: #1d4ed8;
+        --sf-accent-soft: #eff6ff;
+        --sf-accent-soft-hover: #dbeafe;
+        --sf-accent-border: #bfdbfe;
+        --sf-accent-text: #1d4ed8;
+
+        --sf-success-bg: #ecfdf5;
+        --sf-success-text: #047857;
+        --sf-success-border: #a7f3d0;
+
+        --sf-warn-bg: #fffbeb;
+        --sf-warn-text: #b45309;
+        --sf-warn-border: #fde68a;
+
+        --sf-danger: #dc2626;
+        --sf-danger-hover: #b91c1c;
+        --sf-danger-soft: #fef2f2;
+        --sf-danger-border: #fecaca;
+        --sf-danger-text: #b91c1c;
+
+        --sf-purple-bg: #f5f3ff;
+        --sf-purple-text: #6d28d9;
+        --sf-purple-border: #ddd6fe;
+      }
+
+      html[data-theme="dark"] {
+        color-scheme: dark;
+        --sf-bg-app: #0f172a;
+        --sf-bg-surface: #1e293b;
+        --sf-bg-subtle: #0f172a;
+        --sf-bg-hover: #273549;
+        --sf-bg-selected: #172554;
+        --sf-border: #334155;
+        --sf-border-strong: #475569;
+
+        --sf-text-primary: #f1f5f9;
+        --sf-text-secondary: #cbd5e1;
+        --sf-text-muted: #94a3b8;
+
+        --sf-accent: #3b82f6;
+        --sf-accent-hover: #2563eb;
+        --sf-accent-soft: #172554;
+        --sf-accent-soft-hover: #1e3a8a;
+        --sf-accent-border: #3b82f6;
+        --sf-accent-text: #93c5fd;
+
+        --sf-success-bg: #064e3b;
+        --sf-success-text: #6ee7b7;
+        --sf-success-border: #047857;
+
+        --sf-warn-bg: #451a03;
+        --sf-warn-text: #fcd34d;
+        --sf-warn-border: #92400e;
+
+        --sf-danger: #ef4444;
+        --sf-danger-hover: #dc2626;
+        --sf-danger-soft: #450a0a;
+        --sf-danger-border: #991b1b;
+        --sf-danger-text: #fca5a5;
+
+        --sf-purple-bg: #2e1065;
+        --sf-purple-text: #c4b5fd;
+        --sf-purple-border: #5b21b6;
+      }
+
+      body {
+        margin: 0;
+        font-family: var(--sf-font-sans);
+        font-size: 14px;
+        line-height: 1.45;
+        color: var(--sf-text-primary);
+        background: #e2e8f0;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      html[data-theme="dark"] body {
+        background: #020617;
+      }
+
+      /* Preview toolbar (not part of production app) */
+      .preview-toolbar {
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 16px;
+        background: #0f172a;
+        color: #f8fafc;
+        font-size: 12.5px;
+        border-bottom: 1px solid #334155;
+      }
+
+      .preview-toolbar-title {
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .preview-badge {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #1d4ed8;
+        color: #fff;
+      }
+
+      .preview-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .preview-controls button {
+        background: #1e293b;
+        color: #e2e8f0;
+        border: 1px solid #475569;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .preview-controls button.active {
+        background: #2563eb;
+        border-color: #60a5fa;
+        color: #fff;
+      }
+
+      .preview-stage {
+        padding: 18px;
+        display: flex;
+        justify-content: center;
+      }
+
+      .window-frame {
+        width: 1180px;
+        max-width: 100%;
+        height: 700px;
+        border: 1px solid var(--sf-border-strong);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+        display: flex;
+        flex-direction: column;
+        background: var(--sf-bg-app);
+        transition: width 160ms ease;
+      }
+
+      .window-frame.narrow {
+        width: 780px;
+      }
+
+      /* App Shell */
+      .sf-app-body {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      .sf-nav-rail {
+        width: 204px;
+        flex-shrink: 0;
+        background: var(--sf-bg-surface);
+        border-right: 1px solid var(--sf-border);
+        display: flex;
+        flex-direction: column;
+        padding: 12px 10px;
+        gap: 3px;
+      }
+
+      .window-frame.narrow .sf-nav-rail {
+        width: 58px;
+        padding: 10px 6px;
+        align-items: center;
+      }
+
+      .window-frame.narrow .sf-brand-text,
+      .window-frame.narrow .sf-rail-section,
+      .window-frame.narrow .sf-rail-badge,
+      .window-frame.narrow .sf-rail-label {
+        display: none;
+      }
+
+      .window-frame.narrow .sf-rail-btn {
+        justify-content: center;
+        padding: 8px;
+      }
+
+      .sf-brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 4px 6px 12px;
+        margin-bottom: 4px;
+        border-bottom: 1px solid var(--sf-border);
+      }
+
+      .sf-brand-mark {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        background: linear-gradient(135deg, #2563eb, #1d4ed8);
+        color: #ffffff;
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+        font-size: 12.5px;
+        flex-shrink: 0;
+      }
+
+      .sf-brand-text h1 {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.2;
+      }
+
+      .sf-brand-sub {
+        font-size: 11px;
+        color: var(--sf-text-muted);
+      }
+
+      .sf-rail-section {
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--sf-text-muted);
+        padding: 10px 10px 3px;
+      }
+
+      .sf-rail-btn {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        width: 100%;
+        padding: 7px 10px;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--sf-text-secondary);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .sf-rail-btn:hover {
+        background: var(--sf-bg-hover);
+        color: var(--sf-text-primary);
+      }
+
+      .sf-rail-btn.active {
+        background: var(--sf-accent-soft);
+        border-color: var(--sf-accent-border);
+        color: var(--sf-accent-text);
+        font-weight: 600;
+      }
+
+      .sf-rail-icon {
+        width: 18px;
+        text-align: center;
+        font-size: 13.5px;
+        flex-shrink: 0;
+      }
+
+      .sf-rail-badge {
+        margin-left: auto;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--sf-bg-subtle);
+        color: var(--sf-text-secondary);
+        border: 1px solid var(--sf-border);
+      }
+
+      .sf-rail-btn.active .sf-rail-badge {
+        background: var(--sf-bg-surface);
+        color: var(--sf-accent-text);
+        border-color: var(--sf-accent-border);
+      }
+
+      .sf-rail-spacer {
+        flex: 1;
+      }
+
+      .sf-workspace {
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      /* Unified compact desktop button hierarchy */
+      .sf-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.25;
+        padding: 6px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--sf-border-strong);
+        background: var(--sf-bg-surface);
+        color: var(--sf-text-primary);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .sf-btn:hover:not(:disabled) {
+        background: var(--sf-bg-hover);
+      }
+
+      .sf-btn:focus-visible {
+        outline: 2px solid var(--sf-accent);
+        outline-offset: 2px;
+      }
+
+      .sf-btn-primary {
+        background: var(--sf-accent);
+        border-color: var(--sf-accent);
+        color: #ffffff;
+      }
+
+      .sf-btn-primary:hover:not(:disabled) {
+        background: var(--sf-accent-hover);
+        border-color: var(--sf-accent-hover);
+      }
+
+      .sf-btn-secondary {
+        background: var(--sf-accent-soft);
+        border-color: var(--sf-accent-border);
+        color: var(--sf-accent-text);
+      }
+
+      .sf-btn-secondary:hover:not(:disabled) {
+        background: var(--sf-accent-soft-hover);
+      }
+
+      .sf-btn-sm {
+        font-size: 12px;
+        padding: 4px 9px;
+      }
+
+      /* Shared pills */
+      .sf-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.25;
+        border: 1px solid var(--sf-border);
+        background: var(--sf-bg-subtle);
+        color: var(--sf-text-secondary);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .sf-pill-success {
+        background: var(--sf-success-bg);
+        color: var(--sf-success-text);
+        border-color: var(--sf-success-border);
+      }
+
+      .sf-pill-warn {
+        background: var(--sf-warn-bg);
+        color: var(--sf-warn-text);
+        border-color: var(--sf-warn-border);
+      }
+
+      .sf-pill-danger {
+        background: var(--sf-danger-soft);
+        color: var(--sf-danger-text);
+        border-color: var(--sf-danger-border);
+      }
+
+      .sf-pill-purple {
+        background: var(--sf-purple-bg);
+        color: var(--sf-purple-text);
+        border-color: var(--sf-purple-border);
+      }
+
+      /* Split-pane master-detail (unified 296px sidebar) */
+      .split-panel {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        min-width: 0;
+        overflow: hidden;
+      }
+
+      .master-pane {
+        width: 296px;
+        flex-shrink: 0;
+        min-height: 0;
+        border-right: 1px solid var(--sf-border);
+        background: var(--sf-bg-surface);
+        display: flex;
+        flex-direction: column;
+        padding: 14px 12px;
+      }
+
+      .window-frame.narrow .master-pane {
+        width: 240px;
+      }
+
+      .master-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+
+      .master-header h2 {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 600;
+      }
+
+      .pair-list-sync-all {
+        width: 100%;
+        margin-bottom: 10px;
+        font-size: 12.5px;
+        padding: 6px 10px;
+      }
+
+      /* Fixed list container: zero horizontal scroll */
+      .master-list {
+        flex: 1;
+        min-height: 0;
+        list-style: none;
+        margin: 0;
+        padding: 0 2px 0 0;
+        overflow-y: auto;
+        overflow-x: hidden;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .master-list > li {
+        min-width: 0;
+      }
+
+      .pair-item,
+      .history-run-item {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 3px;
+        width: 100%;
+        max-width: 100%;
+        min-width: 0;
+        overflow: hidden;
+        text-align: left;
+        padding: 9px 11px;
+        border: 1px solid var(--sf-border);
+        border-radius: 7px;
+        background: var(--sf-bg-app);
+        cursor: pointer;
+        font: inherit;
+        color: inherit;
+      }
+
+      .pair-item:hover,
+      .history-run-item:hover {
+        border-color: var(--sf-border-strong);
+        background: var(--sf-bg-hover);
+      }
+
+      .pair-item.selected,
+      .history-run-item.selected {
+        border-color: var(--sf-accent);
+        background: var(--sf-bg-selected);
+      }
+
+      .pair-item:focus-visible,
+      .history-run-item:focus-visible,
+      .sf-select:focus-visible {
+        outline: 2px solid var(--sf-accent);
+        outline-offset: 2px;
+      }
+
+      .card-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .card-title-text {
+        font-weight: 600;
+        font-size: 13px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .pair-item-paths {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-family: var(--sf-font-mono);
+        font-size: 11.5px;
+        color: var(--sf-text-secondary);
+      }
+
+      .card-meta {
+        font-size: 11.5px;
+        color: var(--sf-text-muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* Detail Pane */
+      .detail-pane {
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 20px 24px;
+      }
+
+      .detail-container {
+        max-width: 860px;
+      }
+
+      .detail-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 16px;
+      }
+
+      .detail-title-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .detail-title-line h2,
+      .detail-title-line h3 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .detail-subtitle {
+        margin: 3px 0 0;
+        font-size: 12.5px;
+        color: var(--sf-text-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .detail-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 7px;
+      }
+
+      /* PairDetails: 2-col folder roots + 3-col balanced config grid + 2-col filters */
+      .pair-roots-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin: 0 0 10px;
+      }
+
+      .pair-meta-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin: 0 0 10px;
+      }
+
+      .window-frame.narrow .pair-roots-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .window-frame.narrow .pair-meta-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .sf-card {
+        min-width: 0;
+        padding: 11px 13px;
+        border: 1px solid var(--sf-border);
+        border-radius: 7px;
+        background: var(--sf-bg-surface);
+      }
+
+      .sf-card dt {
+        color: var(--sf-text-muted);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+
+      .sf-card dd {
+        margin: 4px 0 0;
+        font-size: 13.5px;
+        font-weight: 500;
+        color: var(--sf-text-primary);
+        overflow-wrap: break-word;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pair-path-value {
+        font-family: var(--sf-font-mono);
+        font-size: 12.5px !important;
+        font-weight: 500 !important;
+        overflow-wrap: anywhere;
+      }
+
+      /* No nested border! Clean tool link row */
+      .pair-root-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 8px;
+        padding: 0;
+        border: none;
+        background: transparent;
+      }
+
+      .pair-filters-card {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin: 0;
+      }
+
+      .window-frame.narrow .pair-filters-card {
+        grid-template-columns: 1fr;
+      }
+
+      /* History sidebar filters */
+      .history-filter {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--sf-text-secondary);
+        margin-bottom: 8px;
+      }
+
+      .sf-select {
+        min-height: 32px;
+        padding: 5px 28px 5px 9px;
+        border: 1px solid var(--sf-border-strong);
+        border-radius: 6px;
+        color: var(--sf-text-primary);
+        font: inherit;
+        font-size: 13px;
+        background-color: var(--sf-bg-surface);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        background-position: right 8px center;
+        background-repeat: no-repeat;
+        appearance: none;
+      }
+
+      .history-noop-toggle {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0 0 10px;
+        font-size: 12.5px;
+        color: var(--sf-text-secondary);
+        cursor: pointer;
+      }
+
+      /* History detail stats: clean 3x2 grid */
+      .run-detail-stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px 16px;
+        margin: 0 0 18px;
+        padding: 13px 15px;
+        border: 1px solid var(--sf-border);
+        border-radius: 7px;
+        background: var(--sf-bg-surface);
+      }
+
+      .window-frame.narrow .run-detail-stats {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .run-detail-stats dt {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--sf-text-muted);
+      }
+
+      .run-detail-stats dd {
+        margin: 3px 0 0;
+        font-size: 14px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Inline items header */
+      .run-detail-items-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 10px;
+        flex-wrap: wrap;
+      }
+
+      .run-detail-items-header h4 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      .inline-filter {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12.5px;
+        color: var(--sf-text-secondary);
+        margin: 0;
+      }
+
+      /* Polished run detail table */
+      .run-detail-table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--sf-border);
+        border-radius: 7px;
+        background: var(--sf-bg-surface);
+      }
+
+      .run-detail-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+      }
+
+      .run-detail-table th,
+      .run-detail-table td {
+        padding: 8px 11px;
+        text-align: left;
+        border-bottom: 1px solid var(--sf-border);
+        vertical-align: middle;
+      }
+
+      .run-detail-table tbody tr:last-child td {
+        border-bottom: none;
+      }
+
+      .run-detail-table th {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--sf-text-muted);
+        background: var(--sf-bg-subtle);
+      }
+
+      .run-detail-path {
+        font-family: var(--sf-font-mono);
+        font-size: 12px;
+        line-height: 1.4;
+        min-width: 200px;
+        overflow-wrap: anywhere;
+        word-break: normal;
+      }
+
+      .col-nowrap {
+        white-space: nowrap;
+      }
+
+      .col-right {
+        text-align: right !important;
+      }
+
+      .col-bytes {
+        white-space: nowrap;
+        text-align: right !important;
+        font-variant-numeric: tabular-nums;
+        color: var(--sf-text-secondary);
+      }
+
+      .run-detail-summary {
+        margin: 12px 0 0;
+        font-size: 12.5px;
+        color: var(--sf-text-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Status bar */
+      .sf-status-bar {
+        height: 28px;
+        flex-shrink: 0;
+        background: var(--sf-bg-surface);
+        border-top: 1px solid var(--sf-border);
+        padding: 0 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--sf-text-muted);
+      }
+
+      .sf-status-dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #10b981;
+        margin-right: 6px;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="preview-toolbar">
+      <div class="preview-toolbar-title">
+        <span class="preview-badge">Proposed Design · Rev 2</span>
+        <span>SyncForge UI Polish — Typography, Layout &amp; Tables</span>
+      </div>
+      <div class="preview-controls">
+        <button id="btn-view-pairs" class="active" type="button">
+          Folder pairs
+        </button>
+        <button id="btn-view-history" type="button">Sync history</button>
+        <button id="btn-theme" type="button">Theme: Light</button>
+        <button id="btn-width" type="button">Width: Desktop (1180px)</button>
+      </div>
+    </div>
+
+    <div class="preview-stage">
+      <div id="frame" class="window-frame">
+        <div class="sf-app-body">
+          <nav class="sf-nav-rail" aria-label="Main">
+            <div class="sf-brand">
+              <div class="sf-brand-mark" aria-hidden="true">SF</div>
+              <div class="sf-brand-text">
+                <h1>SyncForge</h1>
+                <span class="sf-brand-sub">Desktop sync</span>
+              </div>
+            </div>
+
+            <div class="sf-rail-section">Sync</div>
+            <button
+              id="rail-pairs"
+              type="button"
+              class="sf-rail-btn active"
+              aria-current="page"
+            >
+              <span class="sf-rail-icon">⇄</span>
+              <span class="sf-rail-label">Folder pairs</span>
+              <span class="sf-rail-badge">7</span>
+            </button>
+            <button id="rail-history" type="button" class="sf-rail-btn">
+              <span class="sf-rail-icon">◷</span>
+              <span class="sf-rail-label">Sync history</span>
+            </button>
+
+            <div class="sf-rail-section">Tools</div>
+            <button type="button" class="sf-rail-btn">
+              <span class="sf-rail-icon">◈</span>
+              <span class="sf-rail-label">Folder sniffer</span>
+            </button>
+            <button type="button" class="sf-rail-btn">
+              <span class="sf-rail-icon">⊞</span>
+              <span class="sf-rail-label">Duplicates</span>
+            </button>
+
+            <div class="sf-rail-spacer"></div>
+            <button type="button" class="sf-rail-btn">
+              <span class="sf-rail-icon">⚙</span>
+              <span class="sf-rail-label">Settings</span>
+            </button>
+          </nav>
+
+          <main class="sf-workspace">
+            <!-- VIEW 1: FOLDER PAIRS -->
+            <div id="view-pairs" class="split-panel">
+              <aside class="master-pane">
+                <div class="master-header">
+                  <h2>Folder pairs</h2>
+                  <button type="button" class="sf-btn sf-btn-primary sf-btn-sm">
+                    New pair
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  class="sf-btn pair-list-sync-all"
+                  title="Queue sync for 7 enabled pairs"
+                >
+                  Queue sync for 7 enabled pairs
+                </button>
+
+                <ul class="master-list">
+                  <li>
+                    <button
+                      type="button"
+                      class="pair-item selected"
+                      aria-current="true"
+                    >
+                      <span class="card-title-row">
+                        <span class="card-title-text">Local Models</span>
+                      </span>
+                      <span
+                        class="pair-item-paths"
+                        title="D:\Local Models ↔ E:\Mirror\Local Models"
+                      >
+                        D:\Local Models ↔ E:\Mirror\Local Models
+                      </span>
+                      <span class="card-meta">synchronize · 26 days ago</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="pair-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text"
+                          >Workspace Client Documents</span
+                        >
+                        <span class="sf-pill">Scheduled</span>
+                      </span>
+                      <span
+                        class="pair-item-paths"
+                        title="D:\Workspace\Client Documents\2026 ↔ G:\Shared Drive\Archive\Client Documents\2026"
+                      >
+                        D:\Workspace\Client Documents\2026 ↔ G:\Shared
+                        Drive\Archive\Client Documents\2026
+                      </span>
+                      <span class="card-meta"
+                        >synchronize · 19 minutes ago</span
+                      >
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="pair-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text">Workspace Imports</span>
+                        <span class="sf-pill">Scheduled</span>
+                      </span>
+                      <span
+                        class="pair-item-paths"
+                        title="D:\Workspace\Imports ↔ G:\Shared Drive\Archive\Imports"
+                      >
+                        D:\Workspace\Imports ↔ G:\Shared Drive\Archive\Imports
+                      </span>
+                      <span class="card-meta">synchronize · 9 hours ago</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="pair-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text">Design Assets</span>
+                        <span class="sf-pill sf-pill-success">Watching</span>
+                      </span>
+                      <span
+                        class="pair-item-paths"
+                        title="D:\Design\Assets ↔ Z:\StudioNAS\Design\Assets"
+                      >
+                        D:\Design\Assets ↔ Z:\StudioNAS\Design\Assets
+                      </span>
+                      <span class="card-meta">synchronize · 2 hours ago</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="pair-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text">Main Data Backup</span>
+                      </span>
+                      <span class="pair-item-paths" title="D:\ ↔ E:\">
+                        D:\ ↔ E:\
+                      </span>
+                      <span class="card-meta">echo · 26 days ago</span>
+                    </button>
+                  </li>
+                </ul>
+              </aside>
+
+              <section class="detail-pane" aria-labelledby="pair-title">
+                <div class="detail-container">
+                  <header class="detail-header">
+                    <div>
+                      <div class="detail-title-line">
+                        <h2 id="pair-title">Local Models</h2>
+                        <span class="sf-pill sf-pill-success">Enabled</span>
+                      </div>
+                      <p class="detail-subtitle">Folder pair details</p>
+                    </div>
+                    <div class="detail-actions">
+                      <button type="button" class="sf-btn">History</button>
+                      <button type="button" class="sf-btn">Edit pair</button>
+                      <button type="button" class="sf-btn sf-btn-secondary">
+                        Preview sync
+                      </button>
+                      <button type="button" class="sf-btn sf-btn-primary">
+                        Run sync
+                      </button>
+                    </div>
+                  </header>
+
+                  <div class="pair-details-grid">
+                    <dl class="pair-roots-grid">
+                      <div class="sf-card">
+                        <dt>Left folder</dt>
+                        <dd class="pair-path-value">D:\Local Models</dd>
+                        <dd class="pair-root-actions">
+                          <button type="button" class="sf-btn sf-btn-sm">
+                            Sniff
+                          </button>
+                          <button type="button" class="sf-btn sf-btn-sm">
+                            Duplicates
+                          </button>
+                        </dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>Right folder</dt>
+                        <dd class="pair-path-value">E:\Mirror\Local Models</dd>
+                        <dd class="pair-root-actions">
+                          <button type="button" class="sf-btn sf-btn-sm">
+                            Sniff
+                          </button>
+                          <button type="button" class="sf-btn sf-btn-sm">
+                            Duplicates
+                          </button>
+                        </dd>
+                      </div>
+                    </dl>
+
+                    <dl class="pair-meta-grid">
+                      <div class="sf-card">
+                        <dt>Sync mode</dt>
+                        <dd>Synchronize both ways</dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>Conflict policy</dt>
+                        <dd>Newer file wins</dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>On file errors</dt>
+                        <dd>Continue syncing</dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>Last synced</dt>
+                        <dd>26 days ago</dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>Watch for changes</dt>
+                        <dd>Disabled</dd>
+                      </div>
+                      <div class="sf-card">
+                        <dt>Scheduled sync</dt>
+                        <dd>Disabled</dd>
+                      </div>
+                    </dl>
+
+                    <dl class="sf-card pair-filters-card">
+                      <div>
+                        <dt>Include filters</dt>
+                        <dd>None</dd>
+                      </div>
+                      <div>
+                        <dt>Exclude filters</dt>
+                        <dd>None</dd>
+                      </div>
+                    </dl>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <!-- VIEW 2: SYNC HISTORY -->
+            <div id="view-history" class="split-panel hidden">
+              <aside class="master-pane">
+                <div class="master-header">
+                  <h2>Sync history</h2>
+                </div>
+
+                <label class="history-filter">
+                  <span>Pair</span>
+                  <select class="sf-select">
+                    <option>All pairs</option>
+                    <option>Workspace Client Documents</option>
+                    <option>Local Models</option>
+                  </select>
+                </label>
+
+                <label class="history-noop-toggle">
+                  <input type="checkbox" checked />
+                  Hide unchanged completed runs
+                </label>
+
+                <ul class="master-list">
+                  <li>
+                    <button
+                      type="button"
+                      class="history-run-item selected"
+                      aria-current="true"
+                    >
+                      <span class="card-title-row">
+                        <span class="card-title-text"
+                          >Workspace Client Documents</span
+                        >
+                        <span class="sf-pill sf-pill-success">Completed</span>
+                      </span>
+                      <span class="card-meta">08/12/2026, 4:00:19 pm</span>
+                      <span class="card-meta">4 copied · 0 deleted</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="history-run-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text"
+                          >Workspace Client Documents</span
+                        >
+                        <span class="sf-pill sf-pill-danger">Failed</span>
+                      </span>
+                      <span class="card-meta">08/12/2026, 3:30:25 pm</span>
+                      <span class="card-meta">0 copied · 0 deleted</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="history-run-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text">Workspace Imports</span>
+                        <span class="sf-pill sf-pill-success">Completed</span>
+                      </span>
+                      <span class="card-meta">06/12/2026, 7:00:01 am</span>
+                      <span class="card-meta">1 copied · 0 deleted</span>
+                    </button>
+                  </li>
+                  <li>
+                    <button type="button" class="history-run-item">
+                      <span class="card-title-row">
+                        <span class="card-title-text">Main Data Backup</span>
+                        <span class="sf-pill sf-pill-purple">Interrupted</span>
+                      </span>
+                      <span class="card-meta">01/12/2026, 8:30:21 am</span>
+                      <span class="card-meta">0 copied · 0 deleted</span>
+                    </button>
+                  </li>
+                </ul>
+              </aside>
+
+              <section class="detail-pane">
+                <div class="detail-container">
+                  <header class="detail-header">
+                    <div>
+                      <div class="detail-title-line">
+                        <h3>Workspace Client Documents</h3>
+                        <span class="sf-pill sf-pill-success">Completed</span>
+                      </div>
+                      <p class="detail-subtitle">
+                        08/12/2026, 4:00:19 pm → 08/12/2026, 4:00:28 pm
+                      </p>
+                    </div>
+                    <div class="detail-actions">
+                      <button type="button" class="sf-btn">Export JSON</button>
+                      <button type="button" class="sf-btn">Export CSV</button>
+                    </div>
+                  </header>
+
+                  <dl class="run-detail-stats">
+                    <div>
+                      <dt>Status</dt>
+                      <dd>Completed</dd>
+                    </div>
+                    <div>
+                      <dt>Duration</dt>
+                      <dd>10s</dd>
+                    </div>
+                    <div>
+                      <dt>Files copied</dt>
+                      <dd>4</dd>
+                    </div>
+                    <div>
+                      <dt>Files deleted</dt>
+                      <dd>0</dd>
+                    </div>
+                    <div>
+                      <dt>Bytes transferred</dt>
+                      <dd>4.5 MiB</dd>
+                    </div>
+                    <div>
+                      <dt>Item records</dt>
+                      <dd>4</dd>
+                    </div>
+                  </dl>
+
+                  <section>
+                    <div class="run-detail-items-header">
+                      <h4>Items (4 on this page)</h4>
+                      <label class="inline-filter">
+                        <span>Action</span>
+                        <select class="sf-select">
+                          <option>All actions</option>
+                          <option>Copy left to right</option>
+                          <option>Copy right to left</option>
+                          <option>Deletions</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div class="run-detail-table-wrap">
+                      <table class="run-detail-table">
+                        <thead>
+                          <tr>
+                            <th>Path</th>
+                            <th>Action</th>
+                            <th>Status</th>
+                            <th class="col-right">Bytes</th>
+                            <th>Message</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td class="run-detail-path">
+                              DOC-2026-001 - Quarterly Architecture Review Notes
+                              and Release Summary.pdf
+                            </td>
+                            <td class="col-nowrap">Copy left to right</td>
+                            <td class="col-nowrap">
+                              <span class="sf-pill sf-pill-success"
+                                >Completed</span
+                              >
+                            </td>
+                            <td class="col-bytes">247.9 KiB</td>
+                            <td>—</td>
+                          </tr>
+                          <tr>
+                            <td class="run-detail-path">
+                              DOC-2026-002 - Quarterly Architecture Review
+                              Checklist and Signoff.pdf
+                            </td>
+                            <td class="col-nowrap">Copy left to right</td>
+                            <td class="col-nowrap">
+                              <span class="sf-pill sf-pill-success"
+                                >Completed</span
+                              >
+                            </td>
+                            <td class="col-bytes">276.9 KiB</td>
+                            <td>—</td>
+                          </tr>
+                          <tr>
+                            <td class="run-detail-path">
+                              DOC-2026-003 - Design Assets Bundle &amp; Icon
+                              Specification.pdf
+                            </td>
+                            <td class="col-nowrap">Copy left to right</td>
+                            <td class="col-nowrap">
+                              <span class="sf-pill sf-pill-success"
+                                >Completed</span
+                              >
+                            </td>
+                            <td class="col-bytes">3.9 MiB</td>
+                            <td>—</td>
+                          </tr>
+                          <tr>
+                            <td class="run-detail-path">
+                              DOC-2026-004 - 2027 Annual Infrastructure Renewal
+                              Invoice - Cloud.pdf
+                            </td>
+                            <td class="col-nowrap">Copy left to right</td>
+                            <td class="col-nowrap">
+                              <span class="sf-pill sf-pill-success"
+                                >Completed</span
+                              >
+                            </td>
+                            <td class="col-bytes">33.9 KiB</td>
+                            <td>—</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <p class="run-detail-summary">
+                      Summary: 4 file change(s) · 4.5 MiB · 10s
+                    </p>
+                  </section>
+                </div>
+              </section>
+            </div>
+          </main>
+        </div>
+
+        <footer class="sf-status-bar">
+          <span>
+            <span class="sf-status-dot" aria-hidden="true"></span>
+            Idle · Ready
+          </span>
+          <span>Tray ready</span>
+        </footer>
+      </div>
+    </div>
+
+    <script>
+      const viewPairs = document.getElementById("view-pairs");
+      const viewHistory = document.getElementById("view-history");
+      const btnPairs = document.getElementById("btn-view-pairs");
+      const btnHistory = document.getElementById("btn-view-history");
+      const railPairs = document.getElementById("rail-pairs");
+      const railHistory = document.getElementById("rail-history");
+      const btnTheme = document.getElementById("btn-theme");
+      const btnWidth = document.getElementById("btn-width");
+      const frame = document.getElementById("frame");
+
+      function setView(name) {
+        const isPairs = name === "pairs";
+        viewPairs.classList.toggle("hidden", !isPairs);
+        viewHistory.classList.toggle("hidden", isPairs);
+        btnPairs.classList.toggle("active", isPairs);
+        btnHistory.classList.toggle("active", !isPairs);
+        railPairs.classList.toggle("active", isPairs);
+        railHistory.classList.toggle("active", !isPairs);
+      }
+
+      btnPairs.addEventListener("click", () => setView("pairs"));
+      btnHistory.addEventListener("click", () => setView("history"));
+      railPairs.addEventListener("click", () => setView("pairs"));
+      railHistory.addEventListener("click", () => setView("history"));
+
+      btnTheme.addEventListener("click", () => {
+        const next =
+          document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        btnTheme.textContent = `Theme: ${next === "dark" ? "Dark" : "Light"}`;
+      });
+
+      btnWidth.addEventListener("click", () => {
+        const narrow = frame.classList.toggle("narrow");
+        btnWidth.textContent = narrow
+          ? "Width: Narrow (780px)"
+          : "Width: Desktop (1180px)";
+      });
+    </script>
+  </body>
+</html>

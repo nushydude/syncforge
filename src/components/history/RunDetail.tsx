@@ -33,6 +33,40 @@ function formatTimestamp(ms: number): string {
   return new Date(ms).toLocaleString();
 }
 
+function runStatusPillClass(status: string): string {
+  switch (status) {
+    case "completed":
+      return "sf-pill sf-pill-success";
+    case "failed":
+      return "sf-pill sf-pill-danger";
+    case "completedWithErrors":
+      return "sf-pill sf-pill-warn";
+    case "interrupted":
+      return "sf-pill sf-pill-purple";
+    default:
+      return "sf-pill";
+  }
+}
+
+function itemStatusPillClass(status: string): string {
+  const normalized = status.toLowerCase();
+  if (normalized === "completed" || normalized === "ok") {
+    return "sf-pill sf-pill-success";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "sf-pill sf-pill-danger";
+  }
+  if (normalized === "skipped" || normalized === "conflict") {
+    return "sf-pill sf-pill-warn";
+  }
+  return "sf-pill";
+}
+
+function formatItemStatus(status: string): string {
+  if (!status) return "Unknown";
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
 const selectRunDetailHistory = (s: HistoryStoreState) => ({
   detail: s.detail,
   actionFilter: s.actionFilter,
@@ -116,7 +150,12 @@ export function RunDetail() {
     <article className="run-detail">
       <header className="run-detail-header">
         <div>
-          <h3>{pairName}</h3>
+          <div className="run-detail-title-row">
+            <h3>{pairName}</h3>
+            <span className={runStatusPillClass(report.status)}>
+              {runStatusLabel(report.status)}
+            </span>
+          </div>
           <p className="run-detail-subtitle">
             {formatTimestamp(report.startedAt)}
             {report.finishedAt != null &&
@@ -195,7 +234,7 @@ export function RunDetail() {
             Items
             {!detailLoading && !error && ` (${items.length} on this page)`}
           </h4>
-          <label className="history-filter">
+          <label className="history-filter history-filter-inline">
             <span>Action</span>
             <select
               value={actionFilter ?? ""}
@@ -238,7 +277,7 @@ export function RunDetail() {
                     <th>Path</th>
                     <th>Action</th>
                     <th>Status</th>
-                    <th>Bytes</th>
+                    <th className="col-right">Bytes</th>
                     <th>Message</th>
                   </tr>
                 </thead>
@@ -246,12 +285,16 @@ export function RunDetail() {
                   {items.map((item) => (
                     <tr key={item.id}>
                       <td className="run-detail-path">{item.path}</td>
-                      <td>
+                      <td className="col-nowrap">
                         {actionLabels[item.action as RunActionFilter] ??
                           item.action}
                       </td>
-                      <td>{item.status}</td>
-                      <td>
+                      <td className="col-nowrap">
+                        <span className={itemStatusPillClass(item.status)}>
+                          {formatItemStatus(item.status)}
+                        </span>
+                      </td>
+                      <td className="col-bytes">
                         {item.bytes != null ? formatBytes(item.bytes) : "—"}
                       </td>
                       <td>{item.message ?? "—"}</td>

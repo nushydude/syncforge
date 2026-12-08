@@ -38,6 +38,23 @@ function statusBadge(run: PairRunState | undefined): string | null {
   }
 }
 
+function statusPillClass(status: PairRunState["status"] | undefined): string {
+  switch (status) {
+    case "queued":
+    case "running":
+      return "sf-pill sf-pill-accent";
+    case "awaitingInput":
+    case "completedWithErrors":
+      return "sf-pill sf-pill-warn";
+    case "completed":
+      return "sf-pill sf-pill-success";
+    case "failed":
+      return "sf-pill sf-pill-danger";
+    default:
+      return "sf-pill";
+  }
+}
+
 export function PairList() {
   const { pairs, previews, lastSyncedAtByPair, selectedId, loading } =
     usePairsStore(selectPairList);
@@ -60,7 +77,11 @@ export function PairList() {
     <aside className="pair-list">
       <div className="pair-list-header">
         <h2>Folder pairs</h2>
-        <button type="button" className="btn-primary" onClick={startNewPair}>
+        <button
+          type="button"
+          className="btn-primary btn-sm"
+          onClick={startNewPair}
+        >
           New pair
         </button>
       </div>
@@ -102,9 +123,11 @@ export function PairList() {
                 onClick={() => selectPair(pair.id)}
               >
                 <span className="pair-item-name">
-                  {pair.name}
+                  <span className="pair-item-name-text">{pair.name}</span>
                   {badge ? (
-                    <span className={`pair-item-badge badge-${run?.status}`}>
+                    <span
+                      className={`pair-item-badge badge-${run?.status} ${statusPillClass(run?.status)}`}
+                    >
                       {badge}
                     </span>
                   ) : pair.enabled && pair.watchEnabled ? (
@@ -126,10 +149,7 @@ export function PairList() {
                 </span>
                 <span className="pair-item-meta">
                   {pair.mode}
-                  {!pair.enabled && " · disabled"}
-                </span>
-                <span className="pair-item-meta">
-                  Last synced ·{" "}
+                  {!pair.enabled && " · disabled"} ·{" "}
                   <LastSyncedText timestamp={lastSyncedAtByPair[pair.id]} />
                 </span>
               </button>
