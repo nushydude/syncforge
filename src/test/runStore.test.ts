@@ -16,6 +16,8 @@ import {
   enqueuePairRuns,
   ensureWatchSkippedListener,
   ensureWatchHealthListener,
+  ensureActiveSyncRunsListener,
+  ensureProgressListener,
   getPairRun,
   getRunState,
   isPairBusy,
@@ -53,6 +55,7 @@ vi.mock("../api/preview", () => ({
 vi.mock("../api/run", () => ({
   runPair: vi.fn(),
   cancelRun: vi.fn(),
+  getActiveSyncRuns: vi.fn().mockResolvedValue([]),
 }));
 
 const samplePair: FolderPair = {
@@ -349,10 +352,12 @@ describe("runStore", () => {
     });
     vi.mocked(runApi.runPair).mockReturnValue(runDeferred);
 
+    await ensureActiveSyncRunsListener();
     const runPromise = runSelectedPair(samplePair);
-    await vi.waitFor(() =>
-      expect(listenHandlers["sync://progress"]).toBeTruthy(),
-    );
+    await vi.waitFor(() => {
+      expect(listenHandlers["sync://progress"]).toBeTruthy();
+      expect(runApi.runPair).toHaveBeenCalled();
+    });
 
     listenHandlers["sync://progress"]?.({
       payload: {
@@ -662,5 +667,131 @@ describe("runStore", () => {
     });
     await runSelectedPair(samplePair);
     expect(runOf("pair-1")?.status).toBe("cancelled");
+  });
+
+  it("tracks backend-active syncs and their progress until released", async () => {
+    vi.mocked(runApi.getActiveSyncRuns).mockResolvedValueOnce(["pair-1"]);
+    await ensureActiveSyncRunsListener();
+    await ensureProgressListener();
+
+    expect(getRunState().backendActivePairIds).toEqual(["pair-1"]);
+
+    listenHandlers["sync://progress"]?.({
+      payload: {
+        runId: "bg-scan-pair-1",
+        pairId: "pair-1",
+        phase: "scanning",
+        current: 0,
+        total: 0,
+        message: "Scanning folders",
+      },
+    });
+
+    expect(getRunState().backendProgressByPair["pair-1"]?.phase).toBe(
+      "scanning",
+    );
+
+    listenHandlers["sync://active-runs"]?.({ payload: [] });
+    expect(getRunState().backendActivePairIds).toEqual([]);
+    expect(getRunState().backendProgressByPair["pair-1"]).toBeUndefined();
+  });
+
+  it("sets a clear message while waiting on an active backend sync", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(runApi.runPair)
+        .mockRejectedValueOnce(
+          new Error("sync run already in progress for pair pair-1"),
+        )
+        .mockResolvedValueOnce(sampleReport);
+
+      enqueuePairRun(samplePair);
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(runOf("pair-1")?.status).toBe("queued");
+      expect(runOf("pair-1")?.error).toBe(
+        "Waiting for an active sync of this pair to finish.",
+      );
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(runOf("pair-1")?.status).toBe("completed"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not adopt bg-scan progress as a UI-owned runId", async () => {
+    let resolveRun: (report: RunReport) => void = () => {};
+    vi.mocked(runApi.runPair).mockImplementation(
+      () =>
+        new Promise<RunReport>((resolve) => {
+          resolveRun = resolve;
+        }),
+    );
+
+    vi.mocked(runApi.getActiveSyncRuns).mockResolvedValue([]);
+    await ensureActiveSyncRunsListener();
+    const runPromise = runSelectedPair(samplePair);
+    await vi.waitFor(() => {
+      expect(listenHandlers["sync://progress"]).toBeTruthy();
+      expect(runApi.runPair).toHaveBeenCalled();
+    });
+
+    listenHandlers["sync://active-runs"]?.({ payload: ["pair-1"] });
+    listenHandlers["sync://progress"]?.({
+      payload: {
+        runId: "bg-scan-pair-1",
+        pairId: "pair-1",
+        phase: "scanning",
+        current: 0,
+        total: 0,
+        message: "Scanning folders",
+      },
+    });
+
+    expect(runOf("pair-1")?.progress).toBeNull();
+    expect(getRunState().backendProgressByPair["pair-1"]?.phase).toBe(
+      "scanning",
+    );
+
+    listenHandlers["sync://progress"]?.({
+      payload: {
+        runId: "ui-run-1",
+        pairId: "pair-1",
+        phase: "running",
+        current: 2,
+        total: 4,
+      },
+    });
+    expect(runOf("pair-1")?.progress?.runId).toBe("ui-run-1");
+
+    resolveRun(sampleReport);
+    await runPromise;
+  });
+
+  it("clears busyRequeues when cancelled during the retry delay", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(runApi.runPair)
+        .mockRejectedValueOnce(
+          new Error("sync run already in progress for pair pair-1"),
+        )
+        .mockResolvedValueOnce(sampleReport);
+
+      enqueuePairRun(samplePair);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(runOf("pair-1")?.status).toBe("queued");
+
+      await cancelPairRun("pair-1");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(runOf("pair-1")?.status).toBe("cancelled");
+
+      // A subsequent run should start immediately without waiting for a stale retry delay.
+      enqueuePairRun(samplePair);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runApi.runPair).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

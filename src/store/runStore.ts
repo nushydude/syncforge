@@ -89,6 +89,10 @@ export interface RunStoreState {
   conflictResolutions: Record<string, ConflictChoice>;
   watchSkipped: WatchSkippedNotice | null;
   watchHealth: Record<string, WatchPairHealth>;
+  /** Pair IDs currently holding a sync slot in the backend (includes tray/watch/schedule). */
+  backendActivePairIds: string[];
+  /** Latest progress events for backend-initiated syncs not owned by the UI queue. */
+  backendProgressByPair: Record<string, SyncProgress | null>;
 }
 
 type Listener = () => void;
@@ -104,6 +108,8 @@ function emptyState(): RunStoreState {
     conflictResolutions: {},
     watchSkipped: null,
     watchHealth: {},
+    backendActivePairIds: [],
+    backendProgressByPair: {},
   };
 }
 
@@ -116,6 +122,8 @@ let watchSkippedSubscription: Promise<void> | null = null;
 let unlistenWatchSkipped: (() => void) | null = null;
 let watchHealthSubscription: Promise<void> | null = null;
 let unlistenWatchHealth: (() => void) | null = null;
+let activeSyncRunsSubscription: Promise<void> | null = null;
+let unlistenActiveSyncRuns: (() => void) | null = null;
 
 /** Full pair snapshots for queued ids — the run uses the config as queued. */
 const queuedPairs = new Map<string, FolderPair>();
@@ -205,6 +213,24 @@ export function isPreviewQueued(
   );
 }
 
+/** Returns backend-active pair IDs not currently owned by an executing UI sync. */
+export function getBackgroundActivePairIds(runState: RunStoreState): string[] {
+  const uiRunningPairId =
+    runState.activeKind === "sync" &&
+    runState.activePairId &&
+    runState.runsByPair[runState.activePairId]?.status === "running"
+      ? runState.activePairId
+      : null;
+  return runState.backendActivePairIds.filter((id) => id !== uiRunningPairId);
+}
+
+/** True when a pair run record is in an active (non-settled) state. */
+export function isRunStatusBusy(status: PairRunStatus | undefined): boolean {
+  return (
+    status === "queued" || status === "running" || status === "awaitingInput"
+  );
+}
+
 /** Position of a pair's job in the waiting list, or -1 when not waiting. */
 export function queuePosition(
   runState: RunStoreState,
@@ -243,12 +269,37 @@ export function ensureProgressListener(): Promise<void> {
           ) {
             setLastSyncedAt(pairId, progress.report.finishedAt);
           }
-          // Only UI-owned runs drive the queue view; watch/schedule runs are ignored.
-          if (state.activePairId !== pairId || !activeRunIds.has(pairId)) {
+          // Only UI-owned runs drive the queue view; backend-initiated runs update background progress.
+          const isOwnedActive =
+            state.activePairId === pairId && activeRunIds.has(pairId);
+          if (!isOwnedActive) {
+            if (state.backendActivePairIds.includes(pairId)) {
+              state = {
+                ...state,
+                backendProgressByPair: {
+                  ...state.backendProgressByPair,
+                  [pairId]: progress,
+                },
+              };
+              emit();
+            }
             return;
           }
           const ownedRunId = activeRunIds.get(pairId) ?? null;
           if (ownedRunId === null) {
+            if (progress.runId.startsWith("bg-scan-")) {
+              if (state.backendActivePairIds.includes(pairId)) {
+                state = {
+                  ...state,
+                  backendProgressByPair: {
+                    ...state.backendProgressByPair,
+                    [pairId]: progress,
+                  },
+                };
+                emit();
+              }
+              return;
+            }
             activeRunIds.set(pairId, progress.runId);
           } else if (progress.runId !== ownedRunId) {
             return;
@@ -336,6 +387,55 @@ export function ensureWatchHealthListener(): Promise<void> {
   return watchHealthSubscription;
 }
 
+function applyBackendActiveRuns(pairIds: string[]): void {
+  const nextProgress: Record<string, SyncProgress | null> = {};
+  for (const id of pairIds) {
+    if (id in state.backendProgressByPair) {
+      nextProgress[id] = state.backendProgressByPair[id];
+    }
+  }
+  const sameIds =
+    pairIds.length === state.backendActivePairIds.length &&
+    pairIds.every((id, index) => id === state.backendActivePairIds[index]);
+  const sameProgressKeys =
+    Object.keys(nextProgress).length ===
+    Object.keys(state.backendProgressByPair).length;
+  if (sameIds && sameProgressKeys) {
+    return;
+  }
+  state = {
+    ...state,
+    backendActivePairIds: pairIds,
+    backendProgressByPair: nextProgress,
+  };
+  emit();
+}
+
+export function ensureActiveSyncRunsListener(): Promise<void> {
+  if (activeSyncRunsSubscription) return activeSyncRunsSubscription;
+  activeSyncRunsSubscription = (async () => {
+    try {
+      let receivedChange = false;
+      unlistenActiveSyncRuns = await listen<string[]>(
+        "sync://active-runs",
+        (event) => {
+          receivedChange = true;
+          applyBackendActiveRuns(event.payload);
+        },
+      );
+      const initial = await Promise.resolve(runApi.getActiveSyncRuns()).catch(
+        () => undefined,
+      );
+      if (initial && !receivedChange) applyBackendActiveRuns(initial);
+    } catch {
+      unlistenActiveSyncRuns?.();
+      unlistenActiveSyncRuns = null;
+      activeSyncRunsSubscription = null;
+    }
+  })();
+  return activeSyncRunsSubscription;
+}
+
 function finishRun(
   pairId: string,
   status: SettledRunStatus,
@@ -346,6 +446,7 @@ function finishRun(
   queuedSyncs.delete(pairId);
   pendingStarts.delete(pairId);
   abortRequested.delete(pairId);
+  busyRequeues.delete(pairId);
   patchRun(pairId, { status, finishedAt: Date.now(), ...patch });
   clearActiveJob(pairId);
 }
@@ -473,7 +574,7 @@ function requeueBusyPair(
   patchRun(pair.id, {
     status: "queued",
     progress: null,
-    error: "Waiting for an automatic sync of this pair to finish.",
+    error: "Waiting for an active sync of this pair to finish.",
   });
   state = {
     ...state,
@@ -933,6 +1034,22 @@ export async function cancelPairRun(pairId: string): Promise<void> {
   }
 }
 
+/** Cancels a backend-initiated sync (tray, watch, or schedule) safely. */
+export async function cancelBackgroundRun(pairId: string): Promise<void> {
+  try {
+    await runApi.cancelRun(pairId);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (message.includes("no sync run in progress")) {
+      applyBackendActiveRuns(
+        state.backendActivePairIds.filter((id) => id !== pairId),
+      );
+      return;
+    }
+    console.error(`Failed to cancel background sync for ${pairId}:`, e);
+  }
+}
+
 /** Drops every waiting job; the job already executing keeps going. */
 export function clearRunQueue(): void {
   if (state.queue.length === 0) {
@@ -1109,6 +1226,9 @@ export function resetRunStoreForTests(): void {
   unlistenWatchHealth?.();
   unlistenWatchHealth = null;
   watchHealthSubscription = null;
+  unlistenActiveSyncRuns?.();
+  unlistenActiveSyncRuns = null;
+  activeSyncRunsSubscription = null;
   queuedPairs.clear();
   queuedSyncs.clear();
   activeRunIds.clear();

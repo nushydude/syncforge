@@ -38,6 +38,7 @@ vi.mock("../api/preview", () => ({
 vi.mock("../api/run", () => ({
   runPair: vi.fn(),
   cancelRun: vi.fn(),
+  getActiveSyncRuns: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock("../api/history", () => ({
@@ -361,8 +362,8 @@ describe("sync queue view", () => {
     });
 
     render(<PairsPanel />);
-    await screen.findByRole("button", { name: /^Docs/ });
-    fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+    await screen.findAllByRole("button", { name: /^Docs/ });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(
       await screen.findByRole("button", { name: "Preview sync" }),
     );
@@ -390,8 +391,8 @@ describe("sync queue view", () => {
     });
 
     render(<PairsPanel />);
-    await screen.findByRole("button", { name: /^Docs/ });
-    fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+    await screen.findAllByRole("button", { name: /^Docs/ });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(
       await screen.findByRole("button", { name: "Preview sync" }),
     );
@@ -434,8 +435,8 @@ describe("sync queue view", () => {
     });
 
     render(<PairsPanel />);
-    await screen.findByRole("button", { name: /^Docs/ });
-    fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+    await screen.findAllByRole("button", { name: /^Docs/ });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));
 
     await screen.findByText(/Copied 3/);
@@ -446,5 +447,24 @@ describe("sync queue view", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
     expect(screen.getByText(/Copied 3/)).toBeInTheDocument();
+  });
+
+  it("shows a backend-active sync in the queue and cancels it", async () => {
+    vi.mocked(runApi.getActiveSyncRuns).mockResolvedValue(["pair-1"]);
+    vi.mocked(runApi.cancelRun).mockResolvedValue(undefined);
+
+    render(<PairsPanel />);
+    await screen.findAllByRole("button", { name: /^Docs/ });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
+
+    expect(await screen.findByLabelText("Work queue")).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: "Cancel" }).length,
+    ).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Cancel" })[0]);
+    await waitFor(() =>
+      expect(runApi.cancelRun).toHaveBeenCalledWith("pair-1"),
+    );
   });
 });

@@ -21,6 +21,7 @@ import { loadPairs, selectPair } from "./store/pairsStore";
 import {
   cancelConflictResolution,
   confirmConflictResolutionAndRun,
+  ensureActiveSyncRunsListener,
   ensureProgressListener,
   ensureWatchHealthListener,
   ensureWatchSkippedListener,
@@ -76,6 +77,9 @@ function App() {
   const selectedPairId = usePairsStore((s) => s.selectedId);
   const running = useRunStore(isRunExecuting);
   const runsByPair = useRunStore((s) => s.runsByPair);
+  const activePairId = useRunStore((s) => s.activePairId);
+  const activeKind = useRunStore((s) => s.activeKind);
+  const backendActivePairIds = useRunStore((s) => s.backendActivePairIds);
   const watchHealth = useRunStore((s) => s.watchHealth);
   const pendingConflicts = useRunStore((s) => s.pendingConflicts);
   const conflictResolutions = useRunStore((s) => s.conflictResolutions);
@@ -88,6 +92,7 @@ function App() {
     void loadPairs();
     void ensureWatchSkippedListener();
     void ensureWatchHealthListener();
+    void ensureActiveSyncRunsListener();
     void ensureProgressListener();
   }, []);
 
@@ -184,11 +189,41 @@ function App() {
       p.enabled && p.watchEnabled && watchHealth[p.id]?.status === "degraded",
   ).length;
 
+  const uiRunningPairId =
+    activeKind === "sync" &&
+    activePairId &&
+    runsByPair[activePairId]?.status === "running"
+      ? activePairId
+      : null;
+  const unownedBackendPairIds = backendActivePairIds.filter(
+    (id) => id !== uiRunningPairId,
+  );
+  const firstBgPair = unownedBackendPairIds[0]
+    ? pairs.find((p) => p.id === unownedBackendPairIds[0])
+    : undefined;
+  const retryingPair =
+    activePairId && runsByPair[activePairId]?.status === "queued"
+      ? pairs.find((p) => p.id === activePairId)
+      : undefined;
+  const bgSuffix =
+    unownedBackendPairIds.length === 1
+      ? ` · Syncing ${firstBgPair?.name ?? "folder pair"}`
+      : unownedBackendPairIds.length > 1
+        ? ` · ${unownedBackendPairIds.length} background syncs`
+        : "";
+  const isBusy = running || unownedBackendPairIds.length > 0;
+
   const statusSummary = running
-    ? `Syncing ${activeRunPair?.name ?? "folder pair"}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`
-    : watchingCount > 0 || pausedCount > 0
-      ? `Idle · Watch active on ${watchingCount} pair${watchingCount === 1 ? "" : "s"}${pausedCount > 0 ? ` (${pausedCount} paused)` : ""}`
-      : "Idle · Ready";
+    ? `Syncing ${activeRunPair?.name ?? "folder pair"}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}${bgSuffix}`
+    : retryingPair
+      ? `Waiting to retry ${retryingPair.name}${bgSuffix}`
+      : unownedBackendPairIds.length === 1
+        ? `Syncing ${firstBgPair?.name ?? "folder pair"}`
+        : unownedBackendPairIds.length > 1
+          ? `Syncing ${unownedBackendPairIds.length} pairs`
+          : watchingCount > 0 || pausedCount > 0
+            ? `Idle · Watch active on ${watchingCount} pair${watchingCount === 1 ? "" : "s"}${pausedCount > 0 ? ` (${pausedCount} paused)` : ""}`
+            : "Idle · Ready";
 
   return (
     <div className="app sf-app-shell">
@@ -335,7 +370,7 @@ function App() {
         <div className="sf-status-group">
           <span>
             <span
-              className={running ? "sf-status-dot busy" : "sf-status-dot"}
+              className={isBusy ? "sf-status-dot busy" : "sf-status-dot"}
               aria-hidden="true"
             />
             {statusSummary}

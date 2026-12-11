@@ -166,3 +166,12 @@ pub fn cancel_run(pair_id: Option<String>, state: State<'_, Arc<AppState>>) -> R
         }
     }
 }
+
+/// Returns pair IDs currently holding an active sync run slot in the backend.
+#[tauri::command]
+pub fn get_active_sync_runs(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+    let guard = state.sync_in_progress.lock().map_err(|e| e.to_string())?;
+    let mut ids: Vec<String> = guard.iter().cloned().collect();
+    ids.sort();
+    Ok(ids)
+}

@@ -459,6 +459,11 @@ pub fn refresh_tray(app: &AppHandle) {
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return;
     };
+    if let Ok(guard) = state.sync_in_progress.lock() {
+        let mut ids: Vec<String> = guard.iter().cloned().collect();
+        ids.sort();
+        let _ = crate::run_coordinator::emit_event(app, "sync://active-runs", &ids);
+    }
     let state = Arc::clone(state.inner());
     let app_handle = app.clone();
 

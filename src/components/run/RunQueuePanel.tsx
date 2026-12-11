@@ -1,5 +1,6 @@
 import { useRunStore } from "../../hooks/useRunStore";
 import {
+  cancelBackgroundRun,
   cancelPairPreview,
   cancelPairRun,
   clearRunQueue,
@@ -8,6 +9,7 @@ import {
   type RunStoreState,
 } from "../../store/runStore";
 import { useCallback } from "react";
+import type { SyncProgress } from "../../types";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import {
   emptyPairPreview,
@@ -29,6 +31,8 @@ const selectQueue = (s: RunStoreState) => {
     activeTotal: active?.progress?.total ?? 0,
     pendingConflictPlanId: s.pendingConflicts?.planId ?? null,
     isActive: isQueueActive(s),
+    backendActivePairIds: s.backendActivePairIds,
+    backendProgressByPair: s.backendProgressByPair,
   };
 };
 
@@ -56,6 +60,9 @@ function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
   if (slice.activeStatus === "awaitingInput") {
     return "Needs conflict choices";
   }
+  if (slice.activeStatus === "queued") {
+    return "Waiting to retry…";
+  }
   if (slice.activePhase === "scanning") {
     return "Scanning…";
   }
@@ -68,6 +75,23 @@ function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
   }
   return "Syncing…";
 }
+
+function backgroundLabel(progress: SyncProgress | null | undefined): string {
+  if (progress?.phase === "scanning") {
+    return "Scanning…";
+  }
+  const total = progress?.total ?? 0;
+  if (total > 0) {
+    const percent = Math.min(
+      100,
+      Math.round(((progress?.current ?? 0) / total) * 100),
+    );
+    return `Syncing ${percent}%`;
+  }
+  return "Syncing…";
+}
+
+const selectPairs = (s: PairsStoreState) => s.pairs;
 
 /**
  * The shared work queue. Scans and syncs both walk the disk, so they run one at
@@ -88,10 +112,24 @@ export function RunQueuePanel({
       [runState.activeKind, runState.activePairId],
     ),
   );
+  const pairs = usePairsStore(selectPairs);
   const activePairName = runState.activePairName;
   const queued = runState.queue;
+  const uiRunningPairId =
+    runState.activeKind === "sync" &&
+    runState.activePairId &&
+    runState.activeStatus === "running"
+      ? runState.activePairId
+      : null;
+  const backgroundActiveIds = runState.backendActivePairIds.filter(
+    (id) => id !== uiRunningPairId,
+  );
+  const uiRunning =
+    runState.activePairId !== null &&
+    (runState.activeKind === "preview" || runState.activeStatus === "running");
+  const runningCount = (uiRunning ? 1 : 0) + backgroundActiveIds.length;
 
-  if (!runState.isActive) {
+  if (!runState.isActive && backgroundActiveIds.length === 0) {
     return null;
   }
 
@@ -102,8 +140,8 @@ export function RunQueuePanel({
           Work queue
           <span className="run-queue-count">
             {queued.length === 0
-              ? "1 running"
-              : `1 running · ${queued.length} waiting`}
+              ? `${runningCount} running`
+              : `${runningCount} running · ${queued.length} waiting`}
           </span>
         </h2>
         {queued.length > 0 && (
@@ -155,6 +193,35 @@ export function RunQueuePanel({
             </button>
           </li>
         )}
+        {backgroundActiveIds.map((pairId) => {
+          const pairName = pairs.find((p) => p.id === pairId)?.name ?? pairId;
+          const progress = runState.backendProgressByPair[pairId];
+          return (
+            <li
+              key={`bg:${pairId}`}
+              className="run-queue-item run-queue-item-active"
+            >
+              <span className="run-queue-kind kind-sync">Sync</span>
+              <button
+                type="button"
+                className="run-queue-name"
+                onClick={() => selectPair(pairId)}
+              >
+                {pairName}
+              </button>
+              <span className="run-queue-status">
+                {backgroundLabel(progress)}
+              </span>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => void cancelBackgroundRun(pairId)}
+              >
+                Cancel
+              </button>
+            </li>
+          );
+        })}
         {queued.map((job, index) => (
           <li key={`${job.kind}:${job.pairId}`} className="run-queue-item">
             <span className={`run-queue-kind kind-${job.kind}`}>

@@ -2,9 +2,11 @@ import { memo, useCallback } from "react";
 import { useRunStore } from "../../hooks/useRunStore";
 import { runStatusLabel } from "../../lib/syncStats";
 import {
+  cancelBackgroundRun,
   cancelPairRun,
   dismissPairRun,
   getPairRun,
+  isRunStatusBusy,
   queuePosition,
   type PairRunState,
   type RunStoreState,
@@ -54,15 +56,68 @@ export const RunProgress = memo(function RunProgress({
       [pairId],
     ),
   );
+  const isBackendActive = useRunStore(
+    useCallback(
+      (s: RunStoreState) => s.backendActivePairIds.includes(pairId),
+      [pairId],
+    ),
+  );
+  const backendProgress = useRunStore(
+    useCallback(
+      (s: RunStoreState) => s.backendProgressByPair[pairId] ?? null,
+      [pairId],
+    ),
+  );
+
+  const active = isRunStatusBusy(run?.status);
+
+  if (!active && !isBackendActive) {
+    if (!run) {
+      return null;
+    }
+  } else if (!active && isBackendActive) {
+    const total = backendProgress?.total ?? 0;
+    const current = backendProgress?.current ?? 0;
+    const percent =
+      total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+    return (
+      <section className="run-progress run-progress-running" aria-live="polite">
+        <header className="run-progress-header">
+          <h3>
+            {backendProgress?.phase === "scanning" ? "Scanning…" : "Syncing…"}
+          </h3>
+          <button
+            type="button"
+            className="btn-danger"
+            onClick={() => void cancelBackgroundRun(pairId)}
+          >
+            Cancel
+          </button>
+        </header>
+        {backendProgress?.message && (
+          <p className="run-progress-message">{backendProgress.message}</p>
+        )}
+        {backendProgress?.path && (
+          <p className="run-progress-path" title={backendProgress.path}>
+            {backendProgress.path}
+          </p>
+        )}
+        {total > 0 && (
+          <div className="run-progress-bar-wrap">
+            <progress max={100} value={percent} />
+            <span className="run-progress-count">
+              {current} / {total}
+            </span>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   if (!run) {
     return null;
   }
 
-  const active =
-    run.status === "queued" ||
-    run.status === "running" ||
-    run.status === "awaitingInput";
   const report = run.report;
   const total = run.progress?.total ?? 0;
   const current = run.progress?.current ?? 0;

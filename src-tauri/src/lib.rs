@@ -149,6 +149,7 @@ pub fn run() {
             commands::preview::get_preview_conflicts,
             commands::run::run_pair,
             commands::run::cancel_run,
+            commands::run::get_active_sync_runs,
             commands::history::get_history,
             watcher::get_watch_health,
             commands::history::get_run_detail,
