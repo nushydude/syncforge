@@ -3,7 +3,11 @@ import { formatDisplayPath } from "../../lib/formatPath";
 import { selectPair, startNewPair } from "../../store/pairsStore";
 import type { PairsStoreState } from "../../store/pairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
-import { enqueuePairRuns, type RunStoreState } from "../../store/runStore";
+import {
+  enqueuePairRuns,
+  isRunStatusBusy,
+  type RunStoreState,
+} from "../../store/runStore";
 import type { PairRunState } from "../../store/runStore";
 import { LastSyncedText } from "./LastSyncedText";
 
@@ -16,6 +20,8 @@ const selectPairList = (s: PairsStoreState) => ({
 });
 const selectRuns = (s: RunStoreState) => s.runsByPair;
 const selectWatchHealth = (s: RunStoreState) => s.watchHealth;
+const selectBackendActive = (s: RunStoreState) => s.backendActivePairIds;
+const selectBackendProgress = (s: RunStoreState) => s.backendProgressByPair;
 
 function statusBadge(run: PairRunState | undefined): string | null {
   switch (run?.status) {
@@ -60,6 +66,8 @@ export function PairList() {
     usePairsStore(selectPairList);
   const runsByPair = useRunStore(selectRuns);
   const watchHealth = useRunStore(selectWatchHealth);
+  const backendActivePairIds = useRunStore(selectBackendActive);
+  const backendProgressByPair = useRunStore(selectBackendProgress);
 
   const queueable = pairs.filter((pair) => {
     const status = runsByPair[pair.id]?.status;
@@ -68,6 +76,7 @@ export function PairList() {
       status !== "queued" &&
       status !== "running" &&
       status !== "awaitingInput" &&
+      !backendActivePairIds.includes(pair.id) &&
       // A pair mid-scan is rejected by the store, so do not count it here.
       !previews[pair.id]?.loading
     );
@@ -108,8 +117,22 @@ export function PairList() {
 
       <ul className="pair-list-items">
         {pairs.map((pair) => {
-          const badge = statusBadge(runsByPair[pair.id]);
           const run = runsByPair[pair.id];
+          const isBgActive = backendActivePairIds.includes(pair.id);
+          const bgProgress = backendProgressByPair[pair.id];
+          const isBusy = isRunStatusBusy(run?.status);
+          const badge =
+            (isBusy ? statusBadge(run) : null) ??
+            (isBgActive
+              ? bgProgress?.phase === "scanning"
+                ? "Scanning"
+                : "Syncing"
+              : statusBadge(run));
+          const badgeStatus = isBusy
+            ? run?.status
+            : isBgActive
+              ? "running"
+              : run?.status;
           const watchStatus = watchHealth[pair.id]?.status;
           const displayPaths = `${formatDisplayPath(pair.leftPath)} ↔ ${formatDisplayPath(pair.rightPath)}`;
           return (
@@ -126,7 +149,7 @@ export function PairList() {
                   <span className="pair-item-name-text">{pair.name}</span>
                   {badge ? (
                     <span
-                      className={`pair-item-badge badge-${run?.status} ${statusPillClass(run?.status)}`}
+                      className={`pair-item-badge badge-${badgeStatus} ${statusPillClass(badgeStatus)}`}
                     >
                       {badge}
                     </span>

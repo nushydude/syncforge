@@ -16,6 +16,7 @@ import {
   confirmConflictResolutionAndRun,
   ensureWatchSkippedListener,
   ensureWatchHealthListener,
+  ensureActiveSyncRunsListener,
   ensureProgressListener,
   loadConflictPage,
   refreshStaleConflictPreview,
@@ -109,6 +110,7 @@ export function PairsPanel({
     void loadPairs();
     void ensureWatchSkippedListener();
     void ensureWatchHealthListener();
+    void ensureActiveSyncRunsListener();
     void ensureProgressListener();
   }, [externalShell]);
 

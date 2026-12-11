@@ -290,6 +290,7 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
         Ok(Some(permit)) => permit,
         Ok(None) => {
             if defer_for_capacity(&state, &pair_id, &cancel, AutomaticReason::Watch) {
+                refresh_tray(&app);
                 schedule_capacity_retry(
                     app,
                     Arc::clone(&state),
@@ -336,6 +337,20 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 std::path::Path::new(&pair.left_path),
                 std::path::Path::new(&pair.right_path),
             )?;
+            let _ = emit_event(
+                &app_emit,
+                "sync://progress",
+                &crate::engine::SyncProgress {
+                    run_id: format!("bg-scan-{}", pair.id),
+                    pair_id: pair.id.clone(),
+                    phase: "scanning".into(),
+                    current: 0,
+                    total: 0,
+                    path: None,
+                    message: Some("Scanning folders".into()),
+                    report: None,
+                },
+            );
             let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
             let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
             let mut prepared = crate::engine::PreparedPlan {
@@ -482,6 +497,7 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
         Ok(Some(permit)) => permit,
         Ok(None) => {
             if defer_for_capacity(&state, &pair_id, &cancel, AutomaticReason::Schedule) {
+                refresh_tray(&app);
                 schedule_capacity_retry(
                     app,
                     Arc::clone(&state),
@@ -512,6 +528,20 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
                 std::path::Path::new(&pair.left_path),
                 std::path::Path::new(&pair.right_path),
             )?;
+            let _ = emit_event(
+                &app_emit,
+                "sync://progress",
+                &crate::engine::SyncProgress {
+                    run_id: format!("bg-scan-{}", pair.id),
+                    pair_id: pair.id.clone(),
+                    phase: "scanning".into(),
+                    current: 0,
+                    total: 0,
+                    path: None,
+                    message: Some("Scanning folders".into()),
+                    report: None,
+                },
+            );
             let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
             let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
             let prepared = crate::engine::PreparedPlan {
@@ -603,6 +633,20 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
                 std::path::Path::new(&pair.left_path),
                 std::path::Path::new(&pair.right_path),
             )?;
+            let _ = emit_event(
+                &app_emit,
+                "sync://progress",
+                &crate::engine::SyncProgress {
+                    run_id: format!("bg-scan-{}", pair.id),
+                    pair_id: pair.id.clone(),
+                    phase: "scanning".into(),
+                    current: 0,
+                    total: 0,
+                    path: None,
+                    message: Some("Scanning folders".into()),
+                    report: None,
+                },
+            );
             let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
             let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
             let prepared = crate::engine::PreparedPlan {
