@@ -112,9 +112,52 @@ const WATCH_INACTIVE_MSG =
 
 const listeners = new Set<Listener>();
 
+const MAX_RETAINED_PREVIEWS = 4;
+
 /** Monotonic token per pair — stale preview responses are ignored when it changes. */
 const previewRequestIds = new Map<string, number>();
 const pairEditRevisions = new Map<string, number>();
+let previewAccessOrder: string[] = [];
+
+function touchPreviewOrder(pairId: string): void {
+  previewAccessOrder = [
+    ...previewAccessOrder.filter((id) => id !== pairId),
+    pairId,
+  ];
+}
+
+function pruneIdlePreviews(
+  previews: Record<string, PairPreviewState>,
+  selectedId: string | null,
+): Record<string, PairPreviewState> {
+  const retainedCount = Object.values(previews).filter(
+    (entry) => entry.plan !== null,
+  ).length;
+  if (retainedCount <= MAX_RETAINED_PREVIEWS) {
+    return previews;
+  }
+  const next = { ...previews };
+  let remaining = retainedCount;
+  for (const id of previewAccessOrder) {
+    if (remaining <= MAX_RETAINED_PREVIEWS) break;
+    const entry = next[id];
+    if (
+      !entry ||
+      entry.plan === null ||
+      id === selectedId ||
+      entry.loading ||
+      entry.queued ||
+      entry.reviewRequired
+    ) {
+      continue;
+    }
+    delete next[id];
+    previewRequestIds.set(id, (previewRequestIds.get(id) ?? 0) + 1);
+    remaining -= 1;
+  }
+  previewAccessOrder = previewAccessOrder.filter((id) => id in next);
+  return next;
+}
 
 export function getPairEditRevision(pairId: string): number {
   return pairEditRevisions.get(pairId) ?? 0;
@@ -128,9 +171,17 @@ function bumpPreviewRequest(pairId: string): number {
 
 function setPreview(pairId: string, patch: Partial<PairPreviewState>): void {
   const current = state.previews[pairId] ?? emptyPairPreview;
+  let previews: Record<string, PairPreviewState> = {
+    ...state.previews,
+    [pairId]: { ...current, ...patch },
+  };
+  if (patch.plan !== undefined && patch.plan !== null) {
+    touchPreviewOrder(pairId);
+    previews = pruneIdlePreviews(previews, state.selectedId);
+  }
   state = {
     ...state,
-    previews: { ...state.previews, [pairId]: { ...current, ...patch } },
+    previews,
   };
 }
 
@@ -194,6 +245,7 @@ export function clearPairPreview(pairId: string): void {
   bumpPreviewRequest(pairId);
   const previews = { ...state.previews };
   delete previews[pairId];
+  previewAccessOrder = previewAccessOrder.filter((id) => id !== pairId);
   state = { ...state, previews };
   emit();
 }
@@ -323,6 +375,9 @@ export function selectPair(id: string): void {
   const pair = state.pairs.find((p) => p.id === id);
   if (!pair) {
     return;
+  }
+  if (state.previews[id]?.plan) {
+    touchPreviewOrder(id);
   }
   state = {
     ...state,
@@ -644,6 +699,7 @@ export async function deleteSelected(): Promise<boolean> {
     const pairs = state.pairs.filter((p) => p.id !== id);
     const previews = { ...state.previews };
     delete previews[id];
+    previewAccessOrder = previewAccessOrder.filter((entryId) => entryId !== id);
     previewRequestIds.delete(id);
     pairEditRevisions.delete(id);
     const lastSyncedAtByPair = { ...state.lastSyncedAtByPair };
@@ -679,6 +735,7 @@ export function resetPairsStoreForTests(): void {
   scanProgressSubscription = null;
   previewRequestIds.clear();
   pairEditRevisions.clear();
+  previewAccessOrder = [];
   watchWarningRequestId = 0;
   if (watchWarningTimer) {
     clearTimeout(watchWarningTimer);

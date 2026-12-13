@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
@@ -26,13 +27,81 @@ const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INDEX_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 type ProgressSink<'a> = &'a dyn Fn(&ScanSnapshot);
 
-struct IndexRollback<'a>(&'a Mutex<Connection>);
+struct SnifferDb {
+    path: PathBuf,
+    conn: Mutex<Option<Connection>>,
+}
+
+struct SnifferDbGuard<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl Deref for SnifferDbGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("sniffer db connection initialized by lock")
+    }
+}
+
+impl DerefMut for SnifferDbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("sniffer db connection initialized by lock")
+    }
+}
+
+fn configure_sniffer_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA foreign_keys=ON;
+         PRAGMA cache_size=-2000;
+         PRAGMA busy_timeout=5000;",
+    )
+}
+
+impl SnifferDb {
+    fn new(path: PathBuf, conn: Option<Connection>) -> Self {
+        Self { path, conn: Mutex::new(conn) }
+    }
+
+    fn lock(&self) -> Result<SnifferDbGuard<'_>, String> {
+        let mut guard = self.conn.lock().map_err(|e| e.to_string())?;
+        if guard.is_none() {
+            let conn = Connection::open(&self.path).map_err(|e| e.to_string())?;
+            configure_sniffer_connection(&conn).map_err(|e| e.to_string())?;
+            *guard = Some(conn);
+        }
+        Ok(SnifferDbGuard(guard))
+    }
+
+    fn close_if_open(&self) {
+        if let Ok(mut guard) = self.conn.lock() {
+            if let Some(conn) = guard.take() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.conn.lock().map(|guard| guard.is_some()).unwrap_or(false)
+    }
+
+    fn clear_poison(&self) {
+        self.conn.clear_poison();
+    }
+}
+
+struct IndexRollback<'a>(&'a SnifferDb);
 impl Drop for IndexRollback<'_> {
     fn drop(&mut self) {
-        let db = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if !db.is_autocommit() {
-            let _ = db.execute_batch("ROLLBACK");
+        let guard = self.0.conn.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(db) = guard.as_ref() {
+            if !db.is_autocommit() {
+                let _ = db.execute_batch("ROLLBACK");
+            }
         }
+        drop(guard);
         self.0.clear_poison();
     }
 }
@@ -268,7 +337,8 @@ struct CachedAggregate {
 
 pub struct SnifferService {
     db_path: PathBuf,
-    db: Mutex<Connection>,
+    db: SnifferDb,
+    has_scans: AtomicBool,
     jobs: Mutex<HashMap<String, JobControl>>,
     active: Mutex<Option<String>>,
     actions: Mutex<HashMap<String, PreparedAction>>,
@@ -453,8 +523,9 @@ impl SnifferService {
         let db_path = cache_dir.join("index.sqlite3");
         let conn = Connection::open(&db_path)?;
         conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;
-          CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY,generation_id TEXT NOT NULL,root_display TEXT NOT NULL,root_native BLOB NOT NULL,root_node_id INTEGER,status TEXT NOT NULL,revision INTEGER NOT NULL,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,issues INTEGER NOT NULL DEFAULT 0,coverage INTEGER NOT NULL DEFAULT 1,stale INTEGER NOT NULL DEFAULT 0,current_directory TEXT,started_at INTEGER NOT NULL,finished_at INTEGER,error TEXT,last_accessed INTEGER NOT NULL);
+        configure_sniffer_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY,generation_id TEXT NOT NULL,root_display TEXT NOT NULL,root_native BLOB NOT NULL,root_node_id INTEGER,status TEXT NOT NULL,revision INTEGER NOT NULL,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,issues INTEGER NOT NULL DEFAULT 0,coverage INTEGER NOT NULL DEFAULT 1,stale INTEGER NOT NULL DEFAULT 0,current_directory TEXT,started_at INTEGER NOT NULL,finished_at INTEGER,error TEXT,last_accessed INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY,scan_id TEXT NOT NULL,parent_id INTEGER,name_display TEXT NOT NULL,path_display TEXT NOT NULL,path_native BLOB NOT NULL,path_key TEXT NOT NULL,depth INTEGER NOT NULL,kind TEXT NOT NULL,size INTEGER NOT NULL DEFAULT 0,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL DEFAULT 0,modified_at INTEGER,state TEXT NOT NULL DEFAULT 'complete',fingerprint TEXT,extension TEXT,FOREIGN KEY(scan_id) REFERENCES scans(id) ON DELETE CASCADE);
           CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(scan_id,parent_id); CREATE INDEX IF NOT EXISTS nodes_subtree ON nodes(scan_id,path_key); CREATE INDEX IF NOT EXISTS nodes_size ON nodes(scan_id,size DESC,id); CREATE INDEX IF NOT EXISTS nodes_name ON nodes(scan_id,name_display COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY,scan_id TEXT NOT NULL,node_id INTEGER,category TEXT NOT NULL,path_display TEXT NOT NULL,code TEXT,message TEXT NOT NULL);
@@ -476,9 +547,14 @@ impl SnifferService {
             "DELETE FROM pending_directories WHERE scan_id NOT IN (SELECT id FROM scans)",
             [],
         )?;
+        let has_scans: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM scans)", [], |row| row.get(0))?;
+        let db = SnifferDb::new(db_path.clone(), Some(conn));
+        db.close_if_open();
         Ok(Self {
             db_path,
-            db: Mutex::new(conn),
+            db,
+            has_scans: AtomicBool::new(has_scans),
             jobs: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
             actions: Mutex::new(HashMap::new()),
@@ -602,6 +678,7 @@ impl SnifferService {
             refreshed_directory_id: None,
         };
         self.db.lock().map_err(|e| sql_error("scan", e))?.execute("INSERT INTO scans(id,generation_id,root_display,root_native,status,revision,started_at,last_accessed) VALUES(?1,?2,?3,?4,'queued',1,?5,?5)", params![id,generation_id,display(&root),path_bytes(&root),now]).map_err(|e| sql_error("scan",e))?;
+        self.has_scans.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
         self.jobs.lock().map_err(|e| sql_error("scan", e))?.insert(
             id.clone(),
@@ -662,15 +739,25 @@ impl SnifferService {
     }
 
     pub fn mark_writes_stale(&self, roots: &[PathBuf]) {
+        if !self.has_scans.load(Ordering::Acquire) {
+            let db_open = self.db.conn.lock().map(|guard| guard.is_some()).unwrap_or(false);
+            if !db_open {
+                return;
+            }
+        }
         let Ok(_publication) = self.publication.lock() else {
             return;
         };
+        let mut empty_scans = false;
         let affected = (|| -> rusqlite::Result<Vec<String>> {
             let db = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
             let mut statement = db.prepare("SELECT id,root_native FROM scans")?;
             let scans = statement
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
+            if scans.is_empty() {
+                empty_scans = true;
+            }
             let mut affected = Vec::new();
             for (id, native) in scans {
                 let path = bytes_path(&native);
@@ -682,6 +769,12 @@ impl SnifferService {
             Ok(affected)
         })()
         .unwrap_or_default();
+        if empty_scans {
+            self.has_scans.store(false, Ordering::Release);
+            if self.active.lock().ok().is_some_and(|active| active.is_none()) {
+                self.db.close_if_open();
+            }
+        }
         for id in affected {
             self.update_job_quiet(&id, |s| {
                 s.stale = true;
@@ -771,6 +864,15 @@ impl SnifferService {
             jobs.remove(&id);
         }
         Ok(())
+    }
+
+    pub fn release_idle_memory(&self) {
+        if let Ok(mut cache) = self.aggregates.lock() {
+            cache.clear();
+        }
+        if self.active.lock().ok().is_some_and(|active| active.is_none()) {
+            self.db.close_if_open();
+        }
     }
 
     pub fn get(&self, id: Option<&str>) -> Result<Option<ScanSnapshot>, SnifferError> {

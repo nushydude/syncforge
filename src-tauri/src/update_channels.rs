@@ -1,4 +1,6 @@
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -12,12 +14,42 @@ use crate::tray::refresh_tray;
 
 const PREVIEW_UPDATE_ENDPOINT: &str =
     "https://github.com/nushydude/syncforge/releases/download/app-preview-channel/latest.json";
+const UPDATE_CHANNEL_FILENAME: &str = "update-channel.json";
+const BACKGROUND_INITIAL_DELAY: Duration = Duration::from_secs(30);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     Stable,
     Preview,
+}
+
+pub fn load_update_channel(data_dir: &Path) -> UpdateChannel {
+    let path = data_dir.join(UPDATE_CHANNEL_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UpdateChannel>(&raw).ok())
+        .unwrap_or(UpdateChannel::Stable)
+}
+
+fn save_update_channel(data_dir: &Path, channel: UpdateChannel) {
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+    let Ok(payload) = serde_json::to_string(&channel) else {
+        return;
+    };
+    let path = data_dir.join(UPDATE_CHANNEL_FILENAME);
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&path, payload);
+        }
+    } else {
+        let _ = std::fs::write(&path, payload);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,7 +205,33 @@ pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'
         })
         .unwrap_or(false);
     if changed {
+        save_update_channel(&state.data_dir, channel);
         set_tray_update_status(&app, &state, TrayUpdateStatus::Unknown);
+    }
+}
+
+#[tauri::command]
+pub fn get_tray_update_status(state: State<'_, Arc<AppState>>) -> Option<TrayUpdateEvent> {
+    let channel = state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+    let status = state.tray_update_status.lock().map(|g| g.clone()).unwrap_or_default();
+    match status {
+        TrayUpdateStatus::Available { version, channel: available_channel } => {
+            Some(TrayUpdateEvent {
+                status: "available",
+                channel: available_channel,
+                version: Some(version),
+                body: None,
+                error: None,
+            })
+        }
+        TrayUpdateStatus::UpToDate => Some(TrayUpdateEvent {
+            status: "upToDate",
+            channel,
+            version: None,
+            body: None,
+            error: None,
+        }),
+        TrayUpdateStatus::Unknown | TrayUpdateStatus::Checking | TrayUpdateStatus::Error(_) => None,
     }
 }
 
@@ -183,8 +241,20 @@ pub async fn check_update_channel(
     channel: UpdateChannel,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<ChannelUpdateMetadata>, String> {
-    if let Ok(mut current) = state.update_channel.lock() {
-        *current = channel;
+    let changed = state
+        .update_channel
+        .lock()
+        .map(|mut current| {
+            if *current != channel {
+                *current = channel;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if changed {
+        save_update_channel(&state.data_dir, channel);
     }
     let app = webview.app_handle().clone();
     set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
@@ -294,6 +364,44 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
                         .show();
                 }
             }
+        }
+    }));
+}
+
+pub fn start_background_update_checker(app: AppHandle, state: Arc<AppState>) {
+    std::mem::drop(tauri::async_runtime::spawn(async move {
+        let mut last_notified: Option<(UpdateChannel, String)> = None;
+        tokio::time::sleep(BACKGROUND_INITIAL_DELAY).await;
+        loop {
+            if app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL).is_none() {
+                let channel =
+                    state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+                match check_update_for_app(&app, channel).await {
+                    Ok(Some(update)) => {
+                        let version = update.version.clone();
+                        set_tray_update_status(
+                            &app,
+                            &state,
+                            TrayUpdateStatus::Available { version: version.clone(), channel },
+                        );
+                        let key = (channel, version.clone());
+                        if last_notified.as_ref() != Some(&key) {
+                            last_notified = Some(key);
+                            let _ = app
+                                .notification()
+                                .builder()
+                                .title("SyncForge update available")
+                                .body(format!("Version v{version} is ready to install."))
+                                .show();
+                        }
+                    }
+                    Ok(None) => {
+                        set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
+                    }
+                    Err(_) => {}
+                }
+            }
+            tokio::time::sleep(BACKGROUND_CHECK_INTERVAL).await;
         }
     }));
 }
@@ -437,5 +545,18 @@ mod tests {
 
         assert!(error.contains("stable feed: stable unavailable"));
         assert!(error.contains("preview feed: preview unavailable"));
+    }
+
+    #[test]
+    fn update_channel_persists_and_falls_back_on_corrupt_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(super::load_update_channel(dir.path()), super::UpdateChannel::Stable);
+
+        super::save_update_channel(dir.path(), super::UpdateChannel::Preview);
+        assert_eq!(super::load_update_channel(dir.path()), super::UpdateChannel::Preview);
+
+        std::fs::write(dir.path().join(super::UPDATE_CHANNEL_FILENAME), "{bad-json")
+            .expect("write corrupt");
+        assert_eq!(super::load_update_channel(dir.path()), super::UpdateChannel::Stable);
     }
 }

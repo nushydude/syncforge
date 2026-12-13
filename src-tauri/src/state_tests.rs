@@ -427,3 +427,52 @@ fn cancel_flag_stored_in_active_runs() {
         .store(true, Ordering::Relaxed);
     assert!(slot.load(Ordering::Relaxed));
 }
+
+fn sample_prepared_plan(pair_id: &str) -> crate::engine::PreparedPlan {
+    crate::engine::PreparedPlan {
+        plan: crate::models::SyncPlan {
+            pair_id: pair_id.into(),
+            actions: vec![crate::models::SyncAction::CopyLeftToRight { path: "note.txt".into() }],
+            scanned_left: 1,
+            scanned_right: 0,
+            scan_skipped_left: 0,
+            scan_skipped_right: 0,
+            scan_warnings: vec![],
+            requires_attention: false,
+            preview_file_errors: Default::default(),
+        },
+        preconditions: crate::engine::PlanPreconditions { left: vec![], right: vec![] },
+        root_keys: ["left".into(), "right".into()],
+        baseline_generation: None,
+        baseline_revision: None,
+    }
+}
+
+#[test]
+fn preview_plan_store_purge_expired_and_clear_zero_bytes() {
+    let mut store = PreviewPlanStore::new();
+    let fresh_id = store
+        .insert("pair-a".into(), "fp-a".into(), sample_prepared_plan("pair-a"), 1_000)
+        .expect("insert first plan");
+    let newer_id = store
+        .insert("pair-b".into(), "fp-b".into(), sample_prepared_plan("pair-b"), 200_000)
+        .expect("insert second plan");
+    assert_eq!(store.plans.len(), 2);
+    assert!(store.bytes > 0);
+
+    // At 1_000 + PREVIEW_PLAN_TTL_MS, the first plan is expired while the second remains fresh.
+    let expired = store.purge_expired(1_000 + PREVIEW_PLAN_TTL_MS);
+    assert_eq!(expired, 1);
+    assert_eq!(store.plans.len(), 1);
+    assert!(store
+        .get_page(&fresh_id, "pair-a", "fp-a", 0, 10, 1_000 + PREVIEW_PLAN_TTL_MS)
+        .is_err());
+    assert!(store
+        .get_page(&newer_id, "pair-b", "fp-b", 0, 10, 1_000 + PREVIEW_PLAN_TTL_MS)
+        .is_ok());
+
+    let cleared = store.clear();
+    assert_eq!(cleared, 1);
+    assert!(store.plans.is_empty());
+    assert_eq!(store.bytes, 0);
+}

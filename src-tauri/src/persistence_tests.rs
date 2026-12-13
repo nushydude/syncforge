@@ -1241,3 +1241,17 @@ fn last_synced_at_by_pair_uses_latest_completed_run() {
     let last_synced = db.last_synced_at_by_pair().expect("last synced lookup");
     assert_eq!(last_synced.get(&pair.id), Some(&40));
 }
+
+#[test]
+fn release_idle_memory_drains_reader_pool_and_reopens_cleanly() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let manager = DatabaseManager::open(&dir.path().join("syncforge.db")).expect("open manager");
+    assert_eq!(manager.list_pairs().expect("initial list_pairs").len(), 0);
+    assert_eq!(manager.readers.lock().expect("readers lock").len(), 1);
+
+    manager.release_idle_memory();
+    assert_eq!(manager.readers.lock().expect("readers lock").len(), 0);
+
+    assert_eq!(manager.list_pairs().expect("reopened list_pairs").len(), 0);
+    assert_eq!(manager.readers.lock().expect("readers lock").len(), 1);
+}

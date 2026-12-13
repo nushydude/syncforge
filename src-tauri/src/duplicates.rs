@@ -209,11 +209,17 @@ pub struct DuplicateMembersPage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateFile {
-    pub(crate) absolute_path: PathBuf,
     pub(crate) relative_path: String,
-    pub(crate) name: String,
     pub(crate) size: u64,
     pub(crate) fingerprint: Option<String>,
+}
+
+fn candidate_name(relative_path: &str) -> &str {
+    relative_path.rsplit('/').next().unwrap_or(relative_path)
+}
+
+fn candidate_abs_path(root: &Path, relative_path: &str) -> PathBuf {
+    crate::engine::join_relative(root, relative_path)
 }
 
 pub fn mode_to_str(mode: DuplicateMatchMode) -> &'static str {
@@ -393,14 +399,12 @@ fn relative_path(path: &Path, root: &Path) -> Option<String> {
 }
 
 enum CandidateBucket {
-    Single(PathBuf, u64),
+    Single(String, u64),
     Multiple(Vec<CandidateFile>),
 }
 
-fn make_candidate(path: PathBuf, root: &Path, size: u64) -> Option<CandidateFile> {
-    let relative_path = relative_path(&path, root)?;
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned())?;
-    Some(CandidateFile { absolute_path: path, relative_path, name, size, fingerprint: None })
+fn make_candidate(relative_path: String, size: u64) -> CandidateFile {
+    CandidateFile { relative_path, size, fingerprint: None }
 }
 
 fn collect_files(
@@ -414,7 +418,7 @@ fn collect_files(
     let mut skipped_files = 0;
     let mut warnings = Vec::new();
 
-    let walk_threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(4);
+    let walk_threads = std::thread::available_parallelism().map(|n| n.get().min(2)).unwrap_or(2);
     for entry in WalkDir::new(root)
         .follow_links(false)
         .parallelism(jwalk::Parallelism::RayonNewPool(walk_threads))
@@ -462,12 +466,12 @@ fn collect_files(
             continue;
         };
 
-        if path.strip_prefix(root).is_err() {
+        let Some(rel_path) = relative_path(&path, root) else {
             skipped_files += 1;
             warning(&mut warnings, &path, "could not determine relative path");
             continue;
-        }
-        if path.file_name().is_none() {
+        };
+        if path.file_name().is_none() || rel_path.is_empty() {
             skipped_files += 1;
             warning(&mut warnings, &path, "could not determine filename");
             continue;
@@ -476,40 +480,31 @@ fn collect_files(
         scanned_files = scanned_files.saturating_add(1);
         match buckets.entry(key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let progress_file = CandidateFile {
-                    absolute_path: path.clone(),
-                    relative_path: String::new(),
-                    name: String::new(),
-                    size,
-                    fingerprint: None,
-                };
+                let progress_file =
+                    CandidateFile { relative_path: String::new(), size, fingerprint: None };
                 on_file(&progress_file, u64::from(scanned_files));
-                slot.insert(CandidateBucket::Single(path, size));
+                slot.insert(CandidateBucket::Single(rel_path, size));
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let bucket = slot.get_mut();
                 match bucket {
                     CandidateBucket::Single(_, _) => {
                         let old = std::mem::replace(bucket, CandidateBucket::Multiple(Vec::new()));
-                        if let CandidateBucket::Single(first_path, first_size) = old {
-                            if let Some(first) = make_candidate(first_path, root, first_size) {
-                                if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                                    vec.push(first);
-                                }
+                        if let CandidateBucket::Single(first_rel, first_size) = old {
+                            if let CandidateBucket::Multiple(ref mut vec) = bucket {
+                                vec.push(make_candidate(first_rel, first_size));
                             }
                         }
-                        if let Some(second) = make_candidate(path, root, size) {
-                            on_file(&second, u64::from(scanned_files));
-                            if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                                vec.push(second);
-                            }
+                        let second = make_candidate(rel_path, size);
+                        on_file(&second, u64::from(scanned_files));
+                        if let CandidateBucket::Multiple(ref mut vec) = bucket {
+                            vec.push(second);
                         }
                     }
                     CandidateBucket::Multiple(vec) => {
-                        if let Some(candidate) = make_candidate(path, root, size) {
-                            on_file(&candidate, u64::from(scanned_files));
-                            vec.push(candidate);
-                        }
+                        let candidate = make_candidate(rel_path, size);
+                        on_file(&candidate, u64::from(scanned_files));
+                        vec.push(candidate);
                     }
                 }
             }
@@ -543,7 +538,9 @@ impl GroupKey {
 
 fn group_key(file: &CandidateFile, mode: DuplicateMatchMode) -> GroupKey {
     match mode {
-        DuplicateMatchMode::Filename => GroupKey::Name(file.name.to_lowercase()),
+        DuplicateMatchMode::Filename => {
+            GroupKey::Name(candidate_name(&file.relative_path).to_lowercase())
+        }
         DuplicateMatchMode::Size | DuplicateMatchMode::Hash => GroupKey::Size(file.size),
     }
 }
@@ -555,11 +552,17 @@ fn physical_file_identity(fp: &str) -> Option<&str> {
     Some(&fp[..second_idx])
 }
 
-fn deduplicate_hardlinks(candidates: Vec<&CandidateFile>) -> Vec<(&CandidateFile, Option<String>)> {
+fn deduplicate_hardlinks<'a>(
+    root: &Path,
+    candidates: Vec<&'a CandidateFile>,
+) -> Vec<(&'a CandidateFile, Option<String>)> {
     let mut seen_inodes = std::collections::HashSet::new();
     let mut unique = Vec::with_capacity(candidates.len());
     for file in candidates {
-        let fp = file.fingerprint.clone().or_else(|| fingerprint(&file.absolute_path).ok());
+        let fp = file
+            .fingerprint
+            .clone()
+            .or_else(|| fingerprint(&candidate_abs_path(root, &file.relative_path)).ok());
         if let Some(ref value) = fp {
             if let Some(inode) = physical_file_identity(value) {
                 if !seen_inodes.insert(inode.to_string()) {
@@ -573,30 +576,34 @@ fn deduplicate_hardlinks(candidates: Vec<&CandidateFile>) -> Vec<(&CandidateFile
 }
 
 fn to_duplicate_file(
+    root: &Path,
     file: &CandidateFile,
     observed_fingerprint: Option<String>,
     hash: Option<String>,
 ) -> DuplicateFile {
     let fp = observed_fingerprint
         .or_else(|| file.fingerprint.clone())
-        .or_else(|| fingerprint(&file.absolute_path).ok());
+        .or_else(|| fingerprint(&candidate_abs_path(root, &file.relative_path)).ok());
     DuplicateFile {
         id: Some(uuid::Uuid::new_v4().to_string()),
         fingerprint: fp,
         relative_path: file.relative_path.clone(),
-        name: file.name.clone(),
+        name: candidate_name(&file.relative_path).to_string(),
         size: file.size,
         hash,
     }
 }
 
 fn make_group(
+    root: &Path,
     key: String,
     files: Vec<(&CandidateFile, Option<String>)>,
     hash: Option<String>,
 ) -> DuplicateGroup {
-    let files: Vec<DuplicateFile> =
-        files.into_iter().map(|(file, fp)| to_duplicate_file(file, fp, hash.clone())).collect();
+    let files: Vec<DuplicateFile> = files
+        .into_iter()
+        .map(|(file, fp)| to_duplicate_file(root, file, fp, hash.clone()))
+        .collect();
     let potential_savings_bytes = files.iter().skip(1).map(|file| file.size).sum();
 
     DuplicateGroup {
@@ -611,6 +618,7 @@ const HASH_PROGRESS_STRIDE: u64 = 4 * 1024 * 1024;
 const PARTIAL_HASH_THRESHOLD: u64 = 32 * 1024;
 
 fn build_groups(
+    root: &Path,
     files: &[CandidateFile],
     mode: DuplicateMatchMode,
     warnings: &mut Vec<String>,
@@ -633,7 +641,7 @@ fn build_groups(
             continue;
         }
 
-        let unique = deduplicate_hardlinks(bucket);
+        let unique = deduplicate_hardlinks(root, bucket);
         if unique.len() < 2 {
             continue;
         }
@@ -647,11 +655,12 @@ fn build_groups(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    match hashing::hash_file_partial(&file.absolute_path, file.size, || {
+                    let abs_path = candidate_abs_path(root, &file.relative_path);
+                    match hashing::hash_file_partial(&abs_path, file.size, || {
                         !cancel.load(Ordering::Relaxed)
                     }) {
                         Ok(partial) => by_partial.entry(partial).or_default().push((file, fp)),
-                        Err(error) => warning(warnings, &file.absolute_path, error),
+                        Err(error) => warning(warnings, &abs_path, error),
                     }
                 }
                 by_partial.into_values().filter(|v| v.len() >= 2).collect()
@@ -668,36 +677,34 @@ fn build_groups(
                     }
                     let mut file_bytes = 0;
                     let mut last_reported = 0;
-                    match hashing::hash_file_with_progress(
-                        &file.absolute_path,
-                        |processed, total| {
-                            file_bytes = processed;
-                            if processed == 0
-                                || processed.saturating_sub(last_reported) >= HASH_PROGRESS_STRIDE
-                            {
-                                last_reported = processed;
-                                on_hash_progress(file, processed, total, false);
-                            }
-                            !cancel.load(Ordering::Relaxed)
-                        },
-                    ) {
+                    let abs_path = candidate_abs_path(root, &file.relative_path);
+                    match hashing::hash_file_with_progress(&abs_path, |processed, total| {
+                        file_bytes = processed;
+                        if processed == 0
+                            || processed.saturating_sub(last_reported) >= HASH_PROGRESS_STRIDE
+                        {
+                            last_reported = processed;
+                            on_hash_progress(file, processed, total, false);
+                        }
+                        !cancel.load(Ordering::Relaxed)
+                    }) {
                         Ok(hash) => {
                             hashed_files += 1;
                             on_hash_progress(file, file_bytes, file.size, true);
                             by_hash.entry(hash).or_default().push((file, fp));
                         }
-                        Err(error) => warning(warnings, &file.absolute_path, error),
+                        Err(error) => warning(warnings, &abs_path, error),
                     }
                 }
             }
 
             for (hash, hash_files) in by_hash {
                 if hash_files.len() >= 2 {
-                    groups.push(make_group(hash.clone(), hash_files, Some(hash)));
+                    groups.push(make_group(root, hash.clone(), hash_files, Some(hash)));
                 }
             }
         } else {
-            groups.push(make_group(key.into_string(), unique, None));
+            groups.push(make_group(root, key.into_string(), unique, None));
         }
     }
 
@@ -758,7 +765,7 @@ pub(crate) fn find_duplicates_with_progress(
         on_phase(DuplicateScanPhase::Finalizing, Some(u64::from(scanned_files)), None, None);
     }
     let (groups, hashed_files) =
-        build_groups(&files, mode, &mut warnings, cancel, on_hash_progress);
+        build_groups(&root, &files, mode, &mut warnings, cancel, on_hash_progress);
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }

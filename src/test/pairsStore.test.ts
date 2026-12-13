@@ -346,4 +346,43 @@ describe("pairsStore", () => {
       "Left and right folders must be different",
     );
   });
+
+  it("evicts oldest idle previews beyond limit while keeping selected and review-required pairs", async () => {
+    const pairs: FolderPair[] = ["p1", "p2", "p3", "p4", "p5", "p6"].map(
+      (id) => ({
+        ...samplePair,
+        id,
+        name: `Pair ${id}`,
+      }),
+    );
+    vi.mocked(pairsApi.listPairs).mockResolvedValue(pairs);
+    vi.mocked(previewApi.previewPair).mockImplementation((pair) =>
+      Promise.resolve({
+        pairId: pair.id,
+        planId: `plan-${pair.id}`,
+        scannedLeft: 1,
+        scannedRight: 1,
+        actions: [],
+      }),
+    );
+
+    await loadPairs();
+    for (const pair of pairs.slice(0, 5)) {
+      selectPair(pair.id);
+      await previewPairById(pair);
+    }
+
+    // p1 was oldest idle and not selected (p5 is selected), so p1 was evicted.
+    expect(getPairPreview("p1").plan).toBeNull();
+    expect(getPairPreview("p2").plan?.planId).toBe("plan-p2");
+    expect(getPairPreview("p5").plan?.planId).toBe("plan-p5");
+
+    // Re-selecting p2 touches it in LRU order, and selecting p6 keeps p2 while evicting p3.
+    selectPair("p2");
+    selectPair("p6");
+    await previewPairById(pairs[5]);
+    expect(getPairPreview("p2").plan?.planId).toBe("plan-p2");
+    expect(getPairPreview("p3").plan).toBeNull();
+    expect(getPairPreview("p6").plan?.planId).toBe("plan-p6");
+  });
 });

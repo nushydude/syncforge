@@ -55,7 +55,7 @@ const RUN_RETAIN_PER_PAIR: i64 = 200;
 /// Maximum terminal duplicate scans retained in the primary database.
 const DUPLICATE_SCAN_RETAIN_COUNT: i64 = 10;
 /// Maximum persistent read-only SQLite connections pooled by `DatabaseManager`.
-const MAX_READ_POOL: usize = 4;
+const MAX_READ_POOL: usize = 2;
 /// Schema version stored in `PRAGMA user_version` to skip redundant startup DDL.
 const SCHEMA_VERSION: i64 = 1;
 
@@ -130,8 +130,8 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -8000;
-             PRAGMA mmap_size = 33554432;",
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 8388608;",
         )?;
         Ok(conn)
     }
@@ -143,8 +143,8 @@ impl Database {
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -4000;
-             PRAGMA mmap_size = 33554432;",
+             PRAGMA cache_size = -2000;
+             PRAGMA mmap_size = 0;",
         )?;
         Ok(conn)
     }
@@ -1537,12 +1537,22 @@ impl DatabaseManager {
         };
         let db = Database { conn };
         let result = f(&db);
+        let _ = db.conn.execute_batch("PRAGMA shrink_memory;");
         if let Ok(mut pool) = self.readers.lock() {
             if pool.len() < MAX_READ_POOL {
                 pool.push(db.conn);
             }
         }
         result
+    }
+
+    pub fn release_idle_memory(&self) {
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.clear();
+        }
+        if let Ok(db) = self.writer.lock() {
+            let _ = db.conn.execute_batch("PRAGMA shrink_memory;");
+        }
     }
 
     fn write<T, F>(&self, f: F) -> Result<T>
