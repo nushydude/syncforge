@@ -33,6 +33,10 @@ pub struct DiffOptions<'a> {
     /// Called as files are hashed. Without it a long planning pass looks frozen,
     /// because the walk counters have already stopped moving by then.
     pub hash_progress: Option<HashProgress>,
+    /// Maps projected relative path -> actual pre-rename on-disk relative path (left side).
+    pub left_disk_paths: Option<&'a HashMap<String, String>>,
+    /// Maps projected relative path -> actual pre-rename on-disk relative path (right side).
+    pub right_disk_paths: Option<&'a HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for DiffOptions<'_> {
@@ -44,6 +48,8 @@ impl std::fmt::Debug for DiffOptions<'_> {
             .field("content_hash_max_bytes", &self.content_hash_max_bytes)
             .field("cancel", &self.cancel)
             .field("hash_progress", &self.hash_progress.is_some())
+            .field("left_disk_paths", &self.left_disk_paths.map(HashMap::len))
+            .field("right_disk_paths", &self.right_disk_paths.map(HashMap::len))
             .finish()
     }
 }
@@ -57,6 +63,8 @@ impl Default for DiffOptions<'_> {
             content_hash_max_bytes: 50 * 1024 * 1024,
             cancel: None,
             hash_progress: None,
+            left_disk_paths: None,
+            right_disk_paths: None,
         }
     }
 }
@@ -110,13 +118,27 @@ pub fn build_sync_plan(
         hashed_files: std::cell::Cell::new(0),
     };
     let mut actions = Vec::new();
-    let mut evidence = HashMap::new();
+    let mut evidence: HashMap<&str, &(FileEntry, FileEntry)> = HashMap::new();
+    let orig_to_proj_left: HashMap<&str, &str> = diff_options
+        .left_disk_paths
+        .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
+        .unwrap_or_default();
+    let orig_to_proj_right: HashMap<&str, &str> = diff_options
+        .right_disk_paths
+        .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
+        .unwrap_or_default();
     if let Some(baseline) = baseline {
         for entry in &baseline.entries {
             if ctx.options.cancelled() {
                 break;
             }
             evidence.insert(entry.0.relative_path.as_str(), entry);
+            if let Some(&proj) = orig_to_proj_left.get(entry.0.relative_path.as_str()) {
+                evidence.entry(proj).or_insert(entry);
+            }
+            if let Some(&proj) = orig_to_proj_right.get(entry.1.relative_path.as_str()) {
+                evidence.entry(proj).or_insert(entry);
+            }
         }
     }
 
@@ -288,7 +310,7 @@ fn plan_synchronize(
             if left_hash == right_hash {
                 return;
             }
-            if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(path, a, b)) {
+            if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
                 let lc = !matches_baseline(l, EntrySide::Left, old_l, ctx);
                 let rc = !matches_baseline(r, EntrySide::Right, old_r, ctx);
                 match (lc, rc) {
@@ -315,13 +337,12 @@ fn plan_synchronize(
     }
 }
 
-fn trusted_pair(path: &str, left: &FileEntry, right: &FileEntry) -> bool {
+fn trusted_pair(left: &FileEntry, right: &FileEntry) -> bool {
     !left.is_dir
         && !right.is_dir
         && !left.deleted
         && !right.deleted
-        && left.relative_path == path
-        && right.relative_path == path
+        && left.relative_path == right.relative_path
         && left
             .hash
             .as_ref()
@@ -355,7 +376,7 @@ fn plan_one_sided_file(
     conflict_policy: ConflictPolicy,
     ctx: &DiffContext<'_>,
 ) {
-    if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(path, a, b)) {
+    if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
         let (old_present, old_missing, side) = if present_is_left {
             (old_l, old_r, EntrySide::Left)
         } else {
@@ -561,8 +582,27 @@ fn parent_paths(path: &str) -> Vec<String> {
     parents
 }
 
-fn sort_actions(actions: &mut [SyncAction]) {
-    actions.sort_by(|a, b| a.path().cmp(b.path()));
+/// Orders plan actions deterministically, placing case-only renames shallowest-first ahead of all other operations.
+pub fn sort_actions(actions: &mut [SyncAction]) {
+    fn is_rename(action: &SyncAction) -> bool {
+        matches!(action, SyncAction::RenameLeft { .. } | SyncAction::RenameRight { .. })
+    }
+    fn depth(path: &str) -> usize {
+        path.bytes().filter(|&b| b == b'/').count() + 1
+    }
+    actions.sort_by(|a, b| {
+        let a_ren = is_rename(a);
+        let b_ren = is_rename(b);
+        match (a_ren, b_ren) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => depth(a.path())
+                .cmp(&depth(b.path()))
+                .then_with(|| a.path().cmp(b.path()))
+                .then_with(|| a.kind().cmp(b.kind())),
+            (false, false) => a.path().cmp(b.path()),
+        }
+    });
 }
 
 struct ThreeWayMerge<'a> {
@@ -699,7 +739,14 @@ fn hash_entry(
     if let Some(report) = ctx.options.hash_progress.as_ref() {
         report(hashed, &entry.relative_path);
     }
-    let path = join_relative(root, &entry.relative_path);
+    let disk_rel = match side {
+        EntrySide::Left => ctx.options.left_disk_paths.and_then(|m| m.get(&entry.relative_path)),
+        EntrySide::Right => ctx.options.right_disk_paths.and_then(|m| m.get(&entry.relative_path)),
+        EntrySide::Snapshot => None,
+    }
+    .map(String::as_str)
+    .unwrap_or(&entry.relative_path);
+    let path = join_relative(root, disk_rel);
     let result = hashing::hash_file_with_progress(&path, |_, _| !ctx.options.cancelled())
         .map_err(|error| format!("{}: content hash failed: {error}", entry.relative_path));
     if let Err(error) = &result {

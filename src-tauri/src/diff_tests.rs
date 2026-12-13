@@ -90,6 +90,8 @@ fn paths(plan: &SyncPlan) -> Vec<&str> {
             | SyncAction::DeleteLeft { path }
             | SyncAction::CreateDirRight { path }
             | SyncAction::CreateDirLeft { path }
+            | SyncAction::RenameLeft { path, .. }
+            | SyncAction::RenameRight { path, .. }
             | SyncAction::Conflict { path, .. }
             | SyncAction::Skip { path, .. } => path.as_str(),
         })
@@ -605,11 +607,10 @@ fn same_sec_different_content_detected_with_hash_compare() {
         ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root.clone()),
-            cancel: None,
-            hash_progress: None,
             right_root: Some(right_root.clone()),
             content_hash_compare: false,
             content_hash_max_bytes: 50 * 1024 * 1024,
+            ..DiffOptions::default()
         },
     );
     assert!(without_hash.actions.is_empty());
@@ -624,11 +625,10 @@ fn same_sec_different_content_detected_with_hash_compare() {
         ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
-            cancel: None,
-            hash_progress: None,
             right_root: Some(right_root),
             content_hash_compare: true,
             content_hash_max_bytes: 50 * 1024 * 1024,
+            ..DiffOptions::default()
         },
     );
     assert!(has_copy_ltr(&with_hash, "doc.txt"));

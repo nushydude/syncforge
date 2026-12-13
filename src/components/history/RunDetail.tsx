@@ -25,6 +25,8 @@ const actionLabels: Record<RunActionFilter, string> = {
   copyRightToLeft: "Copy right to left",
   createDirLeft: "Create folder on left",
   createDirRight: "Create folder on right",
+  renameLeft: "Rename on left",
+  renameRight: "Rename on right",
   conflict: "Conflict",
   skip: "Skip",
 };

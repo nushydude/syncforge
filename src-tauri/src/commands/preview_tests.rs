@@ -403,6 +403,7 @@ fn selection_does_not_impose_read_budgets() {
         &mut entries,
         dir.path(),
         &actions,
+        &[],
         &mut count,
         &AtomicBool::new(false),
         None,

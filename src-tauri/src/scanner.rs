@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
@@ -5,7 +6,8 @@ use std::time::UNIX_EPOCH;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 
-use crate::models::{FileEntry, Filters, SyncMode};
+use crate::models::{ConflictPolicy, FileEntry, Filters, SyncAction, SyncBaseline, SyncMode};
+use crate::path_normalization;
 
 /// Maximum path-level warnings returned from a single scan side.
 pub const MAX_SCAN_WARNINGS: usize = 50;
@@ -86,68 +88,643 @@ pub fn assert_destructive_scan_allowed(
     ))
 }
 
-/// A spelling absent from a scan must also be absent on the opposite volume.
-/// This asks the destination filesystem about its own case rules, including
-/// per-directory case sensitivity, without rewriting names or snapshot keys.
+/// Side whose on-disk casing should be renamed to match the opposite side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseRenameSide {
+    Left,
+    Right,
+}
+
+/// Planned case-only rename that aligns one side's on-disk spelling with the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseRename {
+    pub side: CaseRenameSide,
+    /// Projected path just before this rename executes (after any ancestor renames).
+    pub from: String,
+    /// Projected path after this rename executes.
+    pub to: String,
+    /// Original scanned relative path on disk prior to any ancestor renames.
+    pub original_from: String,
+    pub is_dir: bool,
+}
+
+/// Result of reconciling case-only aliases and validating unscanned name collisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledMapping {
+    pub renames: Vec<CaseRename>,
+    pub left_entries: Vec<FileEntry>,
+    pub right_entries: Vec<FileEntry>,
+    /// Maps projected relative path -> original scanned relative path on disk.
+    pub left_disk_paths: HashMap<String, String>,
+    /// Maps projected relative path -> original scanned relative path on disk.
+    pub right_disk_paths: HashMap<String, String>,
+}
+
+/// Projects `path` through an ordered list of shallowest-first `(from, to)` renames.
+pub fn apply_renames_to_path(path: &str, renames: &[(String, String)]) -> String {
+    let mut current = path.to_string();
+    for (from, to) in renames {
+        if current == *from {
+            current = to.clone();
+        } else if current.len() > from.len()
+            && current.starts_with(from.as_str())
+            && current.as_bytes()[from.len()] == b'/'
+        {
+            current = format!("{to}/{}", &current[from.len() + 1..]);
+        }
+    }
+    current
+}
+
+/// Maps a projected `path` back to its pre-rename spelling (deepest-to-shallowest).
+pub fn invert_renames_on_path(path: &str, renames: &[(String, String)]) -> String {
+    let mut current = path.to_string();
+    for (from, to) in renames.iter().rev() {
+        if current == *to {
+            current = from.clone();
+        } else if current.len() > to.len()
+            && current.starts_with(to.as_str())
+            && current.as_bytes()[to.len()] == b'/'
+        {
+            current = format!("{from}/{}", &current[to.len() + 1..]);
+        }
+    }
+    current
+}
+
+/// Extracts ordered `(from, path)` rename pairs for the requested side from a sync plan.
+pub fn rename_pairs_for_side(actions: &[SyncAction], left_side: bool) -> Vec<(String, String)> {
+    actions
+        .iter()
+        .filter_map(|action| match (left_side, action) {
+            (true, SyncAction::RenameLeft { from, path })
+            | (false, SyncAction::RenameRight { from, path }) => Some((from.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn path_depth(path: &str) -> usize {
+    path.bytes().filter(|&b| b == b'/').count() + 1
+}
+
+fn join_relative(base: &Path, relative: &str) -> std::path::PathBuf {
+    base.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
 #[cfg(test)]
 pub fn validate_name_mapping(
     left_root: &Path,
     right_root: &Path,
     left: &[FileEntry],
     right: &[FileEntry],
-) -> Result<(), String> {
-    validate_name_mapping_cancellable(left_root, right_root, left, right, &NEVER_CANCEL)
+) -> Result<ReconciledMapping, String> {
+    reconcile_name_mapping_cancellable(
+        left_root,
+        right_root,
+        left,
+        right,
+        SyncMode::Echo,
+        ConflictPolicy::Left,
+        &Filters::default(),
+        None,
+        &NEVER_CANCEL,
+    )
 }
 
-pub fn validate_name_mapping_cancellable(
+/// Reconciles case-only path mismatches between `left` and `right` and verifies
+/// that no scanned entry maps to an existing unscanned or linked entry on the opposite volume.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_name_mapping_cancellable(
     left_root: &Path,
     right_root: &Path,
     left: &[FileEntry],
     right: &[FileEntry],
+    mode: SyncMode,
+    conflict_policy: ConflictPolicy,
+    filters: &Filters,
+    baseline: Option<&SyncBaseline>,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<ReconciledMapping, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("scan cancelled".into());
     }
     #[cfg(windows)]
     {
-        validate_prospective_windows_names(left, right_root, cancel)?;
-        validate_prospective_windows_names(right, left_root, cancel)?;
+        validate_prospective_windows_names(left, right_root, "left", "right", cancel)?;
+        validate_prospective_windows_names(right, left_root, "right", "left", cancel)?;
     }
-    for (entries, other, other_root) in [(left, right, right_root), (right, left, left_root)] {
-        for entry in entries {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("scan cancelled".into());
+
+    let candidates = collect_case_mismatch_candidates(left, right, cancel)?;
+
+    let (baseline_left, baseline_right): (HashSet<&str>, HashSet<&str>) = match baseline {
+        Some(b) => b
+            .entries
+            .iter()
+            .map(|(bl, br)| (bl.relative_path.as_str(), br.relative_path.as_str()))
+            .unzip(),
+        None => (HashSet::new(), HashSet::new()),
+    };
+    let filters_active = !filters.include.is_empty() || !filters.exclude.is_empty();
+
+    let mut renames = Vec::new();
+    let mut left_renames: Vec<(String, String)> = Vec::new();
+    let mut right_renames: Vec<(String, String)> = Vec::new();
+
+    for (l_idx, r_idx) in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        let l = &left[l_idx];
+        let r = &right[r_idx];
+        let l_proj = apply_renames_to_path(&l.relative_path, &left_renames);
+        let r_proj = apply_renames_to_path(&r.relative_path, &right_renames);
+
+        if l_proj == r_proj {
+            if l.is_dir != r.is_dir {
+                return Err(format_type_collision_error(l, r));
             }
-            if other
-                .binary_search_by(|candidate| candidate.relative_path.cmp(&entry.relative_path))
-                .is_ok()
-            {
-                continue;
+            continue;
+        }
+
+        let l_disk = join_relative(left_root, &l.relative_path);
+        let r_disk = join_relative(right_root, &r.relative_path);
+        let l_on_right = join_relative(right_root, &l.relative_path);
+        let r_on_left = join_relative(left_root, &r.relative_path);
+
+        if is_symlink_at(&l_disk, &l.relative_path)?
+            && path_exists_or_symlink(&l_on_right, &l.relative_path)?
+        {
+            return Err(format!(
+                "Cannot plan sync: left '{}' maps to an existing link on right. Remove or rename the link and try again.",
+                l.relative_path
+            ));
+        }
+        if is_symlink_at(&r_disk, &r.relative_path)?
+            && path_exists_or_symlink(&r_on_left, &r.relative_path)?
+        {
+            return Err(format!(
+                "Cannot plan sync: right '{}' maps to an existing link on left. Remove or rename the link and try again.",
+                r.relative_path
+            ));
+        }
+        if is_symlink_at(&l_on_right, &l.relative_path)? {
+            return Err(format!(
+                "Cannot plan sync: left '{}' maps to an existing link on right. Remove or rename the link and try again.",
+                l.relative_path
+            ));
+        }
+        if is_symlink_at(&r_on_left, &r.relative_path)? {
+            return Err(format!(
+                "Cannot plan sync: right '{}' maps to an existing link on left. Remove or rename the link and try again.",
+                r.relative_path
+            ));
+        }
+
+        let right_aliases =
+            path_normalization::same_file_identity(&r_disk, &l_on_right).map_err(|e| {
+                format!("Cannot plan sync: cannot safely check name '{}': {e}", l.relative_path)
+            })?;
+        let left_aliases =
+            path_normalization::same_file_identity(&l_disk, &r_on_left).map_err(|e| {
+                format!("Cannot plan sync: cannot safely check name '{}': {e}", r.relative_path)
+            })?;
+
+        if !left_aliases && !right_aliases {
+            continue;
+        }
+
+        if l.is_dir != r.is_dir {
+            return Err(format_type_collision_error(l, r));
+        }
+
+        let l_parent = l_proj.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let r_parent = r_proj.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if l_parent != r_parent {
+            let (lp, rp) = first_differing_component(l_parent, r_parent);
+            let filter_hint =
+                if filters_active { " while filters exclude the parent folder" } else { "" };
+            return Err(format!(
+                "Cannot plan sync: left '{}' and right '{}' differ in folder casing ('{lp}' vs '{rp}'){filter_hint}. Rename one folder so the casing matches.",
+                l.relative_path, r.relative_path
+            ));
+        }
+
+        let side_to_rename =
+            choose_rename_side(mode, conflict_policy, l, r, &baseline_left, &baseline_right);
+
+        let (
+            losing_root,
+            losing_side_label,
+            winning_side_label,
+            from_proj,
+            to_proj,
+            original_from,
+            losing_renames,
+        ) = match side_to_rename {
+            CaseRenameSide::Right => (
+                right_root,
+                "right",
+                "left",
+                r_proj,
+                l_proj,
+                r.relative_path.clone(),
+                &mut right_renames,
+            ),
+            CaseRenameSide::Left => (
+                left_root,
+                "left",
+                "right",
+                l_proj,
+                r_proj,
+                l.relative_path.clone(),
+                &mut left_renames,
+            ),
+        };
+
+        let disk_target = invert_renames_on_path(&to_proj, losing_renames);
+        let disk_source_path = join_relative(losing_root, &original_from);
+        let disk_target_path = join_relative(losing_root, &disk_target);
+        match std::fs::symlink_metadata(&disk_target_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Cannot plan sync: {winning_side_label} '{to_proj}' maps to an existing link on {losing_side_label}. Remove or rename the link and try again."
+                ));
             }
-            let path =
-                other_root.join(entry.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            Ok(_) => {
+                let same =
+                    path_normalization::same_file_identity(&disk_source_path, &disk_target_path)
+                        .map_err(|e| {
+                            format!("Cannot plan sync: cannot safely check name '{to_proj}': {e}")
+                        })?;
+                if !same {
+                    let detail =
+                        path_normalization::actual_disk_relative_path(losing_root, &disk_target)
+                            .unwrap_or(disk_target);
+                    return Err(format!(
+                        "Cannot plan sync: {winning_side_label} '{to_proj}' maps to an existing unscanned {losing_side_label} entry '{detail}'. Review your filters or rename one side."
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot plan sync: cannot safely check name '{to_proj}': {err}"
+                ));
+            }
+        }
+
+        renames.push(CaseRename {
+            side: side_to_rename,
+            from: from_proj.clone(),
+            to: to_proj.clone(),
+            original_from,
+            is_dir: l.is_dir,
+        });
+        losing_renames.push((from_proj, to_proj));
+    }
+
+    let (left_entries, left_disk_paths) = project_entries(left, &left_renames);
+    let (right_entries, right_disk_paths) = project_entries(right, &right_renames);
+
+    verify_no_unscanned_collisions(
+        "left",
+        "right",
+        &left_entries,
+        &right_entries,
+        right_root,
+        &right_renames,
+        cancel,
+    )?;
+    verify_no_unscanned_collisions(
+        "right",
+        "left",
+        &right_entries,
+        &left_entries,
+        left_root,
+        &left_renames,
+        cancel,
+    )?;
+
+    Ok(ReconciledMapping {
+        renames,
+        left_entries,
+        right_entries,
+        left_disk_paths,
+        right_disk_paths,
+    })
+}
+
+fn format_type_collision_error(left: &FileEntry, right: &FileEntry) -> String {
+    let l_kind = if left.is_dir { "folder" } else { "file" };
+    let r_kind = if right.is_dir { "folder" } else { "file" };
+    format!(
+        "Cannot plan sync: left {l_kind} '{}' collides with right {r_kind} '{}' on a case-insensitive filesystem. Rename or remove one entry and try again.",
+        left.relative_path, right.relative_path
+    )
+}
+
+fn first_differing_component<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    a.split('/').zip(b.split('/')).find(|(pa, pb)| pa != pb).unwrap_or((a, b))
+}
+
+fn is_symlink_at(path: &Path, display_rel: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => {
+            Err(format!("Cannot plan sync: cannot safely check name '{display_rel}': {err}"))
+        }
+    }
+}
+
+fn path_exists_or_symlink(path: &Path, display_rel: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => {
+            Err(format!("Cannot plan sync: cannot safely check name '{display_rel}': {err}"))
+        }
+    }
+}
+
+fn choose_rename_side(
+    mode: SyncMode,
+    conflict_policy: ConflictPolicy,
+    left: &FileEntry,
+    right: &FileEntry,
+    baseline_left: &HashSet<&str>,
+    baseline_right: &HashSet<&str>,
+) -> CaseRenameSide {
+    match mode {
+        SyncMode::Echo | SyncMode::Contribute => CaseRenameSide::Right,
+        SyncMode::Synchronize => {
+            let in_base_l = baseline_left.contains(left.relative_path.as_str());
+            let in_base_r = baseline_right.contains(right.relative_path.as_str());
+            match (in_base_l, in_base_r) {
+                (true, false) => CaseRenameSide::Left,
+                (false, true) => CaseRenameSide::Right,
+                _ => match conflict_policy {
+                    ConflictPolicy::Right => CaseRenameSide::Left,
+                    ConflictPolicy::NewerWins => {
+                        if (right.modified_secs, right.modified_nanos)
+                            > (left.modified_secs, left.modified_nanos)
+                        {
+                            CaseRenameSide::Left
+                        } else {
+                            CaseRenameSide::Right
+                        }
+                    }
+                    ConflictPolicy::Left | ConflictPolicy::Ask | ConflictPolicy::KeepBoth => {
+                        CaseRenameSide::Right
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn project_entries(
+    entries: &[FileEntry],
+    renames: &[(String, String)],
+) -> (Vec<FileEntry>, HashMap<String, String>) {
+    if renames.is_empty() {
+        return (entries.to_vec(), HashMap::new());
+    }
+    let mut projected = Vec::with_capacity(entries.len());
+    let mut disk_paths = HashMap::new();
+    for entry in entries {
+        let mut cloned = entry.clone();
+        let next = apply_renames_to_path(&entry.relative_path, renames);
+        if next != entry.relative_path {
+            disk_paths.insert(next.clone(), entry.relative_path.clone());
+            cloned.relative_path = next;
+        }
+        projected.push(cloned);
+    }
+    projected.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    (projected, disk_paths)
+}
+
+fn verify_no_unscanned_collisions(
+    side_label: &str,
+    other_label: &str,
+    entries: &[FileEntry],
+    other_entries: &[FileEntry],
+    other_root: &Path,
+    other_renames: &[(String, String)],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        if other_entries
+            .binary_search_by(|candidate| candidate.relative_path.cmp(&entry.relative_path))
+            .is_ok()
+        {
+            continue;
+        }
+        let inverted = invert_renames_on_path(&entry.relative_path, other_renames);
+        let probes: [&str; 2] = if inverted != entry.relative_path {
+            [&inverted, &entry.relative_path]
+        } else {
+            [&entry.relative_path, &entry.relative_path]
+        };
+        let count = if inverted != entry.relative_path { 2 } else { 1 };
+        for probe in &probes[..count] {
+            let path = join_relative(other_root, probe);
             match std::fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-                Ok(_) => return Err(format!("Cannot plan sync: '{}' maps to an existing unscanned or differently spelled entry. Review the names and filters.", entry.relative_path)),
-                Err(error) => return Err(format!("Cannot plan sync: cannot safely check name '{}': {error}", entry.relative_path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Cannot plan sync: {side_label} '{}' maps to an existing unscanned link on {other_label}. Remove or rename the link and try again.",
+                        entry.relative_path
+                    ));
+                }
+                Ok(_) => {
+                    if let Some(actual) =
+                        path_normalization::actual_disk_relative_path(other_root, probe)
+                    {
+                        if actual != entry.relative_path {
+                            return Err(format!(
+                                "Cannot plan sync: {side_label} '{}' maps to an existing unscanned {other_label} entry '{actual}'. Review your filters or rename one side.",
+                                entry.relative_path
+                            ));
+                        }
+                    }
+                    return Err(format!(
+                        "Cannot plan sync: {side_label} '{}' maps to an existing unscanned entry on {other_label}. Review your filters or rename one side.",
+                        entry.relative_path
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot plan sync: cannot safely check name '{}': {error}",
+                        entry.relative_path
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
-// Windows ordinal comparison reflects the platform's case mapping. A pair of
-// distinct incoming spellings may collide even while both targets are absent.
-// Until destination directory semantics are known, reject that ambiguity.
-#[cfg(windows)]
-fn validate_prospective_windows_names(
-    entries: &[FileEntry],
-    target_root: &Path,
+fn collect_case_mismatch_candidates(
+    left: &[FileEntry],
+    right: &[FileEntry],
     cancel: &AtomicBool,
-) -> Result<(), String> {
-    use std::cmp::Ordering;
+) -> Result<Vec<(usize, usize)>, String> {
+    if left.is_empty() || right.is_empty() {
+        return Ok(Vec::new());
+    }
+    let left_folded = build_case_folded_order(left)?;
+    let right_folded = build_case_folded_order(right)?;
+
+    let mut candidates = Vec::new();
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    while li < left_folded.len() && ri < right_folded.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        let l_head = &left_folded[li];
+        let r_head = &right_folded[ri];
+
+        let mut l_end = li + 1;
+        while l_end < left_folded.len()
+            && compare_case_folded_slices(l_head, &left_folded[l_end])? == std::cmp::Ordering::Equal
+        {
+            l_end += 1;
+        }
+        let mut r_end = ri + 1;
+        while r_end < right_folded.len()
+            && compare_case_folded_slices(r_head, &right_folded[r_end])?
+                == std::cmp::Ordering::Equal
+        {
+            r_end += 1;
+        }
+
+        match compare_case_folded_slices(l_head, r_head)? {
+            std::cmp::Ordering::Less => li = l_end,
+            std::cmp::Ordering::Greater => ri = r_end,
+            std::cmp::Ordering::Equal => {
+                let l_group = &left_folded[li..l_end];
+                let r_group = &right_folded[ri..r_end];
+                if l_group.len() == 1 && r_group.len() == 1 {
+                    let l_idx = l_group[0].index;
+                    let r_idx = r_group[0].index;
+                    if left[l_idx].relative_path != right[r_idx].relative_path {
+                        candidates.push((l_idx, r_idx));
+                    }
+                } else {
+                    for l_item in l_group {
+                        let l_path = &left[l_item.index].relative_path;
+                        let exact_on_right = r_group
+                            .iter()
+                            .any(|r_item| right[r_item.index].relative_path == *l_path);
+                        if exact_on_right {
+                            continue;
+                        }
+                        for r_item in r_group {
+                            let r_path = &right[r_item.index].relative_path;
+                            let exact_on_left = l_group
+                                .iter()
+                                .any(|other| left[other.index].relative_path == *r_path);
+                            if !exact_on_left {
+                                candidates.push((l_item.index, r_item.index));
+                            }
+                        }
+                    }
+                }
+                li = l_end;
+                ri = r_end;
+            }
+        }
+    }
+
+    candidates.sort_by(|(la, _), (lb, _)| {
+        let pa = &left[*la].relative_path;
+        let pb = &left[*lb].relative_path;
+        path_depth(pa).cmp(&path_depth(pb)).then_with(|| pa.cmp(pb))
+    });
+    Ok(candidates)
+}
+
+#[cfg(windows)]
+struct CaseFoldedEntry<'a> {
+    index: usize,
+    raw: &'a str,
+    wide: Vec<u16>,
+}
+
+#[cfg(not(windows))]
+struct CaseFoldedEntry<'a> {
+    index: usize,
+    raw: &'a str,
+    lower: String,
+}
+
+#[cfg(windows)]
+fn build_case_folded_order(entries: &[FileEntry]) -> Result<Vec<CaseFoldedEntry<'_>>, String> {
     use std::os::windows::ffi::OsStrExt;
+    let mut items: Vec<CaseFoldedEntry<'_>> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| CaseFoldedEntry {
+            index,
+            raw: entry.relative_path.as_str(),
+            wide: std::ffi::OsStr::new(&entry.relative_path).encode_wide().collect(),
+        })
+        .collect();
+    let mut failed = false;
+    items.sort_by(|a, b| match compare_windows_ordinal(&a.wide, &b.wide) {
+        Ok(std::cmp::Ordering::Equal) => a.raw.cmp(b.raw),
+        Ok(ord) => ord,
+        Err(_) => {
+            failed = true;
+            std::cmp::Ordering::Equal
+        }
+    });
+    if failed {
+        return Err("Cannot safely compare file names on this Windows filesystem".into());
+    }
+    Ok(items)
+}
+
+#[cfg(not(windows))]
+fn build_case_folded_order(entries: &[FileEntry]) -> Result<Vec<CaseFoldedEntry<'_>>, String> {
+    let mut items: Vec<CaseFoldedEntry<'_>> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| CaseFoldedEntry {
+            index,
+            raw: entry.relative_path.as_str(),
+            lower: entry.relative_path.to_lowercase(),
+        })
+        .collect();
+    items.sort_by(|a, b| a.lower.cmp(&b.lower).then_with(|| a.raw.cmp(b.raw)));
+    Ok(items)
+}
+
+#[cfg(windows)]
+fn compare_case_folded_slices(
+    a: &CaseFoldedEntry<'_>,
+    b: &CaseFoldedEntry<'_>,
+) -> Result<std::cmp::Ordering, String> {
+    compare_windows_ordinal(&a.wide, &b.wide)
+}
+
+#[cfg(not(windows))]
+fn compare_case_folded_slices(
+    a: &CaseFoldedEntry<'_>,
+    b: &CaseFoldedEntry<'_>,
+) -> Result<std::cmp::Ordering, String> {
+    Ok(a.lower.cmp(&b.lower))
+}
+
+#[cfg(windows)]
+fn compare_windows_ordinal(a: &[u16], b: &[u16]) -> Result<std::cmp::Ordering, String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn CompareStringOrdinal(
@@ -158,55 +735,52 @@ fn validate_prospective_windows_names(
             ignore_case: i32,
         ) -> i32;
     }
+    let a_len =
+        i32::try_from(a.len()).map_err(|_| "Cannot safely compare a long file name".to_string())?;
+    let b_len =
+        i32::try_from(b.len()).map_err(|_| "Cannot safely compare a long file name".to_string())?;
+    match unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) } {
+        1 => Ok(std::cmp::Ordering::Less),
+        2 => Ok(std::cmp::Ordering::Equal),
+        3 => Ok(std::cmp::Ordering::Greater),
+        _ => Err("Cannot safely compare file names on this Windows filesystem".into()),
+    }
+}
+
+// Windows ordinal comparison reflects the platform's case mapping. A pair of
+// distinct incoming spellings may collide even while both targets are absent.
+// Until destination directory semantics are known, reject that ambiguity.
+#[cfg(windows)]
+fn validate_prospective_windows_names(
+    entries: &[FileEntry],
+    target_root: &Path,
+    side_label: &str,
+    other_label: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     if entries.len() < 2 {
         return Ok(());
     }
-    let mut wide_buf: Vec<u16> = Vec::new();
-    let mut names: Vec<(&str, usize, usize)> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let start = wide_buf.len();
-        wide_buf.extend(std::ffi::OsStr::new(&entry.relative_path).encode_wide());
-        names.push((entry.relative_path.as_str(), start, wide_buf.len()));
-    }
-    let compare = |a: &[u16], b: &[u16]| -> Result<Ordering, String> {
-        let a_len = i32::try_from(a.len())
-            .map_err(|_| "Cannot safely compare a long file name".to_string())?;
-        let b_len = i32::try_from(b.len())
-            .map_err(|_| "Cannot safely compare a long file name".to_string())?;
-        match unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) } {
-            1 => Ok(Ordering::Less),
-            2 => Ok(Ordering::Equal),
-            3 => Ok(Ordering::Greater),
-            _ => Err("Cannot safely compare file names on this Windows filesystem".into()),
-        }
-    };
-    let mut comparison_failed = false;
-    names.sort_by(|a, b| {
-        compare(&wide_buf[a.1..a.2], &wide_buf[b.1..b.2]).unwrap_or_else(|_| {
-            comparison_failed = true;
-            Ordering::Equal
-        })
-    });
-    if comparison_failed {
-        return Err("Cannot safely compare file names on this Windows filesystem".into());
-    }
+    let names = build_case_folded_order(entries)?;
     for pair in names.windows(2) {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        if pair[0].0 != pair[1].0
-            && compare(&wide_buf[pair[0].1..pair[0].2], &wide_buf[pair[1].1..pair[1].2])?
-                == Ordering::Equal
+        if pair[0].raw != pair[1].raw
+            && compare_windows_ordinal(&pair[0].wide, &pair[1].wide)? == std::cmp::Ordering::Equal
         {
             let mut parent = target_root.to_path_buf();
-            for (a, b) in pair[0].0.split('/').zip(pair[1].0.split('/')) {
+            for (a, b) in pair[0].raw.split('/').zip(pair[1].raw.split('/')) {
                 if a != b {
                     break;
                 }
                 parent.push(a);
             }
             if !windows_directory_case_sensitive(&parent)? {
-                return Err(format!("Cannot plan sync: names '{}' and '{}' may map to the same destination. Review the names.", pair[0].0, pair[1].0));
+                return Err(format!(
+                    "Cannot plan sync: {side_label} contains both '{}' and '{}', which map to the same destination on {other_label}. Rename one of them.",
+                    pair[0].raw, pair[1].raw
+                ));
             }
         }
     }
@@ -571,13 +1145,22 @@ mod tests {
             validate_prospective_windows_names(
                 &[entry.clone(), other.clone()],
                 root.path(),
+                "left",
+                "right",
                 &NEVER_CANCEL
             )
             .is_ok(),
             sensitive
         );
         assert_eq!(
-            validate_prospective_windows_names(&[other, entry], root.path(), &NEVER_CANCEL).is_ok(),
+            validate_prospective_windows_names(
+                &[other, entry],
+                root.path(),
+                "left",
+                "right",
+                &NEVER_CANCEL
+            )
+            .is_ok(),
             sensitive
         );
     }
@@ -610,11 +1193,20 @@ mod tests {
         std::fs::write(right.join("name"), b"b").unwrap();
         let l = scan_directory(&left, &Filters::default()).unwrap();
         let r = scan_directory(&right, &Filters::default()).unwrap();
-        let result = validate_name_mapping(&left, &right, &l.entries, &r.entries);
+        let reconciled = validate_name_mapping(&left, &right, &l.entries, &r.entries).unwrap();
         if right.join("Name").exists() {
-            assert!(result.is_err());
+            assert_eq!(
+                reconciled.renames,
+                vec![CaseRename {
+                    side: CaseRenameSide::Right,
+                    from: "name".into(),
+                    to: "Name".into(),
+                    original_from: "name".into(),
+                    is_dir: false,
+                }]
+            );
         } else {
-            assert!(result.is_ok());
+            assert!(reconciled.renames.is_empty());
         }
     }
 
@@ -750,5 +1342,181 @@ mod tests {
         assert!(!names.contains(&copy_tmp.as_str()));
         assert!(!names.contains(&export_tmp.as_str()));
         assert!(names.contains(&"normal.txt"));
+    }
+
+    #[test]
+    fn reconcile_folder_case_mismatch_emits_single_folder_rename_and_projects_children() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(left.join("done")).unwrap();
+        fs::create_dir_all(right.join("Done")).unwrap();
+        fs::write(left.join("done/a.txt"), b"same").unwrap();
+        fs::write(left.join("done/b.txt"), b"same2").unwrap();
+        fs::write(right.join("Done/a.txt"), b"same").unwrap();
+        fs::write(right.join("Done/b.txt"), b"same2").unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let r = scan_directory(&right, &Filters::default()).unwrap();
+        let reconciled = reconcile_name_mapping_cancellable(
+            &left,
+            &right,
+            &l.entries,
+            &r.entries,
+            SyncMode::Echo,
+            ConflictPolicy::Left,
+            &Filters::default(),
+            None,
+            &NEVER_CANCEL,
+        )
+        .unwrap();
+
+        if right.join("done").exists() {
+            assert_eq!(
+                reconciled.renames,
+                vec![CaseRename {
+                    side: CaseRenameSide::Right,
+                    from: "Done".into(),
+                    to: "done".into(),
+                    original_from: "Done".into(),
+                    is_dir: true,
+                }]
+            );
+            assert_eq!(
+                reconciled.right_disk_paths.get("done/a.txt").map(String::as_str),
+                Some("Done/a.txt")
+            );
+            assert!(reconciled.right_entries.iter().any(|e| e.relative_path == "done/b.txt"));
+        } else {
+            assert!(reconciled.renames.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconcile_nested_multilevel_case_mismatch_orders_shallowest_first() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(left.join("A/B")).unwrap();
+        fs::create_dir_all(right.join("a/b")).unwrap();
+        fs::write(left.join("A/B/file.txt"), b"hello").unwrap();
+        fs::write(right.join("a/b/File.txt"), b"hello").unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let r = scan_directory(&right, &Filters::default()).unwrap();
+        let reconciled = reconcile_name_mapping_cancellable(
+            &left,
+            &right,
+            &l.entries,
+            &r.entries,
+            SyncMode::Echo,
+            ConflictPolicy::Left,
+            &Filters::default(),
+            None,
+            &NEVER_CANCEL,
+        )
+        .unwrap();
+
+        if right.join("A").exists() {
+            assert_eq!(
+                reconciled.renames,
+                vec![
+                    CaseRename {
+                        side: CaseRenameSide::Right,
+                        from: "a".into(),
+                        to: "A".into(),
+                        original_from: "a".into(),
+                        is_dir: true,
+                    },
+                    CaseRename {
+                        side: CaseRenameSide::Right,
+                        from: "A/b".into(),
+                        to: "A/B".into(),
+                        original_from: "a/b".into(),
+                        is_dir: true,
+                    },
+                    CaseRename {
+                        side: CaseRenameSide::Right,
+                        from: "A/B/File.txt".into(),
+                        to: "A/B/file.txt".into(),
+                        original_from: "a/b/File.txt".into(),
+                        is_dir: false,
+                    },
+                ]
+            );
+            assert_eq!(
+                reconciled.right_disk_paths.get("A/B/file.txt").map(String::as_str),
+                Some("a/b/File.txt")
+            );
+        } else {
+            assert!(reconciled.renames.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconcile_file_vs_folder_case_collision_returns_clear_error() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(right.join("Done")).unwrap();
+        fs::write(left.join("done"), b"file").unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let r = scan_directory(&right, &Filters::default()).unwrap();
+        let res = reconcile_name_mapping_cancellable(
+            &left,
+            &right,
+            &l.entries,
+            &r.entries,
+            SyncMode::Echo,
+            ConflictPolicy::Left,
+            &Filters::default(),
+            None,
+            &NEVER_CANCEL,
+        );
+        if right.join("done").exists() {
+            let err = res.unwrap_err();
+            assert!(err.contains("left file 'done'"), "{err}");
+            assert!(err.contains("right folder 'Done'"), "{err}");
+        } else {
+            assert!(res.is_ok());
+        }
+    }
+
+    #[test]
+    fn reconcile_unscanned_filtered_collision_reports_side_and_disk_spelling() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(left.join("done")).unwrap();
+        fs::create_dir_all(right.join("Done")).unwrap();
+        fs::write(left.join("done/item.txt"), b"a").unwrap();
+        fs::write(right.join("Done/item.txt"), b"b").unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let right_filters =
+            Filters { include: vec![], exclude: vec!["Done".into(), "Done/**".into()] };
+        let r = scan_directory(&right, &right_filters).unwrap();
+        assert!(r.entries.is_empty());
+
+        let res = reconcile_name_mapping_cancellable(
+            &left,
+            &right,
+            &l.entries,
+            &r.entries,
+            SyncMode::Echo,
+            ConflictPolicy::Left,
+            &right_filters,
+            None,
+            &NEVER_CANCEL,
+        );
+        if right.join("done").exists() {
+            let err = res.unwrap_err();
+            assert!(err.contains("left 'done'"), "{err}");
+            assert!(err.contains("right entry 'Done'"), "{err}");
+        } else {
+            assert!(res.is_ok());
+        }
     }
 }

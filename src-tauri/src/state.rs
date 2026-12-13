@@ -57,6 +57,9 @@ fn retained_preview_bytes(
             | SyncAction::DeleteRight { path }
             | SyncAction::CreateDirLeft { path }
             | SyncAction::CreateDirRight { path } => string(path),
+            SyncAction::RenameLeft { from, path } | SyncAction::RenameRight { from, path } => {
+                string(from).saturating_add(string(path))
+            }
             SyncAction::Conflict { path, left, right } => string(path)
                 .saturating_add(std::mem::size_of::<FileEntry>().saturating_mul(2))
                 .saturating_add(entry(left))

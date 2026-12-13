@@ -34,7 +34,9 @@ use crate::models::{
 use crate::path_normalization;
 use crate::persistence::DatabaseHandle;
 use crate::scanner::{
-    assert_destructive_scan_allowed, scan_directory_cancellable, validate_name_mapping_cancellable,
+    apply_renames_to_path, assert_destructive_scan_allowed, invert_renames_on_path,
+    reconcile_name_mapping_cancellable, rename_pairs_for_side, scan_directory_cancellable,
+    CaseRename, CaseRenameSide,
 };
 
 #[cfg(test)]
@@ -338,6 +340,109 @@ pub fn create_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
+/// Renames `from` to `to` when only letter casing differs (or when `to` does not exist).
+/// Refuses to overwrite an entry with a different filesystem identity or follow symlinks.
+pub fn rename_case_only(from: &Path, to: &Path) -> io::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if from.parent() != to.parent() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "case-only rename must remain in the same parent directory",
+        ));
+    }
+    let from_meta = fs::symlink_metadata(from)?;
+    if from_meta.file_type().is_symlink() {
+        return Err(io::Error::other("source is a symbolic link"));
+    }
+    match fs::symlink_metadata(to) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::other("destination is a symbolic link"));
+            }
+            if !path_normalization::same_file_identity(from, to)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists with a different identity",
+                ));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+        };
+        let rename_result = {
+            let handle = OpenOptions::new()
+                .access_mode(0x10000 | 0x80)
+                .share_mode(7)
+                .custom_flags(0x0200_0000 | 0x0020_0000)
+                .open(from)?;
+            let d: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+            let length = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + d.len() * 2;
+            let mut storage = vec![0usize; length.div_ceil(std::mem::size_of::<usize>())];
+            let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            unsafe {
+                (*info).Anonymous.ReplaceIfExists = false;
+                (*info).RootDirectory = std::ptr::null_mut();
+                (*info).FileNameLength = ((d.len() - 1) * 2) as u32;
+                std::ptr::copy_nonoverlapping(d.as_ptr(), (*info).FileName.as_mut_ptr(), d.len());
+            }
+            if unsafe {
+                SetFileInformationByHandle(
+                    handle.as_raw_handle() as _,
+                    FileRenameInfo,
+                    info.cast(),
+                    length as u32,
+                )
+            } != 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        match rename_result {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if !path_normalization::same_file_identity(from, to)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination already exists with a different identity",
+                    ));
+                }
+                let parent = from.parent().unwrap_or_else(|| Path::new("."));
+                let temp = loop {
+                    let candidate = parent.join(format!(".syncforge-case-{}.tmp", Uuid::new_v4()));
+                    match fs::symlink_metadata(&candidate) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+                        Ok(_) => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                fs::rename(from, &temp)?;
+                if let Err(err) = fs::rename(&temp, to) {
+                    let _ = fs::rename(&temp, from);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 /// Persist a snapshot from fresh scans after a fully successful run.
 ///
 /// Cancelled, failed, partially applied, and explicitly skipped runs retain the
@@ -627,11 +732,15 @@ where
         })?;
         assert_destructive_scan_allowed(pair.mode, &left, &right)
             .map_err(|e| format!("Preview needs refreshing: {e}"))?;
-        validate_name_mapping_cancellable(
+        let reconciled = reconcile_name_mapping_cancellable(
             left_root,
             right_root,
             &left.entries,
             &right.entries,
+            pair.mode,
+            pair.conflict_policy,
+            &pair.filters,
+            baseline.baseline.as_ref(),
             cancel,
         )
         .map_err(|e| {
@@ -641,6 +750,9 @@ where
                 format!("Preview needs refreshing: {e}")
             }
         })?;
+        if !expected_renames_match(&prepared.plan.actions, &reconciled.renames) {
+            return Err("Preview needs refreshing: case mapping changed".into());
+        }
         let check_scope = |observed: &[FileEntry], expected: &[FileEntry]| -> Result<(), String> {
             let mut expected_map = HashMap::new();
             for entry in expected {
@@ -735,18 +847,23 @@ where
         return Err("Preview needs refreshing: content verification requires attention. Fix file access and preview again.".into());
     }
 
-    let precondition_index = Some(PreconditionIndex::new_cancellable(&preconditions, cancel)?);
+    let precondition_index = Some(PreconditionIndex::new_cancellable_with_actions(
+        &preconditions,
+        &plan.actions,
+        cancel,
+    )?);
     let mut initial_validation_budget = ValidationBudget { cancel: Some(cancel) };
     if let Some(index) = precondition_index.as_ref() {
         for action in &plan.actions {
             if preview_file_error(&plan, action).is_some() {
                 continue;
             }
-            match validate_action_precondition(
+            match validate_action_precondition_in_phase(
                 action,
                 left_root,
                 right_root,
                 index,
+                PreconditionPhase::BeforeExecution,
                 &mut initial_validation_budget,
             ) {
                 Ok(()) => {}
@@ -836,11 +953,12 @@ where
             Err(error.to_owned())
         } else {
             let precondition = precondition_index.as_ref().map_or(Ok(()), |index| {
-                validate_action_precondition(
+                validate_action_precondition_in_phase(
                     action,
                     left_root,
                     right_root,
                     index,
+                    PreconditionPhase::AtExecution,
                     &mut action_validation_budget,
                 )
             });
@@ -878,13 +996,19 @@ where
                 report.files_copied += stats.copied;
                 report.files_deleted += stats.deleted;
                 report.bytes_transferred += stats.bytes;
+                let item_message = match action {
+                    SyncAction::RenameLeft { from, .. } | SyncAction::RenameRight { from, .. } => {
+                        Some(format!("Renamed from {from}"))
+                    }
+                    _ => None,
+                };
                 let run_item = RunItem {
                     id: item_id,
                     run_id: run_id.to_string(),
                     path: path.to_string(),
                     action: kind.to_string(),
                     status: "completed".into(),
-                    message: None,
+                    message: item_message,
                     bytes: if stats.bytes > 0 { Some(stats.bytes) } else { None },
                 };
                 run_items.push(run_item);
@@ -1060,6 +1184,30 @@ fn preview_file_error<'a>(plan: &'a SyncPlan, action: &SyncAction) -> Option<&'a
     None
 }
 
+fn expected_renames_match(plan_actions: &[SyncAction], reconciled: &[CaseRename]) -> bool {
+    let mut expected: Vec<(u8, &str, &str)> = plan_actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::RenameLeft { from, path } => Some((0u8, from.as_str(), path.as_str())),
+            SyncAction::RenameRight { from, path } => Some((1u8, from.as_str(), path.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut actual: Vec<(u8, &str, &str)> = reconciled
+        .iter()
+        .map(|r| {
+            let side = match r.side {
+                CaseRenameSide::Left => 0u8,
+                CaseRenameSide::Right => 1u8,
+            };
+            (side, r.from.as_str(), r.to.as_str())
+        })
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    expected == actual
+}
+
 #[cfg(test)]
 fn validate_plan_preconditions(
     plan: &SyncPlan,
@@ -1067,20 +1215,35 @@ fn validate_plan_preconditions(
     right_root: &Path,
     preconditions: &PlanPreconditions,
 ) -> Result<(), String> {
-    let index = PreconditionIndex::new(preconditions);
+    let index = PreconditionIndex::new_with_actions(preconditions, &plan.actions);
     let mut budget = ValidationBudget::default();
     for action in &plan.actions {
-        validate_action_precondition(action, left_root, right_root, &index, &mut budget)
-            .map_err(|error| error.to_string())?;
+        validate_action_precondition_in_phase(
+            action,
+            left_root,
+            right_root,
+            &index,
+            PreconditionPhase::BeforeExecution,
+            &mut budget,
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum PreconditionPhase {
+    BeforeExecution,
+    AtExecution,
+}
+
 struct PreconditionIndex<'a> {
-    left: HashMap<&'a str, &'a FileEntry>,
-    right: HashMap<&'a str, &'a FileEntry>,
-    left_ordered: Vec<&'a FileEntry>,
-    right_ordered: Vec<&'a FileEntry>,
+    left: HashMap<String, &'a FileEntry>,
+    right: HashMap<String, &'a FileEntry>,
+    left_ordered: Vec<(String, &'a FileEntry)>,
+    right_ordered: Vec<(String, &'a FileEntry)>,
+    left_renames: Vec<(String, String)>,
+    right_renames: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -1100,38 +1263,59 @@ impl ValidationBudget<'_> {
 impl<'a> PreconditionIndex<'a> {
     #[cfg(test)]
     fn new(preconditions: &'a PlanPreconditions) -> Self {
-        Self::new_cancellable(preconditions, &AtomicBool::new(false)).unwrap()
+        Self::new_with_actions(preconditions, &[])
     }
 
+    #[cfg(test)]
+    fn new_with_actions(preconditions: &'a PlanPreconditions, actions: &[SyncAction]) -> Self {
+        Self::new_cancellable_with_actions(preconditions, actions, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[cfg(test)]
     fn new_cancellable(
         preconditions: &'a PlanPreconditions,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
+        Self::new_cancellable_with_actions(preconditions, &[], cancel)
+    }
+
+    fn new_cancellable_with_actions(
+        preconditions: &'a PlanPreconditions,
+        actions: &[SyncAction],
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let left_renames = rename_pairs_for_side(actions, true);
+        let right_renames = rename_pairs_for_side(actions, false);
         let mut left = HashMap::new();
         let mut right = HashMap::new();
         let mut left_ordered = Vec::with_capacity(preconditions.left.len());
         let mut right_ordered = Vec::with_capacity(preconditions.right.len());
-        for (entries, map, ordered) in [
-            (&preconditions.left, &mut left, &mut left_ordered),
-            (&preconditions.right, &mut right, &mut right_ordered),
+        for (entries, renames, map, ordered) in [
+            (&preconditions.left, &left_renames, &mut left, &mut left_ordered),
+            (&preconditions.right, &right_renames, &mut right, &mut right_ordered),
         ] {
             for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("scan cancelled".into());
                 }
-                map.insert(entry.relative_path.as_str(), entry);
-                ordered.push(entry);
+                let projected = if renames.is_empty() {
+                    entry.relative_path.clone()
+                } else {
+                    apply_renames_to_path(&entry.relative_path, renames)
+                };
+                map.insert(projected.clone(), entry);
+                ordered.push((projected, entry));
             }
         }
-        left_ordered.sort_unstable_by_key(|entry| entry.relative_path.as_str());
+        left_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        right_ordered.sort_unstable_by_key(|entry| entry.relative_path.as_str());
+        right_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        Ok(Self { left, right, left_ordered, right_ordered })
+        Ok(Self { left, right, left_ordered, right_ordered, left_renames, right_renames })
     }
 }
 
@@ -1145,6 +1329,26 @@ enum PreconditionError {
     UnsafePlan(String),
 }
 
+fn disk_path_for_validation(
+    projected_path: &str,
+    expected: Option<&FileEntry>,
+    renames: &[(String, String)],
+    phase: PreconditionPhase,
+    rename_from: Option<&str>,
+) -> String {
+    match phase {
+        PreconditionPhase::BeforeExecution => match expected {
+            Some(entry) => entry.relative_path.clone(),
+            None => invert_renames_on_path(projected_path, renames),
+        },
+        PreconditionPhase::AtExecution => match rename_from {
+            Some(from) => from.to_string(),
+            None => projected_path.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
 fn validate_action_precondition(
     action: &SyncAction,
     left_root: &Path,
@@ -1152,36 +1356,70 @@ fn validate_action_precondition(
     index: &PreconditionIndex<'_>,
     budget: &mut ValidationBudget<'_>,
 ) -> Result<(), PreconditionError> {
+    validate_action_precondition_in_phase(
+        action,
+        left_root,
+        right_root,
+        index,
+        PreconditionPhase::BeforeExecution,
+        budget,
+    )
+}
+
+fn validate_action_precondition_in_phase(
+    action: &SyncAction,
+    left_root: &Path,
+    right_root: &Path,
+    index: &PreconditionIndex<'_>,
+    phase: PreconditionPhase,
+    budget: &mut ValidationBudget<'_>,
+) -> Result<(), PreconditionError> {
     budget.check_cancel()?;
     let path = action_path(action);
     match action {
         SyncAction::CopyLeftToRight { .. } => {
-            validate_precondition(
+            let left_expected = index.left.get(path).copied();
+            let left_disk =
+                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
                 left_root,
-                index.left.get(path).copied(),
+                left_expected,
+                &left_disk,
                 path,
                 "source",
                 budget,
             )?;
-            validate_precondition(
+            let right_expected = index.right.get(path).copied();
+            let right_disk =
+                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
                 right_root,
-                index.right.get(path).copied(),
+                right_expected,
+                &right_disk,
                 path,
                 "target",
                 budget,
             )?;
         }
         SyncAction::CopyRightToLeft { .. } => {
-            validate_precondition(
+            let right_expected = index.right.get(path).copied();
+            let right_disk =
+                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
                 right_root,
-                index.right.get(path).copied(),
+                right_expected,
+                &right_disk,
                 path,
                 "source",
                 budget,
             )?;
-            validate_precondition(
+            let left_expected = index.left.get(path).copied();
+            let left_disk =
+                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
                 left_root,
-                index.left.get(path).copied(),
+                left_expected,
+                &left_disk,
                 path,
                 "target",
                 budget,
@@ -1189,49 +1427,152 @@ fn validate_action_precondition(
         }
         SyncAction::DeleteLeft { .. } => {
             let expected = index.left.get(path).copied();
-            validate_precondition(left_root, expected, path, "delete target", budget)?;
-            validate_precondition(
+            let left_disk =
+                disk_path_for_validation(path, expected, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
+                left_root,
+                expected,
+                &left_disk,
+                path,
+                "delete target",
+                budget,
+            )?;
+            let opposite = index.right.get(path).copied();
+            let right_disk =
+                disk_path_for_validation(path, opposite, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
                 right_root,
-                index.right.get(path).copied(),
+                opposite,
+                &right_disk,
                 path,
                 "opposite side",
                 budget,
             )?;
             if expected.is_some_and(|entry| entry.is_dir) {
-                validate_subtree(left_root, &index.left_ordered, path, "delete target", budget)?;
+                validate_subtree(
+                    left_root,
+                    &index.left_ordered,
+                    &index.left_renames,
+                    phase,
+                    path,
+                    "delete target",
+                    budget,
+                )?;
             }
         }
         SyncAction::DeleteRight { .. } => {
             let expected = index.right.get(path).copied();
-            validate_precondition(right_root, expected, path, "delete target", budget)?;
-            validate_precondition(
+            let right_disk =
+                disk_path_for_validation(path, expected, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
+                right_root,
+                expected,
+                &right_disk,
+                path,
+                "delete target",
+                budget,
+            )?;
+            let opposite = index.left.get(path).copied();
+            let left_disk =
+                disk_path_for_validation(path, opposite, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
                 left_root,
-                index.left.get(path).copied(),
+                opposite,
+                &left_disk,
                 path,
                 "opposite side",
                 budget,
             )?;
             if expected.is_some_and(|entry| entry.is_dir) {
-                validate_subtree(right_root, &index.right_ordered, path, "delete target", budget)?;
+                validate_subtree(
+                    right_root,
+                    &index.right_ordered,
+                    &index.right_renames,
+                    phase,
+                    path,
+                    "delete target",
+                    budget,
+                )?;
             }
         }
         SyncAction::CreateDirLeft { .. } => {
-            validate_precondition(left_root, None, path, "directory target", budget)?;
+            let left_disk = disk_path_for_validation(path, None, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
+                left_root,
+                None,
+                &left_disk,
+                path,
+                "directory target",
+                budget,
+            )?;
         }
         SyncAction::CreateDirRight { .. } => {
-            validate_precondition(right_root, None, path, "directory target", budget)?;
+            let right_disk =
+                disk_path_for_validation(path, None, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
+                right_root,
+                None,
+                &right_disk,
+                path,
+                "directory target",
+                budget,
+            )?;
+        }
+        SyncAction::RenameLeft { from, path } => {
+            let expected = index.left.get(path.as_str()).copied();
+            let left_disk = disk_path_for_validation(
+                path,
+                expected,
+                &index.left_renames,
+                phase,
+                Some(from.as_str()),
+            );
+            validate_precondition_at_disk_path(
+                left_root,
+                expected,
+                &left_disk,
+                path,
+                "rename source",
+                budget,
+            )?;
+        }
+        SyncAction::RenameRight { from, path } => {
+            let expected = index.right.get(path.as_str()).copied();
+            let right_disk = disk_path_for_validation(
+                path,
+                expected,
+                &index.right_renames,
+                phase,
+                Some(from.as_str()),
+            );
+            validate_precondition_at_disk_path(
+                right_root,
+                expected,
+                &right_disk,
+                path,
+                "rename source",
+                budget,
+            )?;
         }
         SyncAction::Conflict { .. } => {
-            validate_precondition(
+            let left_expected = index.left.get(path).copied();
+            let left_disk =
+                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
+            validate_precondition_at_disk_path(
                 left_root,
-                index.left.get(path).copied(),
+                left_expected,
+                &left_disk,
                 path,
                 "conflict source",
                 budget,
             )?;
-            validate_precondition(
+            let right_expected = index.right.get(path).copied();
+            let right_disk =
+                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
+            validate_precondition_at_disk_path(
                 right_root,
-                index.right.get(path).copied(),
+                right_expected,
+                &right_disk,
                 path,
                 "conflict source",
                 budget,
@@ -1244,13 +1585,19 @@ fn validate_action_precondition(
 
 fn validate_subtree(
     root: &Path,
-    entries: &[&FileEntry],
+    entries: &[(String, &FileEntry)],
+    renames: &[(String, String)],
+    phase: PreconditionPhase,
     directory: &str,
     label: &str,
     budget: &mut ValidationBudget<'_>,
 ) -> Result<(), PreconditionError> {
     let prefix = format!("{directory}/");
-    let subtree_root = join_relative(root, directory);
+    let dir_disk = match phase {
+        PreconditionPhase::BeforeExecution => invert_renames_on_path(directory, renames),
+        PreconditionPhase::AtExecution => directory.to_string(),
+    };
+    let subtree_root = join_relative(root, &dir_disk);
     for entry_result in WalkDir::new(&subtree_root)
         .follow_links(false)
         .parallelism(jwalk::Parallelism::RayonNewPool(
@@ -1268,27 +1615,40 @@ fn validate_subtree(
         let Ok(relative) = entry_path.strip_prefix(root) else {
             continue;
         };
-        let relative_path = relative.to_string_lossy().replace('\\', "/");
-        if relative_path != directory
-            && entries
-                .binary_search_by(|expected| expected.relative_path.as_str().cmp(&relative_path))
-                .is_err()
+        let raw_relative = relative.to_string_lossy().replace('\\', "/");
+        let projected_relative = match phase {
+            PreconditionPhase::BeforeExecution if !renames.is_empty() => {
+                apply_renames_to_path(&raw_relative, renames)
+            }
+            _ => raw_relative,
+        };
+        if projected_relative != directory
+            && entries.binary_search_by(|(proj, _)| proj.as_str().cmp(&projected_relative)).is_err()
         {
             return Err(PreconditionError::UnsafePlan(format!(
-                "Preview is stale: {label} changed at {relative_path}"
+                "Preview is stale: {label} changed at {projected_relative}"
             )));
         }
     }
-    let start = entries.partition_point(|entry| entry.relative_path.as_str() < prefix.as_str());
-    for expected in entries.iter().skip(start) {
-        if !expected.relative_path.starts_with(&prefix) {
+    let start = entries.partition_point(|(proj, _)| proj.as_str() < prefix.as_str());
+    for (proj_path, expected) in entries.iter().skip(start) {
+        if !proj_path.starts_with(&prefix) {
             break;
         }
-        validate_precondition(root, Some(expected), &expected.relative_path, label, budget)?;
+        let disk_rel = disk_path_for_validation(proj_path, Some(expected), renames, phase, None);
+        validate_precondition_at_disk_path(
+            root,
+            Some(expected),
+            &disk_rel,
+            proj_path,
+            label,
+            budget,
+        )?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_precondition(
     root: &Path,
     expected: Option<&FileEntry>,
@@ -1296,24 +1656,35 @@ fn validate_precondition(
     label: &str,
     budget: &mut ValidationBudget<'_>,
 ) -> Result<(), PreconditionError> {
+    validate_precondition_at_disk_path(root, expected, relative_path, relative_path, label, budget)
+}
+
+fn validate_precondition_at_disk_path(
+    root: &Path,
+    expected: Option<&FileEntry>,
+    disk_relative_path: &str,
+    display_relative_path: &str,
+    label: &str,
+    budget: &mut ValidationBudget<'_>,
+) -> Result<(), PreconditionError> {
     budget.check_cancel()?;
-    let path = join_relative(root, relative_path);
+    let path = join_relative(root, disk_relative_path);
     let actual = match fs::metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(PreconditionError::FileAccess(format!(
-                "Preview validation failed at {relative_path}: {error}"
+                "Preview validation failed at {display_relative_path}: {error}"
             )));
         }
     };
     match (expected, actual) {
         (None, None) => Ok(()),
         (None, Some(_)) => Err(PreconditionError::UnsafePlan(format!(
-            "Preview is stale: {label} changed at {relative_path}"
+            "Preview is stale: {label} changed at {display_relative_path}"
         ))),
         (Some(_), None) => Err(PreconditionError::UnsafePlan(format!(
-            "Preview is stale: {label} disappeared at {relative_path}"
+            "Preview is stale: {label} disappeared at {display_relative_path}"
         ))),
         (Some(expected), Some(actual)) => {
             let (modified_secs, modified_nanos) = crate::scanner::metadata_modified(&actual);
@@ -1323,7 +1694,7 @@ fn validate_precondition(
                 || expected.modified_nanos != modified_nanos
             {
                 return Err(PreconditionError::UnsafePlan(format!(
-                    "Preview is stale: {label} changed at {relative_path}"
+                    "Preview is stale: {label} changed at {display_relative_path}"
                 )));
             }
             // Scans intentionally avoid storing hashes for every entry. Rehash
@@ -1340,17 +1711,17 @@ fn validate_precondition(
                         PreconditionError::Cancelled
                     } else if error.kind() == io::ErrorKind::NotFound {
                         PreconditionError::UnsafePlan(format!(
-                            "Preview is stale: {label} disappeared at {relative_path}"
+                            "Preview is stale: {label} disappeared at {display_relative_path}"
                         ))
                     } else {
                         PreconditionError::FileAccess(format!(
-                            "Preview validation failed at {relative_path}: {error}"
+                            "Preview validation failed at {display_relative_path}: {error}"
                         ))
                     }
                 })?;
                 if expected.hash.as_deref() != Some(actual_hash.as_str()) {
                     return Err(PreconditionError::UnsafePlan(format!(
-                        "Preview is stale: {label} content changed at {relative_path}"
+                        "Preview is stale: {label} content changed at {display_relative_path}"
                     )));
                 }
             }
@@ -1380,6 +1751,16 @@ fn execute_action(
         }
         SyncAction::CreateDirRight { path } => {
             create_directory(&join_relative(right_root, path)).map_err(|e| e.to_string())?;
+            Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
+        }
+        SyncAction::RenameLeft { from, path } => {
+            rename_case_only(&join_relative(left_root, from), &join_relative(left_root, path))
+                .map_err(|e| e.to_string())?;
+            Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
+        }
+        SyncAction::RenameRight { from, path } => {
+            rename_case_only(&join_relative(right_root, from), &join_relative(right_root, path))
+                .map_err(|e| e.to_string())?;
             Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
         }
         SyncAction::CopyLeftToRight { path } => {

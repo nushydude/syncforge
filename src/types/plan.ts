@@ -16,6 +16,8 @@ export type SyncAction =
   | { kind: "deleteRight"; path: string }
   | { kind: "createDirLeft"; path: string }
   | { kind: "createDirRight"; path: string }
+  | { kind: "renameLeft"; from: string; path: string }
+  | { kind: "renameRight"; from: string; path: string }
   | {
       kind: "conflict";
       path: string;

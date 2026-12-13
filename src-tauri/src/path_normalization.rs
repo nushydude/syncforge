@@ -155,6 +155,77 @@ pub(crate) fn root_identity(path: &std::path::Path) -> std::io::Result<String> {
     Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
+#[cfg(unix)]
+pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other("path is a symbolic link"));
+    }
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other("path is a symbolic link"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .share_mode(7)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+/// Returns `Ok(true)` when both paths exist, are not symlinks, and identify the same filesystem entry.
+pub(crate) fn same_file_identity(
+    a: &std::path::Path,
+    b: &std::path::Path,
+) -> std::io::Result<bool> {
+    for path in [a, b] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(file_identity(a)? == file_identity(b)?)
+}
+
+/// Recovers the actual on-disk relative path spelling under `root` for diagnostics.
+pub(crate) fn actual_disk_relative_path(
+    root: &std::path::Path,
+    relative_path: &str,
+) -> Option<String> {
+    let target = root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(root).ok()?;
+    let target_canon = std::fs::canonicalize(&target).ok()?;
+    let stripped = target_canon.strip_prefix(&root_canon).ok()?;
+    Some(
+        stripped
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
 /// Converts a path to an extended-length Windows path when beneficial.
 pub fn to_long_path(path: &str) -> String {
     let normalized = normalize_path(path);
