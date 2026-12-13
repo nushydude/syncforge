@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Suspense,
@@ -25,6 +26,7 @@ import {
   ensureProgressListener,
   ensureWatchHealthListener,
   ensureWatchSkippedListener,
+  isQueueActive,
   isRunExecuting,
   loadConflictPage,
   refreshStaleConflictPreview,
@@ -59,7 +61,6 @@ function RailIcon({ children }: { children: string }) {
 
 function App() {
   const [view, setView] = useState<AppView>("pairs");
-  const [historyMounted, setHistoryMounted] = useState(false);
   const [reportRunId, setReportRunId] = useState<string>();
   const [openConflictPlan, setOpenConflictPlan] = useState<string>();
   const [snifferJump, setSnifferJump] = useState<{
@@ -75,6 +76,7 @@ function App() {
   const { theme } = useSettingsStore();
   const pairs = usePairsStore((s) => s.pairs);
   const selectedPairId = usePairsStore((s) => s.selectedId);
+  const queueActive = useRunStore(isQueueActive);
   const running = useRunStore(isRunExecuting);
   const runsByPair = useRunStore((s) => s.runsByPair);
   const activePairId = useRunStore((s) => s.activePairId);
@@ -98,8 +100,26 @@ function App() {
 
   const openView = useCallback((next: AppView) => {
     setView(next);
-    if (next === "history") setHistoryMounted(true);
   }, []);
+
+  const uiKeepAlive = queueActive || pendingConflicts !== null;
+  useEffect(() => {
+    void invoke("set_ui_keep_alive", { active: uiKeepAlive }).catch(() => {});
+  }, [uiKeepAlive]);
+
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("take_pending_open_updates")
+      .then((open) => {
+        if (active && open === true) openView("settings");
+      })
+      .catch(() => {
+        // Non-Tauri web preview or unit test environment.
+      });
+    return () => {
+      active = false;
+    };
+  }, [openView]);
 
   useEffect(() => {
     let disposed = false;
@@ -331,12 +351,9 @@ function App() {
             />
           </div>
 
-          {historyMounted && (
-            <div className="app-view" hidden={view !== "history"}>
-              <HistoryView
-                active={view === "history"}
-                initialRunId={reportRunId}
-              />
+          {view === "history" && (
+            <div className="app-view">
+              <HistoryView active initialRunId={reportRunId} />
             </div>
           )}
 

@@ -5,15 +5,26 @@ use std::sync::Arc;
 use chrono::{DateTime, Local, TimeZone};
 use tauri::menu::{Menu, MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
 use crate::models::{FolderPair, RunReport, RunStatus};
 use crate::run_coordinator::run_tray_sync;
 use crate::state::{AppState, TrayUpdateStatus};
 use crate::update_channels::{check_updates_from_tray, UpdateChannel};
-use crate::window_state::reset_main_window_size;
+use crate::window_state::{
+    reset_main_window_size, restore_main_window_geometry, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
 
 pub const TRAY_ID: &str = "main-tray";
+pub const MAIN_WINDOW_LABEL: &str = "main";
+
+pub fn main_window_title(development: bool) -> &'static str {
+    if development {
+        "SyncForge (Development)"
+    } else {
+        "SyncForge"
+    }
+}
 
 const MENU_VERSION: &str = "tray:version";
 const MENU_STATUS: &str = "tray:status";
@@ -367,9 +378,26 @@ fn build_tray_menu(app: &AppHandle, snapshot: &TraySnapshot) -> tauri::Result<Me
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let state = app.try_state::<Arc<AppState>>();
+    let geometry =
+        state.as_ref().map(|s| s.window_state.current().sanitized(None)).unwrap_or_default();
+    let builder =
+        WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+            .title(main_window_title(tauri::is_dev()))
+            .inner_size(geometry.width, geometry.height)
+            .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+            .visible(false);
+    if let Ok(window) = builder.build() {
+        if let Some(state) = state {
+            restore_main_window_geometry(&window, &state.window_state);
         }
         let _ = window.show();
         let _ = window.set_focus();
@@ -409,8 +437,13 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             check_updates_from_tray(app.clone(), state);
         }
         MENU_OPEN_UPDATE => {
-            show_main_window(app);
-            let _ = app.emit("tray://open-updates", ());
+            if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
+                show_main_window(app);
+                let _ = app.emit("tray://open-updates", ());
+            } else {
+                state.pending_open_updates.store(true, Ordering::Release);
+                show_main_window(app);
+            }
         }
         MENU_QUIT => {
             state.window_state.flush(None);

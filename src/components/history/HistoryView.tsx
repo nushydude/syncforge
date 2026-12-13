@@ -3,6 +3,7 @@ import { useHistoryStore } from "../../hooks/useHistoryStore";
 import { selectPairsList, usePairsStore } from "../../hooks/usePairsStore";
 import { runStatusLabel } from "../../lib/syncStats";
 import {
+  clearRunSelection,
   loadHistory,
   selectRun,
   setHideUnchanged,
@@ -54,6 +55,13 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
   const { runs, pairFilter, hideUnchanged, selectedRunId, loading, error } =
     useHistoryStore(selectHistoryList);
   const historyLoadedRef = useRef(false);
+
+  useEffect(
+    () => () => {
+      clearRunSelection();
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!active) return;

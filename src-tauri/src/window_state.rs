@@ -241,7 +241,7 @@ pub fn capture_window_resize(window: &Window, store: &Arc<WindowStateStore>) {
 /// Resets the main window to its default dimensions, centers it, and brings it to the foreground.
 pub fn reset_main_window_size(app: &AppHandle, store: &WindowStateStore) {
     let default_geom = store.reset_to_default();
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL) {
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
@@ -253,6 +253,11 @@ pub fn reset_main_window_size(app: &AppHandle, store: &WindowStateStore) {
         let _ = window.center();
         let _ = window.show();
         let _ = window.set_focus();
+    } else {
+        crate::tray::show_main_window(app);
+        if let Some(window) = app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL) {
+            let _ = window.center();
+        }
     }
 }
 

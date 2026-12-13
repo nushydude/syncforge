@@ -158,15 +158,16 @@ fn validate_prospective_windows_names(
             ignore_case: i32,
         ) -> i32;
     }
-    let mut names: Vec<(&str, Vec<u16>)> = entries
-        .iter()
-        .map(|entry| {
-            (
-                entry.relative_path.as_str(),
-                std::ffi::OsStr::new(&entry.relative_path).encode_wide().collect(),
-            )
-        })
-        .collect();
+    if entries.len() < 2 {
+        return Ok(());
+    }
+    let mut wide_buf: Vec<u16> = Vec::new();
+    let mut names: Vec<(&str, usize, usize)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let start = wide_buf.len();
+        wide_buf.extend(std::ffi::OsStr::new(&entry.relative_path).encode_wide());
+        names.push((entry.relative_path.as_str(), start, wide_buf.len()));
+    }
     let compare = |a: &[u16], b: &[u16]| -> Result<Ordering, String> {
         let a_len = i32::try_from(a.len())
             .map_err(|_| "Cannot safely compare a long file name".to_string())?;
@@ -181,7 +182,7 @@ fn validate_prospective_windows_names(
     };
     let mut comparison_failed = false;
     names.sort_by(|a, b| {
-        compare(&a.1, &b.1).unwrap_or_else(|_| {
+        compare(&wide_buf[a.1..a.2], &wide_buf[b.1..b.2]).unwrap_or_else(|_| {
             comparison_failed = true;
             Ordering::Equal
         })
@@ -193,7 +194,10 @@ fn validate_prospective_windows_names(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        if pair[0].0 != pair[1].0 && compare(&pair[0].1, &pair[1].1)? == Ordering::Equal {
+        if pair[0].0 != pair[1].0
+            && compare(&wide_buf[pair[0].1..pair[0].2], &wide_buf[pair[1].1..pair[1].2])?
+                == Ordering::Equal
+        {
             let mut parent = target_root.to_path_buf();
             for (a, b) in pair[0].0.split('/').zip(pair[1].0.split('/')) {
                 if a != b {
@@ -387,7 +391,7 @@ pub fn scan_directory_observed(
     let mut warnings = Vec::new();
 
     let mut visited = 0usize;
-    let walk_threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(4);
+    let walk_threads = std::thread::available_parallelism().map(|n| n.get().min(2)).unwrap_or(2);
     for entry in WalkDir::new(&root)
         .follow_links(false)
         .parallelism(jwalk::Parallelism::RayonNewPool(walk_threads))

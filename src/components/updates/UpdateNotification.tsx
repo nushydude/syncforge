@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
@@ -83,6 +84,31 @@ export function UpdateNotification({
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+
+    void invoke<TrayUpdateEvent | null>("get_tray_update_status")
+      .then((payload) => {
+        if (
+          disposed ||
+          !payload ||
+          typeof payload !== "object" ||
+          !("status" in payload)
+        ) {
+          return;
+        }
+        if (
+          payload.status === "available" &&
+          typeof payload.version === "string"
+        ) {
+          setUpdateInfo({
+            version: payload.version,
+            body: payload.body,
+            channel: payload.channel,
+          });
+        }
+      })
+      .catch(() => {
+        // Non-Tauri web preview or unit test environment.
+      });
 
     void listen<TrayUpdateEvent>("tray://update-status", ({ payload }) => {
       if (disposed) return;

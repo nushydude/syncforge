@@ -240,6 +240,19 @@ impl PreviewPlanStore {
         Ok(stored.prepared)
     }
 
+    pub fn purge_expired(&mut self, now: i64) -> usize {
+        let before = self.plans.len();
+        self.remove_expired(now);
+        before.saturating_sub(self.plans.len())
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let cleared = self.plans.len();
+        self.plans.clear();
+        self.bytes = 0;
+        cleared
+    }
+
     fn remove_expired(&mut self, now: i64) {
         while self
             .plans
@@ -496,11 +509,14 @@ pub enum TrayUpdateStatus {
 }
 
 pub struct AppState {
+    pub data_dir: PathBuf,
     pub work_coordinator: Arc<WorkCoordinator>,
     pub db: Arc<DatabaseManager>,
     pub window_state: Arc<WindowStateStore>,
     pub update_channel: Mutex<UpdateChannel>,
     pub tray_update_status: Mutex<TrayUpdateStatus>,
+    pub ui_keep_alive: AtomicBool,
+    pub pending_open_updates: AtomicBool,
     /// Cancellation flags for active duplicate analysis jobs.
     pub duplicate_scan_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Roots with an active legacy duplicate operation; rejecting repeats bounds queued work.
@@ -540,12 +556,16 @@ impl AppState {
         let coordinator = Arc::new(WorkCoordinator::new());
         *coordinator.sniffer.lock().expect("new coordinator") = Some(Arc::downgrade(&sniffer));
         let window_state = Arc::new(WindowStateStore::load(&data_dir));
+        let update_channel = crate::update_channels::load_update_channel(&data_dir);
         Ok(Self {
+            data_dir,
             work_coordinator: coordinator,
             db: Arc::new(db),
             window_state,
-            update_channel: Mutex::new(UpdateChannel::Stable),
+            update_channel: Mutex::new(update_channel),
             tray_update_status: Mutex::new(TrayUpdateStatus::Unknown),
+            ui_keep_alive: AtomicBool::new(false),
+            pending_open_updates: AtomicBool::new(false),
             duplicate_scan_cancels: Mutex::new(HashMap::new()),
             active_duplicate_jobs: Mutex::new(HashSet::new()),
             sniffer,
@@ -564,6 +584,25 @@ impl AppState {
             preview_plans: Mutex::new(PreviewPlanStore::new()),
         })
     }
+
+    pub fn release_idle_memory(&self, clear_previews: bool) {
+        if let Ok(mut plans) = self.preview_plans.lock() {
+            if clear_previews {
+                plans.clear();
+            } else {
+                plans.purge_expired(now_millis());
+            }
+        }
+        self.db.release_idle_memory();
+        self.sniffer.release_idle_memory();
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Registration health and deferred Watch intent share one lock so recovery

@@ -163,8 +163,9 @@ impl ScheduleService {
         let load_state = Arc::clone(&state_task);
         let enqueue_state = Arc::clone(&state_task);
         let enqueue_app = app_task.clone();
+        let sweep_state = Arc::clone(&state_task);
 
-        tauri::async_runtime::spawn(run_scheduler_loop(
+        tauri::async_runtime::spawn(run_scheduler_loop_with_hook(
             cancel_task,
             wake_task,
             deadline_state,
@@ -178,6 +179,11 @@ impl ScheduleService {
             },
             move |pair_id| {
                 run_scheduled_sync(enqueue_app.clone(), Arc::clone(&enqueue_state), pair_id);
+            },
+            move |now| {
+                if let Ok(mut plans) = sweep_state.preview_plans.lock() {
+                    plans.purge_expired(now.timestamp_millis());
+                }
             },
         ));
 
@@ -196,16 +202,42 @@ impl Drop for ScheduleService {
     }
 }
 
+#[cfg(test)]
 async fn run_scheduler_loop<L, E>(
+    cancel: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    deadline_state: Arc<std::sync::Mutex<DeadlineState>>,
+    clock: Clock,
+    load_scheduled: L,
+    enqueue: E,
+) where
+    L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
+    E: Fn(String) + Send + 'static,
+{
+    run_scheduler_loop_with_hook(
+        cancel,
+        wake,
+        deadline_state,
+        clock,
+        load_scheduled,
+        enqueue,
+        |_| {},
+    )
+    .await;
+}
+
+async fn run_scheduler_loop_with_hook<L, E, H>(
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
     deadline_state: Arc<std::sync::Mutex<DeadlineState>>,
     clock: Clock,
     mut load_scheduled: L,
     enqueue: E,
+    mut on_tick: H,
 ) where
     L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
     E: Fn(String) + Send + 'static,
+    H: FnMut(DateTime<Utc>) + Send + 'static,
 {
     let initial = deadline_state.lock().map(|state| state.clone()).unwrap_or_default();
     let mut scheduler_state = SchedulerState::from_deadlines(initial);
@@ -216,6 +248,7 @@ async fn run_scheduler_loop<L, E>(
 
         let scheduled = load_scheduled();
         let now = (clock)();
+        on_tick(now);
         let sleep_until = scheduler_tick(&mut scheduler_state, &scheduled, now, |pair_id| {
             enqueue(pair_id.to_string());
         });

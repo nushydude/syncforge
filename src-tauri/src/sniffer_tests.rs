@@ -452,3 +452,34 @@ fn wide_traversal_commits_exact_bounded_results_without_rescanning() {
         .any(|row| first.rows.iter().any(|previous| previous.node_id == row.node_id)));
     assert!(updates.lock().unwrap().windows(2).all(|pair| pair[0].revision < pair[1].revision));
 }
+
+#[test]
+fn lazy_db_stays_closed_when_idle_and_releases_aggregates() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let service = SnifferService::open(&cache).unwrap();
+    assert!(!service.db.is_open());
+
+    service.mark_writes_stale(&[dir.path().to_path_buf()]);
+    assert!(!service.db.is_open());
+
+    assert!(service.get(None).unwrap().is_none());
+    assert!(service.db.is_open());
+
+    service.release_idle_memory();
+    assert!(!service.db.is_open());
+
+    let (_fixture_dir, populated, snapshot) = fixture();
+    let query = QueryRequest {
+        scan_id: snapshot.id,
+        generation_id: snapshot.generation_id,
+        directory_id: "1".into(),
+        scope: "subtreeFiles".into(),
+        ..Default::default()
+    };
+    let _ = populated.summary("scan", "generation", "1", Some(query)).unwrap();
+    assert!(!populated.aggregates.lock().unwrap().is_empty());
+    populated.release_idle_memory();
+    assert!(populated.aggregates.lock().unwrap().is_empty());
+    assert!(!populated.db.is_open());
+}

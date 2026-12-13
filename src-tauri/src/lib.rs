@@ -23,21 +23,53 @@ mod window_state;
 #[cfg(test)]
 mod perf_harness;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use scheduler::refresh_schedule_service;
 use state::AppState;
-use tauri::{Manager, Window, WindowEvent};
+use tauri::{Manager, RunEvent, Window, WindowEvent};
 use tray::setup_tray;
 use watcher::refresh_watch_service;
-use window_state::{capture_window_resize, restore_main_window_geometry};
+use window_state::capture_window_resize;
 
-/// When the user minimizes the window, hide it and leave the app in the tray.
-/// Returns true if the window was minimized and hidden.
+const TRAY_ARG: &str = "--tray";
+
+fn started_in_tray_from<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| arg.as_ref() == TRAY_ARG)
+}
+
+fn started_in_tray() -> bool {
+    started_in_tray_from(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn set_ui_keep_alive(active: bool, state: tauri::State<'_, Arc<AppState>>) {
+    state.ui_keep_alive.store(active, Ordering::Release);
+}
+
+#[tauri::command]
+fn take_pending_open_updates(state: tauri::State<'_, Arc<AppState>>) -> bool {
+    state.pending_open_updates.swap(false, Ordering::AcqRel)
+}
+
+/// When the user minimizes the window, close (or hide when queued) and leave the app in the tray.
+/// Returns true if the window was minimized and hidden or closed.
 fn minimize_to_tray(window: &Window) -> bool {
     if window.is_minimized().unwrap_or(false) {
-        let _ = window.hide();
-        let _ = window.unminimize();
+        let keep_alive = window
+            .try_state::<Arc<AppState>>()
+            .is_some_and(|state| state.ui_keep_alive.load(Ordering::Acquire));
+        if keep_alive {
+            let _ = window.hide();
+            let _ = window.unminimize();
+        } else {
+            let _ = window.close();
+        }
         true
     } else {
         false
@@ -69,20 +101,16 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
     if !development {
-        builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+        builder = builder.plugin(tauri_plugin_autostart::Builder::new().arg(TRAY_ARG).build());
     }
 
-    let result = builder
+    let built = builder
         .setup(move |app| {
             let data_dir = app.state::<profile_ownership::AdmittedProfile>().0.clone();
             let app_state = Arc::new(
                 AppState::new(data_dir).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
             );
             app.manage(app_state.clone());
-
-            if let Some(window) = app.get_webview_window("main") {
-                restore_main_window_geometry(&window, &app_state.window_state);
-            }
 
             setup_tray(app, &app_state)?;
 
@@ -93,17 +121,36 @@ pub fn run() {
             if !development {
                 use tauri_plugin_autostart::ManagerExt;
                 let _ = app.handle().autolaunch().enable();
+                update_channels::start_background_update_checker(
+                    app.handle().clone(),
+                    Arc::clone(&app_state),
+                );
+            }
+
+            if !started_in_tray() {
+                tray::show_main_window(app.handle());
             }
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if let Some(state) = window.try_state::<Arc<AppState>>() {
+                let keep_alive = if let Some(state) = window.try_state::<Arc<AppState>>() {
                     state.window_state.flush(None);
+                    state.ui_keep_alive.load(Ordering::Acquire)
+                } else {
+                    false
+                };
+                if keep_alive {
+                    let _ = window.hide();
+                    api.prevent_close();
                 }
-                let _ = window.hide();
-                api.prevent_close();
+            }
+            WindowEvent::Destroyed if window.label() == tray::MAIN_WINDOW_LABEL => {
+                if let Some(state) = window.try_state::<Arc<AppState>>() {
+                    state.ui_keep_alive.store(false, Ordering::Release);
+                    state.release_idle_memory(true);
+                }
             }
             WindowEvent::Focused(false) => {
                 // Defer so `is_minimized()` is updated (Tao has no dedicated minimize event).
@@ -169,16 +216,31 @@ pub fn run() {
             commands::sniffer::show_sniffer_item_properties,
             update_channels::check_update_channel,
             update_channels::set_update_channel,
+            update_channels::get_tray_update_status,
+            set_ui_keep_alive,
+            take_pending_open_updates,
         ])
-        .run(context);
-    if let Err(error) = result {
-        if let Some(failure) = admission_failure.lock().expect("admission failure lock").take() {
-            profile_ownership::report_failure(&failure, development);
-            if matches!(failure, profile_ownership::AdmissionFailure::Io { .. }) {
-                std::process::exit(1);
+        .build(context);
+    match built {
+        Ok(app) => {
+            app.run(|_app_handle, event| {
+                if let RunEvent::ExitRequested { api, code, .. } = event {
+                    if code.is_none() {
+                        api.prevent_exit();
+                    }
+                }
+            });
+        }
+        Err(error) => {
+            if let Some(failure) = admission_failure.lock().expect("admission failure lock").take()
+            {
+                profile_ownership::report_failure(&failure, development);
+                if matches!(failure, profile_ownership::AdmissionFailure::Io { .. }) {
+                    std::process::exit(1);
+                }
+            } else {
+                panic!("error while running tauri application: {error}");
             }
-        } else {
-            panic!("error while running tauri application: {error}");
         }
     }
 }
@@ -192,13 +254,20 @@ mod profile_tests {
         let mut config: tauri::Config =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(config.identifier, "com.syncforge.app");
+        assert!(config.app.windows.is_empty());
         let installed = config.clone();
         configure_profile(&mut config, false);
         assert_eq!(config, installed);
 
         configure_profile(&mut config, true);
         assert_eq!(config.identifier, "com.syncforge.dev");
-        assert_eq!(config.app.windows[0].label, installed.app.windows[0].label);
-        assert_eq!(config.app.windows[0].title, "SyncForge (Development)");
+        assert_eq!(tray::main_window_title(false), "SyncForge");
+        assert_eq!(tray::main_window_title(true), "SyncForge (Development)");
+    }
+
+    #[test]
+    fn tray_launch_argument_selects_headless_startup() {
+        assert!(!started_in_tray_from(["SyncForge.exe"]));
+        assert!(started_in_tray_from(["SyncForge.exe", "--tray"]));
     }
 }
