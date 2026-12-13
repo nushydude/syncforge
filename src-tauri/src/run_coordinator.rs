@@ -154,19 +154,29 @@ fn watch_plan_fingerprint(
     prepared: &crate::engine::PreparedPlan,
 ) -> String {
     use std::collections::BTreeSet;
+    let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
+    let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
     let paths: BTreeSet<&str> = prepared.plan.actions.iter().map(SyncAction::path).collect();
-    let selected = |entries: &[crate::models::FileEntry]| {
+    let selected = |entries: &[crate::models::FileEntry], renames: &[(String, String)]| {
         entries
             .iter()
-            .filter(|e| paths.contains(e.relative_path.as_str()))
+            .filter(|e| {
+                if paths.contains(e.relative_path.as_str()) {
+                    return true;
+                }
+                !renames.is_empty()
+                    && paths.contains(
+                        crate::scanner::apply_renames_to_path(&e.relative_path, renames).as_str(),
+                    )
+            })
             .cloned()
             .collect::<Vec<_>>()
     };
     let data = serde_json::to_vec(&(
         pair,
         &prepared.plan.actions,
-        selected(&prepared.preconditions.left),
-        selected(&prepared.preconditions.right),
+        selected(&prepared.preconditions.left, &left_renames),
+        selected(&prepared.preconditions.right, &right_renames),
         &prepared.plan.preview_file_errors,
     ))
     .unwrap_or_default();
@@ -184,17 +194,33 @@ fn watch_action_evidence(
     pair: &crate::models::FolderPair,
     prepared: &crate::engine::PreparedPlan,
 ) -> Vec<(String, String, String)> {
+    let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
+    let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
     let left_entries: std::collections::HashMap<_, _> = prepared
         .preconditions
         .left
         .iter()
-        .map(|entry| (entry.relative_path.as_str(), entry))
+        .map(|entry| {
+            let proj = if left_renames.is_empty() {
+                entry.relative_path.clone()
+            } else {
+                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
+            };
+            (proj, entry)
+        })
         .collect();
     let right_entries: std::collections::HashMap<_, _> = prepared
         .preconditions
         .right
         .iter()
-        .map(|entry| (entry.relative_path.as_str(), entry))
+        .map(|entry| {
+            let proj = if right_renames.is_empty() {
+                entry.relative_path.clone()
+            } else {
+                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
+            };
+            (proj, entry)
+        })
         .collect();
     prepared
         .plan
@@ -238,17 +264,33 @@ fn suppress_unchanged_failures(
 }
 
 fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
+    let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
+    let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
     let left: std::collections::HashMap<_, _> = prepared
         .preconditions
         .left
         .iter()
-        .map(|entry| (entry.relative_path.as_str(), entry))
+        .map(|entry| {
+            let proj = if left_renames.is_empty() {
+                entry.relative_path.clone()
+            } else {
+                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
+            };
+            (proj, entry)
+        })
         .collect();
     let right: std::collections::HashMap<_, _> = prepared
         .preconditions
         .right
         .iter()
-        .map(|entry| (entry.relative_path.as_str(), entry))
+        .map(|entry| {
+            let proj = if right_renames.is_empty() {
+                entry.relative_path.clone()
+            } else {
+                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
+            };
+            (proj, entry)
+        })
         .collect();
     prepared.plan.actions.retain(|action| {
         let path = match action {

@@ -13,8 +13,8 @@ use crate::models::{
 use crate::path_normalization;
 use crate::persistence::DatabaseHandle;
 use crate::scanner::{
-    assert_destructive_scan_allowed, scan_directory_observed, validate_name_mapping_cancellable,
-    ScanIntegrity,
+    apply_renames_to_path, assert_destructive_scan_allowed, reconcile_name_mapping_cancellable,
+    rename_pairs_for_side, scan_directory_observed, CaseRenameSide, ScanIntegrity,
 };
 use crate::state::{
     canonical_job_roots, AppState, HeavyJobKind, HeavyJobPermit, WorkCoordinator, WorkRequest,
@@ -172,11 +172,15 @@ fn build_preview_inner(
     let mut right_scan = right_res.map_err(|e| format!("scan right failed: {e}"))?;
 
     assert_destructive_scan_allowed(pair.mode, &left_scan, &right_scan)?;
-    validate_name_mapping_cancellable(
+    let reconciled = reconcile_name_mapping_cancellable(
         Path::new(&left_path),
         Path::new(&right_path),
         &left_scan.entries,
         &right_scan.entries,
+        pair.mode,
+        pair.conflict_policy,
+        &pair.filters,
+        snapshot_entries,
         cancel,
     )?;
 
@@ -186,13 +190,15 @@ fn build_preview_inner(
         &pair.id,
         pair.mode,
         pair.conflict_policy,
-        &left_scan.entries,
-        &right_scan.entries,
+        &reconciled.left_entries,
+        &reconciled.right_entries,
         snapshot_entries,
         scan,
         DiffOptions {
             left_root: Some(Path::new(&left_path).to_path_buf()),
             right_root: Some(Path::new(&right_path).to_path_buf()),
+            left_disk_paths: Some(&reconciled.left_disk_paths),
+            right_disk_paths: Some(&reconciled.right_disk_paths),
             cancel: Some(cancel),
             hash_progress: Some({
                 let reporter = Arc::clone(on_scan);
@@ -201,6 +207,20 @@ fn build_preview_inner(
             ..DiffOptions::default()
         },
     );
+    if !reconciled.renames.is_empty() {
+        for rename in &reconciled.renames {
+            let action = match rename.side {
+                CaseRenameSide::Left => {
+                    SyncAction::RenameLeft { from: rename.from.clone(), path: rename.to.clone() }
+                }
+                CaseRenameSide::Right => {
+                    SyncAction::RenameRight { from: rename.from.clone(), path: rename.to.clone() }
+                }
+            };
+            plan.actions.push(action);
+        }
+        crate::diff::sort_actions(&mut plan.actions);
+    }
     // Planning reads file contents; bail out before reporting a degraded plan.
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("scan cancelled".into());
@@ -210,11 +230,14 @@ fn build_preview_inner(
     {
         return Err("Preview requires attention: a content hash could not be read safely. Fix access and preview again.".into());
     }
+    let left_renames = rename_pairs_for_side(&plan.actions, true);
+    let right_renames = rename_pairs_for_side(&plan.actions, false);
     let mut preview_hash_files = 0;
     populate_preview_hashes_for_actions(
         &mut left_scan.entries,
         Path::new(&left_path),
         &plan.actions,
+        &left_renames,
         &mut preview_hash_files,
         cancel,
         pair.continue_on_error.then_some(&mut plan.preview_file_errors),
@@ -225,6 +248,7 @@ fn build_preview_inner(
         &mut right_scan.entries,
         Path::new(&right_path),
         &plan.actions,
+        &right_renames,
         &mut preview_hash_files,
         cancel,
         pair.continue_on_error.then_some(&mut plan.preview_file_errors),
@@ -244,6 +268,7 @@ fn populate_preview_hashes_for_actions(
     entries: &mut [FileEntry],
     root: &Path,
     actions: &[SyncAction],
+    renames: &[(String, String)],
     hashed_files: &mut usize,
     cancel: &AtomicBool,
     mut file_errors: Option<&mut BTreeMap<String, String>>,
@@ -260,6 +285,8 @@ fn populate_preview_hashes_for_actions(
             | SyncAction::CopyRightToLeft { path }
             | SyncAction::CreateDirLeft { path }
             | SyncAction::CreateDirRight { path }
+            | SyncAction::RenameLeft { path, .. }
+            | SyncAction::RenameRight { path, .. }
             | SyncAction::Conflict { path, .. } => {
                 paths.insert(path.as_str());
             }
@@ -274,9 +301,13 @@ fn populate_preview_hashes_for_actions(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
+        let projected = if renames.is_empty() {
+            std::borrow::Cow::Borrowed(entry.relative_path.as_str())
+        } else {
+            std::borrow::Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
+        };
         let under_deleted_directory = !deleted_directories.is_empty()
-            && entry
-                .relative_path
+            && projected
                 .split('/')
                 .scan(String::new(), |prefix, part| {
                     if !prefix.is_empty() {
@@ -286,7 +317,7 @@ fn populate_preview_hashes_for_actions(
                     Some(deleted_directories.contains(prefix.as_str()))
                 })
                 .any(|is_match| is_match);
-        let is_selected = paths.contains(entry.relative_path.as_str()) || under_deleted_directory;
+        let is_selected = paths.contains(projected.as_ref()) || under_deleted_directory;
         if !is_selected || entry.is_dir || entry.size == 0 || entry.hash.is_some() {
             continue;
         }

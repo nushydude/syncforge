@@ -74,6 +74,8 @@ pub enum SyncAction {
     DeleteRight { path: String },
     CreateDirLeft { path: String },
     CreateDirRight { path: String },
+    RenameLeft { from: String, path: String },
+    RenameRight { from: String, path: String },
     Conflict { path: String, left: Box<FileEntry>, right: Box<FileEntry> },
     Skip { path: String, reason: String },
 }
@@ -87,6 +89,8 @@ impl SyncAction {
             | Self::DeleteRight { path }
             | Self::CreateDirLeft { path }
             | Self::CreateDirRight { path }
+            | Self::RenameLeft { path, .. }
+            | Self::RenameRight { path, .. }
             | Self::Conflict { path, .. }
             | Self::Skip { path, .. } => path,
         }
@@ -100,6 +104,8 @@ impl SyncAction {
             Self::DeleteRight { .. } => "deleteRight",
             Self::CreateDirLeft { .. } => "createDirLeft",
             Self::CreateDirRight { .. } => "createDirRight",
+            Self::RenameLeft { .. } => "renameLeft",
+            Self::RenameRight { .. } => "renameRight",
             Self::Conflict { .. } => "conflict",
             Self::Skip { .. } => "skip",
         }
@@ -279,6 +285,8 @@ mod tests {
             pair_id: "pair-1".into(),
             actions: vec![
                 SyncAction::CopyLeftToRight { path: "notes.txt".into() },
+                SyncAction::RenameLeft { from: "old.txt".into(), path: "Old.txt".into() },
+                SyncAction::RenameRight { from: "Dir".into(), path: "dir".into() },
                 SyncAction::Conflict {
                     path: "report.doc".into(),
                     left: Box::new(FileEntry {

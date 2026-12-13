@@ -40,6 +40,8 @@ export type RunActionFilter =
   | "copyRightToLeft"
   | "createDirLeft"
   | "createDirRight"
+  | "renameLeft"
+  | "renameRight"
   | "deleteLeft"
   | "deleteRight"
   | "conflict"

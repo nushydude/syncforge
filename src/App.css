@@ -1502,6 +1502,10 @@ button:disabled {
   color: #c2410c;
 }
 
+.preview-table tr.tone-rename td:first-child {
+  color: #0f766e;
+}
+
 .preview-table tr.tone-skip td:first-child {
   color: #64748b;
 }

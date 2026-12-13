@@ -1,6 +1,6 @@
 [package]
 name = "syncforge"
-version = "0.16.2"
+version = "0.16.3"
 description = "SyncForge — modern desktop folder sync"
 authors = ["SyncForge"]
 edition = "2021"

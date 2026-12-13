@@ -4,7 +4,14 @@ export interface FormattedAction {
   path: string;
   label: string;
   detail: string;
-  tone: "copy" | "delete" | "mkdir" | "conflict" | "skip" | "neutral";
+  tone:
+    | "copy"
+    | "delete"
+    | "mkdir"
+    | "rename"
+    | "conflict"
+    | "skip"
+    | "neutral";
 }
 
 export function actionLabel(action: SyncAction): string {
@@ -21,6 +28,10 @@ export function actionLabel(action: SyncAction): string {
       return "Create folder (left)";
     case "createDirRight":
       return "Create folder (right)";
+    case "renameLeft":
+      return "Rename (left)";
+    case "renameRight":
+      return "Rename (right)";
     case "conflict":
       return "Conflict";
     case "skip":
@@ -41,6 +52,9 @@ export function actionTone(action: SyncAction): FormattedAction["tone"] {
     case "createDirLeft":
     case "createDirRight":
       return "mkdir";
+    case "renameLeft":
+    case "renameRight":
+      return "rename";
     case "conflict":
       return "conflict";
     case "skip":
@@ -51,6 +65,9 @@ export function actionTone(action: SyncAction): FormattedAction["tone"] {
 }
 
 export function actionDetail(action: SyncAction): string {
+  if (action.kind === "renameLeft" || action.kind === "renameRight") {
+    return `from ${action.from}`;
+  }
   if (action.kind === "skip") {
     return action.reason;
   }

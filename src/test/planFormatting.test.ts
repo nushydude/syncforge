@@ -16,6 +16,26 @@ describe("planFormatting", () => {
     );
   });
 
+  it("formats case-only rename actions", () => {
+    const leftRow = formatAction({
+      kind: "renameLeft",
+      from: "Old.txt",
+      path: "old.txt",
+    });
+    expect(leftRow.label).toBe("Rename (left)");
+    expect(leftRow.tone).toBe("rename");
+    expect(leftRow.detail).toBe("from Old.txt");
+
+    const rightRow = formatAction({
+      kind: "renameRight",
+      from: "Done",
+      path: "done",
+    });
+    expect(rightRow.label).toBe("Rename (right)");
+    expect(rightRow.tone).toBe("rename");
+    expect(rightRow.detail).toBe("from Done");
+  });
+
   it("formats conflict detail", () => {
     const action: SyncAction = {
       kind: "conflict",
