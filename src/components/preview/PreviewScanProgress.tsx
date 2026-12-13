@@ -14,6 +14,8 @@ function phaseDescription(side: string | null, count: number): string {
       return `Listing the left folder — ${n} entries`;
     case "right":
       return `Listing the right folder — ${n} entries`;
+    case "reconciling":
+      return "Checking folder names";
     case "comparing":
       return `Comparing file contents — ${n} files read`;
     case "hashing left":

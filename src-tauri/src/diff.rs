@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use crate::hashing;
 use crate::models::{
@@ -11,10 +10,9 @@ use crate::models::{
 use crate::scanner::ScanIntegrity;
 
 /// Reports `(files hashed, latest path)` while planning reads file contents.
-pub type HashProgress = Arc<dyn Fn(u64, &str) + Send + Sync>;
+pub type HashProgress<'a> = Box<dyn FnMut(u64, &str) + 'a>;
 
 /// Options for comparing file entries during sync planning.
-#[derive(Clone)]
 pub struct DiffOptions<'a> {
     pub left_root: Option<PathBuf>,
     pub right_root: Option<PathBuf>,
@@ -32,7 +30,7 @@ pub struct DiffOptions<'a> {
     pub cancel: Option<&'a AtomicBool>,
     /// Called as files are hashed. Without it a long planning pass looks frozen,
     /// because the walk counters have already stopped moving by then.
-    pub hash_progress: Option<HashProgress>,
+    pub hash_progress: Option<HashProgress<'a>>,
     /// Maps projected relative path -> actual pre-rename on-disk relative path (left side).
     pub left_disk_paths: Option<&'a HashMap<String, String>>,
     /// Maps projected relative path -> actual pre-rename on-disk relative path (right side).
@@ -98,6 +96,7 @@ struct DiffContext<'a> {
     hashes: RefCell<HashMap<HashKey, Result<String, String>>>,
     hash_warnings: RefCell<Vec<String>>,
     hashed_files: std::cell::Cell<u64>,
+    hash_progress: RefCell<Option<HashProgress<'a>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,13 +108,15 @@ pub fn build_sync_plan(
     right: &[FileEntry],
     baseline: Option<&SyncBaseline>,
     scan: ScanIntegrity,
-    diff_options: DiffOptions<'_>,
+    mut diff_options: DiffOptions<'_>,
 ) -> SyncPlan {
+    let hash_progress = diff_options.hash_progress.take();
     let ctx = DiffContext {
         options: &diff_options,
         hashes: RefCell::new(HashMap::new()),
         hash_warnings: RefCell::new(Vec::new()),
         hashed_files: std::cell::Cell::new(0),
+        hash_progress: RefCell::new(hash_progress),
     };
     let mut actions = Vec::new();
     let mut evidence: HashMap<&str, &(FileEntry, FileEntry)> = HashMap::new();
@@ -748,7 +749,7 @@ fn hash_entry(
     }
     let hashed = ctx.hashed_files.get() + 1;
     ctx.hashed_files.set(hashed);
-    if let Some(report) = ctx.options.hash_progress.as_ref() {
+    if let Some(report) = ctx.hash_progress.borrow_mut().as_mut() {
         report(hashed, &entry.relative_path);
     }
     let disk_rel = match side {

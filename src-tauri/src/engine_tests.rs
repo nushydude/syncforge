@@ -21,7 +21,7 @@ fn cancellation_stops_precondition_validation_and_index_building() {
     let flag = AtomicBool::new(true);
     let preconditions = PlanPreconditions { left: vec![], right: vec![] };
     assert!(PreconditionIndex::new_cancellable(&preconditions, &flag).is_err());
-    let mut budget = ValidationBudget { cancel: Some(&flag) };
+    let mut budget = ValidationBudget { cancel: Some(&flag), ..ValidationBudget::default() };
     assert!(
         validate_precondition(Path::new("unused"), None, "item", "target", &mut budget).is_err()
     );
@@ -1176,4 +1176,164 @@ fn synchronize_respects_policies_and_propagates_subsequent_case_renames() {
         assert_eq!(dir_child_names(&right_dir), vec!["done"]);
     }
     assert_eq!(fs::read(right_dir.join("done/note.txt")).unwrap(), b"v2-from-left");
+}
+
+#[test]
+fn fresh_echo_run_performs_zero_content_hashes_and_emits_scan_progress() {
+    use crate::hashing::{hash_invocation_count, reset_hash_invocations};
+    let data_dir = TempDir::new().unwrap();
+    let db =
+        Mutex::new(crate::persistence::Database::open(&data_dir.path().join("test.db")).unwrap());
+    let left_dir = data_dir.path().join("left");
+    let right_dir = data_dir.path().join("right");
+    fs::create_dir_all(left_dir.join("sub")).unwrap();
+    fs::create_dir_all(right_dir.join("sub")).unwrap();
+    fs::write(left_dir.join("new.txt"), b"new-content").unwrap();
+    fs::write(left_dir.join("sub/updated.txt"), b"updated-content").unwrap();
+    fs::write(right_dir.join("sub/updated.txt"), b"old").unwrap();
+    fs::write(right_dir.join("orphan.txt"), b"delete-me").unwrap();
+
+    let pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    reset_hash_invocations();
+    let mut scan_messages = Vec::new();
+    let mut scan_paths = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            let (phase, message, path) = match &event {
+                ProgressEvent::Update(u) => (u.phase, u.message, u.path),
+                ProgressEvent::Owned(p) => {
+                    (p.phase.as_str(), p.message.as_deref(), p.path.as_deref())
+                }
+            };
+            if phase == "scanning" {
+                if let Some(m) = message {
+                    scan_messages.push(m.to_owned());
+                }
+                if let Some(p) = path {
+                    scan_paths.push(p.to_owned());
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(report.files_copied, 2);
+    assert_eq!(report.files_deleted, 1);
+    assert_eq!(hash_invocation_count(), 0);
+    assert!(!scan_messages.is_empty());
+    assert!(scan_messages.iter().any(|m| m.contains("Checking folder names")));
+    assert_eq!(fs::read(right_dir.join("new.txt")).unwrap(), b"new-content");
+    assert_eq!(fs::read(right_dir.join("sub/updated.txt")).unwrap(), b"updated-content");
+    assert!(!right_dir.join("orphan.txt").exists());
+}
+
+#[test]
+fn reviewed_echo_run_hashes_each_planned_file_once_during_execution() {
+    use crate::hashing::{hash_invocation_count, reset_hash_invocations};
+    let data_dir = TempDir::new().unwrap();
+    let db =
+        Mutex::new(crate::persistence::Database::open(&data_dir.path().join("test.db")).unwrap());
+    let left_dir = data_dir.path().join("left");
+    let right_dir = data_dir.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(left_dir.join("b.txt"), b"bravo").unwrap();
+    fs::write(right_dir.join("c.txt"), b"charlie").unwrap();
+
+    let pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (plan, left_pre, right_pre) =
+        crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
+
+    reset_hash_invocations();
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { prepared: Some(prepared), use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(report.files_copied, 2);
+    assert_eq!(report.files_deleted, 1);
+    // 3 planned non-empty files (a.txt, b.txt on left; c.txt on right) hashed once each at AtExecution.
+    assert_eq!(hash_invocation_count(), 3);
+}
+
+#[test]
+fn prebuilt_fresh_run_skips_redundant_rescan_and_hashing() {
+    use crate::hashing::{hash_invocation_count, reset_hash_invocations};
+    use crate::scanner::with_scan_counting;
+    let data_dir = TempDir::new().unwrap();
+    let db =
+        Mutex::new(crate::persistence::Database::open(&data_dir.path().join("test.db")).unwrap());
+    let left_dir = data_dir.path().join("left");
+    let right_dir = data_dir.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("one.txt"), b"one").unwrap();
+    fs::write(right_dir.join("extra.txt"), b"two").unwrap();
+
+    let pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let ((plan, left_pre, right_pre), build_scans) = with_scan_counting(|| {
+        crate::commands::preview::build_fresh_plan_observed(&pair, None, &cancel, &mut |_, _, _| {})
+            .unwrap()
+    });
+    assert_eq!(build_scans, 2);
+    let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
+
+    reset_hash_invocations();
+    let (report, run_scans) = with_scan_counting(|| {
+        run_pair_impl(
+            &db,
+            &pair,
+            RunOptions {
+                prepared: Some(prepared),
+                prebuilt_fresh: true,
+                use_recycle_bin: false,
+                ..Default::default()
+            },
+            &cancel,
+            |_| {},
+        )
+        .unwrap()
+    });
+
+    assert_eq!(report.status, RunStatus::Completed);
+    assert_eq!(run_scans, 0);
+    assert_eq!(hash_invocation_count(), 0);
+    assert_eq!(report.files_copied, 1);
+    assert_eq!(report.files_deleted, 1);
 }

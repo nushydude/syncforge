@@ -1,4 +1,4 @@
-import { memo, useCallback } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { useRunStore } from "../../hooks/useRunStore";
 import { runStatusLabel } from "../../lib/syncStats";
 import {
@@ -11,6 +11,11 @@ import {
   type PairRunState,
   type RunStoreState,
 } from "../../store/runStore";
+
+function elapsedFrom(startedAt: number | null | undefined): number {
+  if (!startedAt) return 0;
+  return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+}
 
 function phaseLabel(run: PairRunState): string {
   switch (run.status) {
@@ -70,6 +75,25 @@ export const RunProgress = memo(function RunProgress({
   );
 
   const active = isRunStatusBusy(run?.status);
+  const isScanning =
+    run?.status === "running" &&
+    (!run.progress?.phase || run.progress.phase === "scanning");
+  const startedAt = run?.startedAt ?? null;
+  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
+    elapsedFrom(startedAt),
+  );
+
+  useEffect(() => {
+    if (!isScanning || !startedAt) {
+      setElapsedSeconds(0);
+      return;
+    }
+    setElapsedSeconds(elapsedFrom(startedAt));
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(elapsedFrom(startedAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isScanning, startedAt]);
 
   if (!active && !isBackendActive) {
     if (!run) {
@@ -132,13 +156,20 @@ export const RunProgress = memo(function RunProgress({
       <header className="run-progress-header">
         <h3>{phaseLabel(run)}</h3>
         {active ? (
-          <button
-            type="button"
-            className="btn-danger"
-            onClick={() => void cancelPairRun(pairId)}
-          >
-            Cancel
-          </button>
+          <div className="run-progress-actions">
+            {isScanning && startedAt !== null && (
+              <span className="run-progress-elapsed" aria-hidden="true">
+                {elapsedSeconds}s
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={() => void cancelPairRun(pairId)}
+            >
+              Cancel
+            </button>
+          </div>
         ) : (
           <div className="run-progress-actions">
             {report && onViewReport && (

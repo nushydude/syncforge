@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -94,6 +95,8 @@ pub struct RunOptions {
     pub stop_on_error: Option<bool>,
     /// Precomputed plan from preview; skips the initial left/right directory scan when set.
     pub prepared: Option<PreparedPlan>,
+    /// True when `prepared` was built on-the-fly for a fresh (non-reviewed) run.
+    pub prebuilt_fresh: bool,
 }
 
 impl Default for RunOptions {
@@ -104,7 +107,51 @@ impl Default for RunOptions {
             conflict_resolutions: HashMap::new(),
             stop_on_error: None,
             prepared: None,
+            prebuilt_fresh: false,
         }
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub(crate) fn format_scan_progress_message(phase: &str, count: u64) -> String {
+    match phase {
+        "left" => {
+            if count > 0 {
+                format!("Scanning left folder ({} entries)", format_count(count))
+            } else {
+                "Scanning left folder".into()
+            }
+        }
+        "right" => {
+            if count > 0 {
+                format!("Scanning right folder ({} entries)", format_count(count))
+            } else {
+                "Scanning right folder".into()
+            }
+        }
+        "reconciling" => "Checking folder names".into(),
+        "comparing" => {
+            if count > 0 {
+                format!("Comparing contents ({} files)", format_count(count))
+            } else {
+                "Comparing folders".into()
+            }
+        }
+        "hashing left" => format!("Verifying left contents ({} files)", format_count(count)),
+        "hashing right" => format!("Verifying right contents ({} files)", format_count(count)),
+        _ => "Scanning folders".into(),
     }
 }
 
@@ -680,8 +727,10 @@ where
         conflict_resolutions,
         stop_on_error,
         prepared,
+        prebuilt_fresh,
     } = options;
     let stop_on_error = stop_on_error.unwrap_or(!pair.continue_on_error);
+    let is_reviewed = prepared.is_some() && !prebuilt_fresh;
 
     let mut progress =
         |phase: &str, current: u32, total: u32, path: Option<&str>, message: Option<&str>| {
@@ -696,7 +745,9 @@ where
             }));
         };
 
-    progress("scanning", 0, 0, None, Some("Scanning folders"));
+    if !prebuilt_fresh {
+        progress("scanning", 0, 0, None, Some("Scanning folders"));
+    }
 
     let mut run_items: Vec<RunItem> = Vec::new();
 
@@ -716,99 +767,155 @@ where
         {
             return Err("Preview needs refreshing: roots or baseline changed".into());
         }
-        let left = scan_directory_cancellable(left_root, &pair.filters, cancel).map_err(|e| {
-            if matches!(e, crate::scanner::ScanError::Cancelled) {
-                "scan cancelled".into()
-            } else {
-                format!("Preview needs refreshing: scan left failed: {e}")
-            }
-        })?;
-        let right = scan_directory_cancellable(right_root, &pair.filters, cancel).map_err(|e| {
-            if matches!(e, crate::scanner::ScanError::Cancelled) {
-                "scan cancelled".into()
-            } else {
-                format!("Preview needs refreshing: scan right failed: {e}")
-            }
-        })?;
-        assert_destructive_scan_allowed(pair.mode, &left, &right)
-            .map_err(|e| format!("Preview needs refreshing: {e}"))?;
-        let reconciled = reconcile_name_mapping_cancellable(
-            left_root,
-            right_root,
-            &left.entries,
-            &right.entries,
-            pair.mode,
-            pair.conflict_policy,
-            &pair.filters,
-            baseline.baseline.as_ref(),
-            cancel,
-        )
-        .map_err(|e| {
-            if e == "scan cancelled" {
-                e
-            } else {
-                format!("Preview needs refreshing: {e}")
-            }
-        })?;
-        if !expected_renames_match(&prepared.plan.actions, &reconciled.renames) {
-            return Err("Preview needs refreshing: case mapping changed".into());
-        }
-        let check_scope = |observed: &[FileEntry], expected: &[FileEntry]| -> Result<(), String> {
-            let mut expected_map = HashMap::new();
-            for entry in expected {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("scan cancelled".into());
+        if prebuilt_fresh {
+            prepared
+        } else {
+            let (left_res, right_res) = crate::commands::preview::scan_pair_observed(
+                left_root,
+                right_root,
+                &pair.filters,
+                cancel,
+                &mut |side, count, path| {
+                    let msg = format_scan_progress_message(side, count);
+                    progress("scanning", 0, 0, (!path.is_empty()).then_some(path), Some(&msg));
+                },
+            );
+            let left = left_res.map_err(|e| {
+                if matches!(e, crate::scanner::ScanError::Cancelled) {
+                    "scan cancelled".into()
+                } else {
+                    format!("Preview needs refreshing: scan left failed: {e}")
                 }
-                expected_map.insert(entry.relative_path.as_str(), entry);
-            }
-            let expected = expected_map;
-            if observed.len() != expected.len() {
-                return Err("Preview needs refreshing: folder contents changed".into());
-            }
-            for entry in observed {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("scan cancelled".into());
+            })?;
+            let right = right_res.map_err(|e| {
+                if matches!(e, crate::scanner::ScanError::Cancelled) {
+                    "scan cancelled".into()
+                } else {
+                    format!("Preview needs refreshing: scan right failed: {e}")
                 }
-                let Some(old) = expected.get(entry.relative_path.as_str()) else {
-                    return Err(format!(
-                        "Preview needs refreshing: folder contents changed at {}",
-                        entry.relative_path
-                    ));
+            })?;
+            assert_destructive_scan_allowed(pair.mode, &left, &right)
+                .map_err(|e| format!("Preview needs refreshing: {e}"))?;
+            let reconciling_msg = format_scan_progress_message("reconciling", 0);
+            progress("scanning", 0, 0, None, Some(&reconciling_msg));
+            let reconciled = reconcile_name_mapping_cancellable(
+                left_root,
+                right_root,
+                &left.entries,
+                &right.entries,
+                pair.mode,
+                pair.conflict_policy,
+                &pair.filters,
+                baseline.baseline.as_ref(),
+                cancel,
+            )
+            .map_err(|e| {
+                if e == "scan cancelled" {
+                    e
+                } else {
+                    format!("Preview needs refreshing: {e}")
+                }
+            })?;
+            if !expected_renames_match(&prepared.plan.actions, &reconciled.renames) {
+                return Err("Preview needs refreshing: case mapping changed".into());
+            }
+            let check_scope = |observed: &[FileEntry],
+                               expected: &[FileEntry]|
+             -> Result<(), String> {
+                if observed.len() != expected.len() {
+                    return Err("Preview needs refreshing: folder contents changed".into());
+                }
+                let strictly_sorted = |entries: &[FileEntry]| {
+                    entries.windows(2).all(|w| w[0].relative_path < w[1].relative_path)
                 };
-                if entry.is_dir != old.is_dir
-                    || entry.size != old.size
-                    || entry.modified_secs != old.modified_secs
-                    || entry.modified_nanos != old.modified_nanos
-                {
-                    return Err(format!(
-                        "Preview needs refreshing: folder contents changed at {}",
-                        entry.relative_path
-                    ));
+                if strictly_sorted(observed) && strictly_sorted(expected) {
+                    for (idx, (entry, old)) in observed.iter().zip(expected.iter()).enumerate() {
+                        if idx.is_multiple_of(512) && cancel.load(Ordering::Relaxed) {
+                            return Err("scan cancelled".into());
+                        }
+                        if entry.relative_path != old.relative_path {
+                            let missing = expected
+                                .binary_search_by(|candidate| {
+                                    candidate.relative_path.cmp(&entry.relative_path)
+                                })
+                                .is_err();
+                            let detail_path =
+                                if missing { &entry.relative_path } else { &old.relative_path };
+                            return Err(format!(
+                                "Preview needs refreshing: folder contents changed at {detail_path}"
+                            ));
+                        }
+                        if entry.is_dir != old.is_dir
+                            || entry.size != old.size
+                            || entry.modified_secs != old.modified_secs
+                            || entry.modified_nanos != old.modified_nanos
+                        {
+                            return Err(format!(
+                                "Preview needs refreshing: folder contents changed at {}",
+                                entry.relative_path
+                            ));
+                        }
+                    }
+                    return Ok(());
                 }
-            }
-            Ok(())
-        };
-        check_scope(&left.entries, &prepared.preconditions.left)?;
-        check_scope(&right.entries, &prepared.preconditions.right)?;
-        prepared
+                let mut expected_map = HashMap::new();
+                for entry in expected {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("scan cancelled".into());
+                    }
+                    expected_map.insert(entry.relative_path.as_str(), entry);
+                }
+                let expected = expected_map;
+                for entry in observed {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("scan cancelled".into());
+                    }
+                    let Some(old) = expected.get(entry.relative_path.as_str()) else {
+                        return Err(format!(
+                            "Preview needs refreshing: folder contents changed at {}",
+                            entry.relative_path
+                        ));
+                    };
+                    if entry.is_dir != old.is_dir
+                        || entry.size != old.size
+                        || entry.modified_secs != old.modified_secs
+                        || entry.modified_nanos != old.modified_nanos
+                    {
+                        return Err(format!(
+                            "Preview needs refreshing: folder contents changed at {}",
+                            entry.relative_path
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            check_scope(&left.entries, &prepared.preconditions.left)?;
+            check_scope(&right.entries, &prepared.preconditions.right)?;
+            prepared
+        }
     } else {
         if !conflict_resolutions.is_empty() {
             return Err("Preview needs refreshing: conflict choices require a reviewed plan".into());
         }
-        let (plan, left, right) =
-            crate::commands::preview::build_fresh_plan(pair, baseline.baseline.as_ref(), cancel)
-                .map_err(|e| {
-                    if matches!(
-                        e.as_str(),
-                        "scan left failed: cancelled"
-                            | "scan right failed: cancelled"
-                            | "scan cancelled"
-                    ) {
-                        "scan cancelled".into()
-                    } else {
-                        e
-                    }
-                })?;
+        let (plan, left, right) = crate::commands::preview::build_fresh_plan_observed(
+            pair,
+            baseline.baseline.as_ref(),
+            cancel,
+            &mut |side, count, path| {
+                let msg = format_scan_progress_message(side, count);
+                progress("scanning", 0, 0, (!path.is_empty()).then_some(path), Some(&msg));
+            },
+        )
+        .map_err(|e| {
+            if matches!(
+                e.as_str(),
+                "scan left failed: cancelled" | "scan right failed: cancelled" | "scan cancelled"
+            ) {
+                "scan cancelled".into()
+            } else {
+                e
+            }
+        })?;
         PreparedPlan {
             plan,
             preconditions: PlanPreconditions { left, right },
@@ -852,28 +959,42 @@ where
         &plan.actions,
         cancel,
     )?);
-    let mut initial_validation_budget = ValidationBudget { cancel: Some(cancel) };
-    if let Some(index) = precondition_index.as_ref() {
-        for action in &plan.actions {
-            if preview_file_error(&plan, action).is_some() {
-                continue;
-            }
-            match validate_action_precondition_in_phase(
-                action,
-                left_root,
-                right_root,
-                index,
-                PreconditionPhase::BeforeExecution,
-                &mut initial_validation_budget,
-            ) {
-                Ok(()) => {}
-                Err(error) => {
-                    if matches!(error, PreconditionError::Cancelled) {
-                        return finish_cancelled(
-                            db, pair, left_root, right_root, report, emit, 0, 0, None,
-                        );
+    if is_reviewed {
+        let mut initial_validation_budget = ValidationBudget {
+            cancel: Some(cancel),
+            verify_content_hash: false,
+            verify_readable_only: true,
+        };
+        let total_actions = plan.actions.len() as u32;
+        if let Some(index) = precondition_index.as_ref() {
+            for (idx, action) in plan.actions.iter().enumerate() {
+                if preview_file_error(&plan, action).is_some() {
+                    continue;
+                }
+                progress(
+                    "scanning",
+                    idx as u32 + 1,
+                    total_actions,
+                    Some(action_path(action)),
+                    Some("Verifying planned files"),
+                );
+                match validate_action_precondition_in_phase(
+                    action,
+                    left_root,
+                    right_root,
+                    index,
+                    PreconditionPhase::BeforeExecution,
+                    &mut initial_validation_budget,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        if matches!(error, PreconditionError::Cancelled) {
+                            return finish_cancelled(
+                                db, pair, left_root, right_root, report, emit, 0, 0, None,
+                            );
+                        }
+                        return Err(format!("Preview needs refreshing: {error}"));
                     }
-                    return Err(format!("Preview needs refreshing: {error}"));
                 }
             }
         }
@@ -915,7 +1036,11 @@ where
     let mut stopped_on_error = false;
     let mut last_executed_path = None;
     let mut last_current = 0;
-    let mut action_validation_budget = ValidationBudget { cancel: Some(cancel) };
+    let mut action_validation_budget = ValidationBudget {
+        cancel: Some(cancel),
+        verify_content_hash: is_reviewed,
+        verify_readable_only: false,
+    };
     for (index, action) in
         plan.actions.iter().filter(|a| !matches!(a, SyncAction::Skip { .. })).enumerate()
     {
@@ -1238,17 +1363,24 @@ enum PreconditionPhase {
 }
 
 struct PreconditionIndex<'a> {
-    left: HashMap<String, &'a FileEntry>,
-    right: HashMap<String, &'a FileEntry>,
-    left_ordered: Vec<(String, &'a FileEntry)>,
-    right_ordered: Vec<(String, &'a FileEntry)>,
+    left: HashMap<Cow<'a, str>, &'a FileEntry>,
+    right: HashMap<Cow<'a, str>, &'a FileEntry>,
+    left_ordered: Vec<(Cow<'a, str>, &'a FileEntry)>,
+    right_ordered: Vec<(Cow<'a, str>, &'a FileEntry)>,
     left_renames: Vec<(String, String)>,
     right_renames: Vec<(String, String)>,
 }
 
-#[derive(Default)]
 struct ValidationBudget<'a> {
     cancel: Option<&'a AtomicBool>,
+    verify_content_hash: bool,
+    verify_readable_only: bool,
+}
+
+impl Default for ValidationBudget<'_> {
+    fn default() -> Self {
+        Self { cancel: None, verify_content_hash: true, verify_readable_only: false }
+    }
 }
 
 impl ValidationBudget<'_> {
@@ -1258,6 +1390,17 @@ impl ValidationBudget<'_> {
         }
         Ok(())
     }
+}
+
+fn has_ancestor_in(prefixes: &HashSet<&str>, path: &str) -> bool {
+    let mut current = path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if prefixes.contains(parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 impl<'a> PreconditionIndex<'a> {
@@ -1284,34 +1427,120 @@ impl<'a> PreconditionIndex<'a> {
         actions: &[SyncAction],
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
         let left_renames = rename_pairs_for_side(actions, true);
         let right_renames = rename_pairs_for_side(actions, false);
         let mut left = HashMap::new();
         let mut right = HashMap::new();
-        let mut left_ordered = Vec::with_capacity(preconditions.left.len());
-        let mut right_ordered = Vec::with_capacity(preconditions.right.len());
-        for (entries, renames, map, ordered) in [
-            (&preconditions.left, &left_renames, &mut left, &mut left_ordered),
-            (&preconditions.right, &right_renames, &mut right, &mut right_ordered),
+        let mut left_ordered = Vec::new();
+        let mut right_ordered = Vec::new();
+
+        if actions.is_empty() {
+            left.reserve(preconditions.left.len());
+            right.reserve(preconditions.right.len());
+            left_ordered.reserve(preconditions.left.len());
+            right_ordered.reserve(preconditions.right.len());
+            for (entries, renames, map, ordered) in [
+                (&preconditions.left, &left_renames, &mut left, &mut left_ordered),
+                (&preconditions.right, &right_renames, &mut right, &mut right_ordered),
+            ] {
+                for (idx, entry) in entries.iter().enumerate() {
+                    if idx.is_multiple_of(512) && cancel.load(Ordering::Relaxed) {
+                        return Err("scan cancelled".into());
+                    }
+                    let projected = if renames.is_empty() {
+                        Cow::Borrowed(entry.relative_path.as_str())
+                    } else {
+                        Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
+                    };
+                    map.insert(projected.clone(), entry);
+                    ordered.push((projected, entry));
+                }
+            }
+            left_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if cancel.load(Ordering::Relaxed) {
+                return Err("scan cancelled".into());
+            }
+            right_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if cancel.load(Ordering::Relaxed) {
+                return Err("scan cancelled".into());
+            }
+            return Ok(Self {
+                left,
+                right,
+                left_ordered,
+                right_ordered,
+                left_renames,
+                right_renames,
+            });
+        }
+
+        let mut action_paths: HashSet<&str> = HashSet::new();
+        let mut delete_left_paths: HashSet<&str> = HashSet::new();
+        let mut delete_right_paths: HashSet<&str> = HashSet::new();
+        for (idx, action) in actions.iter().enumerate() {
+            if idx.is_multiple_of(512) && cancel.load(Ordering::Relaxed) {
+                return Err("scan cancelled".into());
+            }
+            if matches!(action, SyncAction::Skip { .. }) {
+                continue;
+            }
+            let path = action_path(action);
+            action_paths.insert(path);
+            match action {
+                SyncAction::DeleteLeft { .. } => {
+                    delete_left_paths.insert(path);
+                }
+                SyncAction::DeleteRight { .. } => {
+                    delete_right_paths.insert(path);
+                }
+                _ => {}
+            }
+        }
+
+        for (entries, renames, delete_paths, map, ordered) in [
+            (&preconditions.left, &left_renames, &delete_left_paths, &mut left, &mut left_ordered),
+            (
+                &preconditions.right,
+                &right_renames,
+                &delete_right_paths,
+                &mut right,
+                &mut right_ordered,
+            ),
         ] {
-            for entry in entries {
-                if cancel.load(Ordering::Relaxed) {
+            let mut need_ordered = false;
+            for (idx, entry) in entries.iter().enumerate() {
+                if idx.is_multiple_of(512) && cancel.load(Ordering::Relaxed) {
                     return Err("scan cancelled".into());
                 }
                 let projected = if renames.is_empty() {
-                    entry.relative_path.clone()
+                    Cow::Borrowed(entry.relative_path.as_str())
                 } else {
-                    apply_renames_to_path(&entry.relative_path, renames)
+                    Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
                 };
-                map.insert(projected.clone(), entry);
-                ordered.push((projected, entry));
+                let in_action = action_paths.contains(projected.as_ref());
+                let under_delete =
+                    !delete_paths.is_empty() && has_ancestor_in(delete_paths, projected.as_ref());
+                if entry.is_dir && delete_paths.contains(projected.as_ref()) {
+                    need_ordered = true;
+                }
+                if in_action || under_delete {
+                    map.insert(projected.clone(), entry);
+                    if !delete_paths.is_empty()
+                        && (under_delete || delete_paths.contains(projected.as_ref()))
+                    {
+                        ordered.push((projected, entry));
+                    }
+                }
+            }
+            if !need_ordered {
+                ordered.clear();
+            } else {
+                ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             }
         }
-        left_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if cancel.load(Ordering::Relaxed) {
-            return Err("scan cancelled".into());
-        }
-        right_ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
@@ -1585,7 +1814,7 @@ fn validate_action_precondition_in_phase(
 
 fn validate_subtree(
     root: &Path,
-    entries: &[(String, &FileEntry)],
+    entries: &[(Cow<'_, str>, &FileEntry)],
     renames: &[(String, String)],
     phase: PreconditionPhase,
     directory: &str,
@@ -1623,14 +1852,14 @@ fn validate_subtree(
             _ => raw_relative,
         };
         if projected_relative != directory
-            && entries.binary_search_by(|(proj, _)| proj.as_str().cmp(&projected_relative)).is_err()
+            && entries.binary_search_by(|(proj, _)| proj.as_ref().cmp(&projected_relative)).is_err()
         {
             return Err(PreconditionError::UnsafePlan(format!(
                 "Preview is stale: {label} changed at {projected_relative}"
             )));
         }
     }
-    let start = entries.partition_point(|(proj, _)| proj.as_str() < prefix.as_str());
+    let start = entries.partition_point(|(proj, _)| proj.as_ref() < prefix.as_str());
     for (proj_path, expected) in entries.iter().skip(start) {
         if !proj_path.starts_with(&prefix) {
             break;
@@ -1697,32 +1926,51 @@ fn validate_precondition_at_disk_path(
                     "Preview is stale: {label} changed at {display_relative_path}"
                 )));
             }
-            // Scans intentionally avoid storing hashes for every entry. Rehash
-            // regular files here so same-metadata edits cannot bypass a
-            // reusable preview's stale-plan guard.
+            // Scans intentionally avoid storing hashes for every entry. Reviewed runs
+            // rehash regular files immediately before execution so same-metadata
+            // edits cannot bypass a reusable preview's stale-plan guard.
             if !expected.is_dir && expected.size > 0 {
-                let actual_hash = crate::hashing::hash_file_with_progress(&path, |_, _| {
-                    budget.cancel.is_none_or(|flag| !flag.load(Ordering::Relaxed))
-                })
-                .map_err(|error| {
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && budget.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    {
-                        PreconditionError::Cancelled
-                    } else if error.kind() == io::ErrorKind::NotFound {
-                        PreconditionError::UnsafePlan(format!(
-                            "Preview is stale: {label} disappeared at {display_relative_path}"
-                        ))
-                    } else {
-                        PreconditionError::FileAccess(format!(
-                            "Preview validation failed at {display_relative_path}: {error}"
-                        ))
+                if budget.verify_content_hash {
+                    let actual_hash = crate::hashing::hash_file_with_progress(&path, |_, _| {
+                        budget.cancel.is_none_or(|flag| !flag.load(Ordering::Relaxed))
+                    })
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::Interrupted
+                            && budget.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
+                            PreconditionError::Cancelled
+                        } else if error.kind() == io::ErrorKind::NotFound {
+                            PreconditionError::UnsafePlan(format!(
+                                "Preview is stale: {label} disappeared at {display_relative_path}"
+                            ))
+                        } else {
+                            PreconditionError::FileAccess(format!(
+                                "Preview validation failed at {display_relative_path}: {error}"
+                            ))
+                        }
+                    })?;
+                    if expected.hash.as_deref() != Some(actual_hash.as_str()) {
+                        return Err(PreconditionError::UnsafePlan(format!(
+                            "Preview is stale: {label} content changed at {display_relative_path}"
+                        )));
                     }
-                })?;
-                if expected.hash.as_deref() != Some(actual_hash.as_str()) {
-                    return Err(PreconditionError::UnsafePlan(format!(
-                        "Preview is stale: {label} content changed at {display_relative_path}"
-                    )));
+                } else if budget.verify_readable_only {
+                    if expected.hash.is_none() {
+                        return Err(PreconditionError::UnsafePlan(format!(
+                            "Preview is stale: {label} content changed at {display_relative_path}"
+                        )));
+                    }
+                    if let Err(error) = File::open(&path) {
+                        return Err(if error.kind() == io::ErrorKind::NotFound {
+                            PreconditionError::UnsafePlan(format!(
+                                "Preview is stale: {label} disappeared at {display_relative_path}"
+                            ))
+                        } else {
+                            PreconditionError::FileAccess(format!(
+                                "Preview validation failed at {display_relative_path}: {error}"
+                            ))
+                        });
+                    }
                 }
             }
             Ok(())

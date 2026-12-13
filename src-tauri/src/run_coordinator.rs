@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter};
 
-use crate::commands::preview::build_preview;
+use crate::commands::preview::build_fresh_plan_observed;
 use crate::engine::{run_pair_impl, RunOptions};
 use crate::models::{ConflictPolicy, RunStatus, SyncAction};
 use crate::notifications::{notify_sync_error, notify_sync_report};
@@ -309,6 +309,59 @@ fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
     });
 }
 
+fn build_background_prepared_plan(
+    db: &dyn DatabaseHandle,
+    app_emit: &AppHandle,
+    pair: &crate::models::FolderPair,
+    cancel: &AtomicBool,
+) -> Result<crate::engine::PreparedPlan, String> {
+    let root_keys = crate::path_normalization::pair_root_keys(
+        std::path::Path::new(&pair.left_path),
+        std::path::Path::new(&pair.right_path),
+    )?;
+    let scan_run_id = format!("bg-scan-{}", pair.id);
+    let mut scan_progress = ProgressCoalescer::system(|progress| {
+        let _ = emit_event(app_emit, "sync://progress", &progress);
+    });
+    scan_progress.push_event(crate::engine::ProgressEvent::Update(crate::engine::ProgressUpdate {
+        run_id: &scan_run_id,
+        pair_id: &pair.id,
+        phase: "scanning",
+        current: 0,
+        total: 0,
+        path: None,
+        message: Some("Scanning folders"),
+    }));
+    let baseline = db.load_sync_baseline(pair, &root_keys).map_err(|e| e.to_string())?;
+    let (plan, left, right) = build_fresh_plan_observed(
+        pair,
+        baseline.baseline.as_ref(),
+        cancel,
+        &mut |side, count, path| {
+            let msg = crate::engine::format_scan_progress_message(side, count);
+            scan_progress.push_event(crate::engine::ProgressEvent::Update(
+                crate::engine::ProgressUpdate {
+                    run_id: &scan_run_id,
+                    pair_id: &pair.id,
+                    phase: "scanning",
+                    current: 0,
+                    total: 0,
+                    path: (!path.is_empty()).then_some(path),
+                    message: Some(&msg),
+                },
+            ));
+        },
+    )?;
+    scan_progress.flush();
+    Ok(crate::engine::PreparedPlan {
+        plan,
+        preconditions: crate::engine::PlanPreconditions { left, right },
+        root_keys,
+        baseline_generation: baseline.generation,
+        baseline_revision: baseline.baseline.map(|b| b.revision),
+    })
+}
+
 pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: String) {
     let pair = match state
         .db
@@ -375,33 +428,8 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 return Ok(());
             }
 
-            let root_keys = crate::path_normalization::pair_root_keys(
-                std::path::Path::new(&pair.left_path),
-                std::path::Path::new(&pair.right_path),
-            )?;
-            let _ = emit_event(
-                &app_emit,
-                "sync://progress",
-                &crate::engine::SyncProgress {
-                    run_id: format!("bg-scan-{}", pair.id),
-                    pair_id: pair.id.clone(),
-                    phase: "scanning".into(),
-                    current: 0,
-                    total: 0,
-                    path: None,
-                    message: Some("Scanning folders".into()),
-                    report: None,
-                },
-            );
-            let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
-            let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
-            let mut prepared = crate::engine::PreparedPlan {
-                plan,
-                preconditions: crate::engine::PlanPreconditions { left, right },
-                root_keys,
-                baseline_generation: baseline.generation,
-                baseline_revision: baseline.baseline.map(|b| b.revision),
-            };
+            let mut prepared =
+                build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
             remove_equivalent_watch_copies(&mut prepared);
             let fingerprint = watch_plan_fingerprint(&pair, &prepared);
@@ -450,6 +478,7 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 use_recycle_bin: true,
                 conflict_resolutions: Default::default(),
                 prepared: Some(prepared),
+                prebuilt_fresh: true,
                 ..Default::default()
             };
 
@@ -565,34 +594,7 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
         let run_result = (|| -> Result<(), String> {
             let _permit = permit;
             let pair_name = pair.name.clone();
-
-            let root_keys = crate::path_normalization::pair_root_keys(
-                std::path::Path::new(&pair.left_path),
-                std::path::Path::new(&pair.right_path),
-            )?;
-            let _ = emit_event(
-                &app_emit,
-                "sync://progress",
-                &crate::engine::SyncProgress {
-                    run_id: format!("bg-scan-{}", pair.id),
-                    pair_id: pair.id.clone(),
-                    phase: "scanning".into(),
-                    current: 0,
-                    total: 0,
-                    path: None,
-                    message: Some("Scanning folders".into()),
-                    report: None,
-                },
-            );
-            let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
-            let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
-            let prepared = crate::engine::PreparedPlan {
-                plan,
-                preconditions: crate::engine::PlanPreconditions { left, right },
-                root_keys,
-                baseline_generation: baseline.generation,
-                baseline_revision: baseline.baseline.map(|b| b.revision),
-            };
+            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
             if pair.conflict_policy == ConflictPolicy::Ask
                 && plan_has_conflicts(&prepared.plan.actions)
@@ -610,6 +612,7 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
                 use_recycle_bin: true,
                 conflict_resolutions: Default::default(),
                 prepared: Some(prepared),
+                prebuilt_fresh: true,
                 ..Default::default()
             };
 
@@ -670,34 +673,7 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
             let _permit =
                 crate::commands::run::admit_manual_run(&work_coordinator, roots, &cancel)?;
             let pair_name = pair.name.clone();
-
-            let root_keys = crate::path_normalization::pair_root_keys(
-                std::path::Path::new(&pair.left_path),
-                std::path::Path::new(&pair.right_path),
-            )?;
-            let _ = emit_event(
-                &app_emit,
-                "sync://progress",
-                &crate::engine::SyncProgress {
-                    run_id: format!("bg-scan-{}", pair.id),
-                    pair_id: pair.id.clone(),
-                    phase: "scanning".into(),
-                    current: 0,
-                    total: 0,
-                    path: None,
-                    message: Some("Scanning folders".into()),
-                    report: None,
-                },
-            );
-            let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
-            let (plan, left, right) = build_preview(&pair, baseline.baseline.as_ref(), &cancel)?;
-            let prepared = crate::engine::PreparedPlan {
-                plan,
-                preconditions: crate::engine::PlanPreconditions { left, right },
-                root_keys,
-                baseline_generation: baseline.generation,
-                baseline_revision: baseline.baseline.map(|b| b.revision),
-            };
+            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
             if pair.conflict_policy == ConflictPolicy::Ask
                 && plan_has_conflicts(&prepared.plan.actions)
@@ -715,6 +691,7 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
                 use_recycle_bin: true,
                 conflict_resolutions: Default::default(),
                 prepared: Some(prepared),
+                prebuilt_fresh: true,
                 ..Default::default()
             };
 

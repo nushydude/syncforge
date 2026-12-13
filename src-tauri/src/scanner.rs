@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,10 +111,10 @@ pub struct CaseRename {
 
 /// Result of reconciling case-only aliases and validating unscanned name collisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReconciledMapping {
+pub struct ReconciledMapping<'a> {
     pub renames: Vec<CaseRename>,
-    pub left_entries: Vec<FileEntry>,
-    pub right_entries: Vec<FileEntry>,
+    pub left_entries: Cow<'a, [FileEntry]>,
+    pub right_entries: Cow<'a, [FileEntry]>,
     /// Maps projected relative path -> original scanned relative path on disk.
     pub left_disk_paths: HashMap<String, String>,
     /// Maps projected relative path -> original scanned relative path on disk.
@@ -173,12 +174,12 @@ fn join_relative(base: &Path, relative: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
-pub fn validate_name_mapping(
+pub fn validate_name_mapping<'a>(
     left_root: &Path,
     right_root: &Path,
-    left: &[FileEntry],
-    right: &[FileEntry],
-) -> Result<ReconciledMapping, String> {
+    left: &'a [FileEntry],
+    right: &'a [FileEntry],
+) -> Result<ReconciledMapping<'a>, String> {
     reconcile_name_mapping_cancellable(
         left_root,
         right_root,
@@ -195,27 +196,44 @@ pub fn validate_name_mapping(
 /// Reconciles case-only path mismatches between `left` and `right` and verifies
 /// that no scanned entry maps to an existing unscanned or linked entry on the opposite volume.
 #[allow(clippy::too_many_arguments)]
-pub fn reconcile_name_mapping_cancellable(
+pub fn reconcile_name_mapping_cancellable<'a>(
     left_root: &Path,
     right_root: &Path,
-    left: &[FileEntry],
-    right: &[FileEntry],
+    left: &'a [FileEntry],
+    right: &'a [FileEntry],
     mode: SyncMode,
     conflict_policy: ConflictPolicy,
     filters: &Filters,
     baseline: Option<&SyncBaseline>,
     cancel: &AtomicBool,
-) -> Result<ReconciledMapping, String> {
+) -> Result<ReconciledMapping<'a>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("scan cancelled".into());
     }
+    let left_folded = build_case_folded_order(left, cancel)?;
+    let right_folded = build_case_folded_order(right, cancel)?;
     #[cfg(windows)]
     {
-        validate_prospective_windows_names(left, right_root, "left", "right", cancel)?;
-        validate_prospective_windows_names(right, left_root, "right", "left", cancel)?;
+        validate_prospective_windows_names_order(
+            &left_folded,
+            right_root,
+            "left",
+            "right",
+            cancel,
+        )?;
+        validate_prospective_windows_names_order(
+            &right_folded,
+            left_root,
+            "right",
+            "left",
+            cancel,
+        )?;
     }
 
-    let candidates = collect_case_mismatch_candidates(left, right, cancel)?;
+    let candidates =
+        collect_case_mismatch_candidates(left, right, &left_folded, &right_folded, cancel)?;
+    drop(left_folded);
+    drop(right_folded);
 
     let (baseline_left, baseline_right): (HashSet<&str>, HashSet<&str>) = match baseline {
         Some(b) => b
@@ -484,12 +502,12 @@ fn choose_rename_side(
     }
 }
 
-fn project_entries(
-    entries: &[FileEntry],
+fn project_entries<'a>(
+    entries: &'a [FileEntry],
     renames: &[(String, String)],
-) -> (Vec<FileEntry>, HashMap<String, String>) {
+) -> (Cow<'a, [FileEntry]>, HashMap<String, String>) {
     if renames.is_empty() {
-        return (entries.to_vec(), HashMap::new());
+        return (Cow::Borrowed(entries), HashMap::new());
     }
     let mut projected = Vec::with_capacity(entries.len());
     let mut disk_paths = HashMap::new();
@@ -503,7 +521,18 @@ fn project_entries(
         projected.push(cloned);
     }
     projected.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    (projected, disk_paths)
+    (Cow::Owned(projected), disk_paths)
+}
+
+fn has_absent_ancestor(absent_dirs: &HashSet<&str>, path: &str) -> bool {
+    let mut current = path;
+    while let Some((parent, _)) = current.rsplit_once('/') {
+        if absent_dirs.contains(parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 fn verify_no_unscanned_collisions(
@@ -515,6 +544,8 @@ fn verify_no_unscanned_collisions(
     other_renames: &[(String, String)],
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let mut absent_dirs: HashSet<&str> = HashSet::new();
+    let track_absent = other_renames.is_empty();
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
@@ -523,6 +554,12 @@ fn verify_no_unscanned_collisions(
             .binary_search_by(|candidate| candidate.relative_path.cmp(&entry.relative_path))
             .is_ok()
         {
+            continue;
+        }
+        if track_absent && has_absent_ancestor(&absent_dirs, &entry.relative_path) {
+            if entry.is_dir {
+                absent_dirs.insert(entry.relative_path.as_str());
+            }
             continue;
         }
         let inverted = invert_renames_on_path(&entry.relative_path, other_renames);
@@ -535,7 +572,11 @@ fn verify_no_unscanned_collisions(
         for probe in &probes[..count] {
             let path = join_relative(other_root, probe);
             match std::fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if track_absent && entry.is_dir {
+                        absent_dirs.insert(entry.relative_path.as_str());
+                    }
+                }
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(format!(
                         "Cannot plan sync: {side_label} '{}' maps to an existing unscanned link on {other_label}. Remove or rename the link and try again.",
@@ -573,44 +614,53 @@ fn verify_no_unscanned_collisions(
 fn collect_case_mismatch_candidates(
     left: &[FileEntry],
     right: &[FileEntry],
+    left_folded: &CaseFoldedOrder<'_>,
+    right_folded: &CaseFoldedOrder<'_>,
     cancel: &AtomicBool,
 ) -> Result<Vec<(usize, usize)>, String> {
     if left.is_empty() || right.is_empty() {
         return Ok(Vec::new());
     }
-    let left_folded = build_case_folded_order(left)?;
-    let right_folded = build_case_folded_order(right)?;
 
     let mut candidates = Vec::new();
     let mut li = 0usize;
     let mut ri = 0usize;
-    while li < left_folded.len() && ri < right_folded.len() {
+    while li < left_folded.items.len() && ri < right_folded.items.len() {
         if cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
-        let l_head = &left_folded[li];
-        let r_head = &right_folded[ri];
+        let l_head = &left_folded.items[li];
+        let r_head = &right_folded.items[ri];
 
         let mut l_end = li + 1;
-        while l_end < left_folded.len()
-            && compare_case_folded_slices(l_head, &left_folded[l_end])? == std::cmp::Ordering::Equal
+        while l_end < left_folded.items.len()
+            && compare_case_folded_slices(
+                left_folded,
+                l_head,
+                left_folded,
+                &left_folded.items[l_end],
+            )? == std::cmp::Ordering::Equal
         {
             l_end += 1;
         }
         let mut r_end = ri + 1;
-        while r_end < right_folded.len()
-            && compare_case_folded_slices(r_head, &right_folded[r_end])?
-                == std::cmp::Ordering::Equal
+        while r_end < right_folded.items.len()
+            && compare_case_folded_slices(
+                right_folded,
+                r_head,
+                right_folded,
+                &right_folded.items[r_end],
+            )? == std::cmp::Ordering::Equal
         {
             r_end += 1;
         }
 
-        match compare_case_folded_slices(l_head, r_head)? {
+        match compare_case_folded_slices(left_folded, l_head, right_folded, r_head)? {
             std::cmp::Ordering::Less => li = l_end,
             std::cmp::Ordering::Greater => ri = r_end,
             std::cmp::Ordering::Equal => {
-                let l_group = &left_folded[li..l_end];
-                let r_group = &right_folded[ri..r_end];
+                let l_group = &left_folded.items[li..l_end];
+                let r_group = &right_folded.items[ri..r_end];
                 if l_group.len() == 1 && r_group.len() == 1 {
                     let l_idx = l_group[0].index;
                     let r_idx = r_group[0].index;
@@ -652,73 +702,126 @@ fn collect_case_mismatch_candidates(
 }
 
 #[cfg(windows)]
-struct CaseFoldedEntry<'a> {
+struct CaseFoldedItem<'a> {
     index: usize,
     raw: &'a str,
+    wide_offset: usize,
+    wide_len: u32,
+}
+
+#[cfg(windows)]
+struct CaseFoldedOrder<'a> {
+    items: Vec<CaseFoldedItem<'a>>,
     wide: Vec<u16>,
 }
 
+#[cfg(windows)]
+impl<'a> CaseFoldedOrder<'a> {
+    fn slice(&self, item: &CaseFoldedItem<'_>) -> &[u16] {
+        &self.wide[item.wide_offset..item.wide_offset + item.wide_len as usize]
+    }
+}
+
 #[cfg(not(windows))]
-struct CaseFoldedEntry<'a> {
+struct CaseFoldedItem<'a> {
     index: usize,
     raw: &'a str,
     lower: String,
 }
 
+#[cfg(not(windows))]
+struct CaseFoldedOrder<'a> {
+    items: Vec<CaseFoldedItem<'a>>,
+}
+
 #[cfg(windows)]
-fn build_case_folded_order(entries: &[FileEntry]) -> Result<Vec<CaseFoldedEntry<'_>>, String> {
+fn build_case_folded_order<'a>(
+    entries: &'a [FileEntry],
+    cancel: &AtomicBool,
+) -> Result<CaseFoldedOrder<'a>, String> {
     use std::os::windows::ffi::OsStrExt;
-    let mut items: Vec<CaseFoldedEntry<'_>> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| CaseFoldedEntry {
+    if entries.is_empty() {
+        return Ok(CaseFoldedOrder { items: Vec::new(), wide: Vec::new() });
+    }
+    let total_units: usize = entries.iter().map(|entry| entry.relative_path.len()).sum();
+    let mut wide = Vec::with_capacity(total_units);
+    let mut items = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if index.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        let wide_offset = wide.len();
+        wide.extend(std::ffi::OsStr::new(&entry.relative_path).encode_wide());
+        let wide_len = u32::try_from(wide.len() - wide_offset)
+            .map_err(|_| "Cannot safely compare a long file name".to_string())?;
+        items.push(CaseFoldedItem {
             index,
             raw: entry.relative_path.as_str(),
-            wide: std::ffi::OsStr::new(&entry.relative_path).encode_wide().collect(),
-        })
-        .collect();
+            wide_offset,
+            wide_len,
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
     let mut failed = false;
-    items.sort_by(|a, b| match compare_windows_ordinal(&a.wide, &b.wide) {
-        Ok(std::cmp::Ordering::Equal) => a.raw.cmp(b.raw),
-        Ok(ord) => ord,
-        Err(_) => {
-            failed = true;
-            std::cmp::Ordering::Equal
+    items.sort_by(|a, b| {
+        let a_wide = &wide[a.wide_offset..a.wide_offset + a.wide_len as usize];
+        let b_wide = &wide[b.wide_offset..b.wide_offset + b.wide_len as usize];
+        match compare_windows_ordinal(a_wide, b_wide) {
+            Ok(std::cmp::Ordering::Equal) => a.raw.cmp(b.raw),
+            Ok(ord) => ord,
+            Err(_) => {
+                failed = true;
+                std::cmp::Ordering::Equal
+            }
         }
     });
     if failed {
         return Err("Cannot safely compare file names on this Windows filesystem".into());
     }
-    Ok(items)
+    Ok(CaseFoldedOrder { items, wide })
 }
 
 #[cfg(not(windows))]
-fn build_case_folded_order(entries: &[FileEntry]) -> Result<Vec<CaseFoldedEntry<'_>>, String> {
-    let mut items: Vec<CaseFoldedEntry<'_>> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| CaseFoldedEntry {
+fn build_case_folded_order<'a>(
+    entries: &'a [FileEntry],
+    cancel: &AtomicBool,
+) -> Result<CaseFoldedOrder<'a>, String> {
+    if entries.is_empty() {
+        return Ok(CaseFoldedOrder { items: Vec::new() });
+    }
+    let mut items = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if index.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
+        items.push(CaseFoldedItem {
             index,
             raw: entry.relative_path.as_str(),
             lower: entry.relative_path.to_lowercase(),
-        })
-        .collect();
+        });
+    }
     items.sort_by(|a, b| a.lower.cmp(&b.lower).then_with(|| a.raw.cmp(b.raw)));
-    Ok(items)
+    Ok(CaseFoldedOrder { items })
 }
 
 #[cfg(windows)]
 fn compare_case_folded_slices(
-    a: &CaseFoldedEntry<'_>,
-    b: &CaseFoldedEntry<'_>,
+    a_order: &CaseFoldedOrder<'_>,
+    a: &CaseFoldedItem<'_>,
+    b_order: &CaseFoldedOrder<'_>,
+    b: &CaseFoldedItem<'_>,
 ) -> Result<std::cmp::Ordering, String> {
-    compare_windows_ordinal(&a.wide, &b.wide)
+    compare_windows_ordinal(a_order.slice(a), b_order.slice(b))
 }
 
 #[cfg(not(windows))]
 fn compare_case_folded_slices(
-    a: &CaseFoldedEntry<'_>,
-    b: &CaseFoldedEntry<'_>,
+    _a_order: &CaseFoldedOrder<'_>,
+    a: &CaseFoldedItem<'_>,
+    _b_order: &CaseFoldedOrder<'_>,
+    b: &CaseFoldedItem<'_>,
 ) -> Result<std::cmp::Ordering, String> {
     Ok(a.lower.cmp(&b.lower))
 }
@@ -750,7 +853,7 @@ fn compare_windows_ordinal(a: &[u16], b: &[u16]) -> Result<std::cmp::Ordering, S
 // Windows ordinal comparison reflects the platform's case mapping. A pair of
 // distinct incoming spellings may collide even while both targets are absent.
 // Until destination directory semantics are known, reject that ambiguity.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn validate_prospective_windows_names(
     entries: &[FileEntry],
     target_root: &Path,
@@ -761,13 +864,28 @@ fn validate_prospective_windows_names(
     if entries.len() < 2 {
         return Ok(());
     }
-    let names = build_case_folded_order(entries)?;
-    for pair in names.windows(2) {
-        if cancel.load(Ordering::Relaxed) {
+    let names = build_case_folded_order(entries, cancel)?;
+    validate_prospective_windows_names_order(&names, target_root, side_label, other_label, cancel)
+}
+
+#[cfg(windows)]
+fn validate_prospective_windows_names_order(
+    names: &CaseFoldedOrder<'_>,
+    target_root: &Path,
+    side_label: &str,
+    other_label: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if names.items.len() < 2 {
+        return Ok(());
+    }
+    for (idx, pair) in names.items.windows(2).enumerate() {
+        if idx.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
             return Err("scan cancelled".into());
         }
         if pair[0].raw != pair[1].raw
-            && compare_windows_ordinal(&pair[0].wide, &pair[1].wide)? == std::cmp::Ordering::Equal
+            && compare_windows_ordinal(names.slice(&pair[0]), names.slice(&pair[1]))?
+                == std::cmp::Ordering::Equal
         {
             let mut parent = target_root.to_path_buf();
             for (a, b) in pair[0].raw.split('/').zip(pair[1].raw.split('/')) {
@@ -865,6 +983,7 @@ mod scan_test_hooks {
     }
 
     static SCAN_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
+    static SCAN_COUNTING_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub fn record_scan_invocation() {
         if COUNT_SCANS.with(|c| c.get()) {
@@ -899,6 +1018,7 @@ mod scan_test_hooks {
     where
         F: FnOnce() -> R,
     {
+        let _guard = SCAN_COUNTING_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_scan_invocations();
         COUNT_SCANS.with(|c| c.set(true));
         let result = f();
@@ -1518,5 +1638,74 @@ mod tests {
         } else {
             assert!(res.is_ok());
         }
+    }
+
+    #[test]
+    fn reconcile_borrows_entries_when_no_renames_needed() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("sub/file.txt"), b"hello").unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let r = scan_directory(&right, &Filters::default()).unwrap();
+        let reconciled = reconcile_name_mapping_cancellable(
+            &left,
+            &right,
+            &l.entries,
+            &r.entries,
+            SyncMode::Echo,
+            ConflictPolicy::Left,
+            &Filters::default(),
+            None,
+            &NEVER_CANCEL,
+        )
+        .unwrap();
+
+        assert!(reconciled.renames.is_empty());
+        assert!(matches!(reconciled.left_entries, Cow::Borrowed(_)));
+        assert!(matches!(reconciled.right_entries, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn verify_no_unscanned_collisions_skips_absent_subtrees_and_detects_filtered_files() {
+        let root = TempDir::new().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        fs::create_dir_all(left.join("absent/nested/deep")).unwrap();
+        fs::write(left.join("absent/nested/deep/a.txt"), b"a").unwrap();
+        fs::create_dir_all(left.join("present")).unwrap();
+        fs::write(left.join("present/ok.txt"), b"ok").unwrap();
+
+        fs::create_dir_all(right.join("present")).unwrap();
+
+        let l = scan_directory(&left, &Filters::default()).unwrap();
+        let r = scan_directory(&right, &Filters::default()).unwrap();
+        verify_no_unscanned_collisions(
+            "left",
+            "right",
+            &l.entries,
+            &r.entries,
+            &right,
+            &[],
+            &NEVER_CANCEL,
+        )
+        .unwrap();
+
+        // An unscanned file inside an existing folder must still be detected.
+        fs::write(right.join("present/ok.txt"), b"filtered-on-right").unwrap();
+        let err = verify_no_unscanned_collisions(
+            "left",
+            "right",
+            &l.entries,
+            &r.entries,
+            &right,
+            &[],
+            &NEVER_CANCEL,
+        )
+        .unwrap_err();
+        assert!(err.contains("present/ok.txt"), "{err}");
     }
 }
