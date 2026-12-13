@@ -514,8 +514,20 @@ fn ensure_parent_dirs(
     right: &[FileEntry],
     options: &DiffOptions<'_>,
 ) {
-    let mut planned_right = HashSet::new();
-    let mut planned_left = HashSet::new();
+    let mut planned_right: HashSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::CreateDirRight { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut planned_left: HashSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::CreateDirLeft { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
     let mut additions = Vec::new();
 
     for action in actions.iter() {

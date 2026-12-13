@@ -817,3 +817,21 @@ fn newer_wins_keeps_newer_modified_file_against_delete() {
     );
     assert!(has_copy_ltr(&plan, "doc.txt"));
 }
+
+#[test]
+fn echo_does_not_duplicate_create_dir_when_new_directory_contains_files() {
+    let plan = plan(
+        SyncMode::Echo,
+        ConflictPolicy::Left,
+        &[dir("folder"), file("folder/nested.txt", 5, 10)],
+        &[],
+        None,
+    );
+    let mkdir_count = plan
+        .actions
+        .iter()
+        .filter(|a| matches!(a, SyncAction::CreateDirRight { path } if path == "folder"))
+        .count();
+    assert_eq!(mkdir_count, 1);
+    assert!(has_copy_ltr(&plan, "folder/nested.txt"));
+}
