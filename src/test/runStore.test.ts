@@ -794,4 +794,85 @@ describe("runStore", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not lock out Run sync behind reviewRequired when a fresh run fails", async () => {
+    vi.mocked(runApi.runPair)
+      .mockRejectedValueOnce(new Error("Preview needs refreshing: edge error"))
+      .mockResolvedValueOnce(sampleReport);
+
+    const first = await runSelectedPair(samplePair);
+    expect(first).toBeNull();
+    expect(runOf("pair-1")?.status).toBe("failed");
+    expect(pairsStore.getPairPreview(samplePair.id).reviewRequired).toBeFalsy();
+
+    expect(enqueuePairRun(samplePair)).toBe(true);
+    await vi.waitFor(() => expect(runOf("pair-1")?.status).toBe("completed"));
+    expect(runApi.runPair).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps fresh ask-mode runs with zero conflicts on the fresh path without lockout", async () => {
+    const askPair = { ...samplePair, conflictPolicy: "ask" as const };
+    vi.mocked(previewApi.previewPair).mockResolvedValueOnce({
+      pairId: askPair.id,
+      planId: "ask-no-conflicts",
+      scannedLeft: 1,
+      scannedRight: 1,
+      actions: [],
+      conflictCount: 0,
+    });
+    vi.mocked(runApi.runPair)
+      .mockRejectedValueOnce(new Error("Preview needs refreshing: transient"))
+      .mockResolvedValueOnce(sampleReport);
+
+    enqueuePairRun(askPair);
+    await vi.waitFor(() => expect(runOf(askPair.id)?.status).toBe("failed"));
+    expect(runApi.runPair).toHaveBeenNthCalledWith(
+      1,
+      askPair,
+      expect.objectContaining({ intent: { kind: "fresh" } }),
+    );
+    expect(pairsStore.getPairPreview(askPair.id).reviewRequired).toBeFalsy();
+
+    vi.mocked(previewApi.previewPair).mockResolvedValueOnce({
+      pairId: askPair.id,
+      planId: "ask-no-conflicts-2",
+      scannedLeft: 1,
+      scannedRight: 1,
+      actions: [],
+      conflictCount: 0,
+    });
+    expect(enqueuePairRun(askPair)).toBe(true);
+    await vi.waitFor(() => expect(runOf(askPair.id)?.status).toBe("completed"));
+  });
+
+  it("locks reviewed conflict-resolution failures behind reviewRequired but leaves completedWithErrors fresh runs runnable", async () => {
+    vi.mocked(previewApi.previewPair).mockResolvedValueOnce(conflictPlan);
+    vi.mocked(runApi.runPair).mockRejectedValueOnce(
+      new Error("Preview needs refreshing: target changed"),
+    );
+
+    enqueuePairRun({
+      ...samplePair,
+      mode: "synchronize",
+      conflictPolicy: "ask",
+    });
+    await vi.waitFor(() => expect(getRunState().pendingConflicts).toBeTruthy());
+    setConflictResolution("both.txt", "left");
+    const failedReviewed = await confirmConflictResolutionAndRun();
+    expect(failedReviewed).toBeNull();
+    expect(pairsStore.getPairPreview(samplePair.id).reviewRequired).toBe(true);
+    expect(enqueuePairRun(samplePair)).toBe(false);
+
+    resetRunStoreForTests();
+    pairsStore.resetPairsStoreForTests();
+    vi.mocked(runApi.runPair).mockResolvedValue({
+      ...sampleReport,
+      status: "completedWithErrors",
+      errors: ["a.txt: source changed after scan at a.txt"],
+    });
+    const partial = await runSelectedPair(samplePair);
+    expect(partial?.status).toBe("completedWithErrors");
+    expect(pairsStore.getPairPreview(samplePair.id).reviewRequired).toBeFalsy();
+    expect(enqueuePairRun(samplePair)).toBe(true);
+  });
 });
