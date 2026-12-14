@@ -541,9 +541,12 @@ async function executeRun(
       // Never keep progress adopted from another run in the failed record.
       progress: null,
     });
+    const hasConflictChoices =
+      options.conflictResolutions !== undefined &&
+      Object.keys(options.conflictResolutions).length > 0;
     if (
-      isPreviewRefreshRequired(message) ||
-      options.intent.kind === "reviewed"
+      options.intent.kind === "reviewed" ||
+      (isPreviewRefreshRequired(message) && hasConflictChoices)
     ) {
       requireFreshPreview(
         pair.id,

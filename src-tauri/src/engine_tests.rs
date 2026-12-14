@@ -1337,3 +1337,105 @@ fn prebuilt_fresh_run_skips_redundant_rescan_and_hashing() {
     assert_eq!(report.files_copied, 1);
     assert_eq!(report.files_deleted, 1);
 }
+
+#[test]
+fn fresh_run_continues_past_source_changed_after_scan_when_continue_on_error() {
+    let data_dir = TempDir::new().unwrap();
+    let db =
+        Mutex::new(crate::persistence::Database::open(&data_dir.path().join("test.db")).unwrap());
+    let left_dir = data_dir.path().join("left");
+    let right_dir = data_dir.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(left_dir.join("b.txt"), b"bravo").unwrap();
+
+    let mut pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    pair.continue_on_error = true;
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut mutated = false;
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            if !mutated {
+                if let ProgressEvent::Update(update) = event {
+                    if update.phase == "running" && update.path == Some("a.txt") {
+                        mutated = true;
+                        fs::write(left_dir.join("a.txt"), b"alpha-changed-live").unwrap();
+                    }
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    assert!(mutated);
+    assert_eq!(report.status, RunStatus::CompletedWithErrors);
+    assert_eq!(report.files_copied, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("a.txt"), "{:?}", report.errors);
+    assert!(!report.errors[0].contains("Preview needs refreshing"), "{:?}", report.errors);
+    assert!(!report.errors[0].contains("Preview is stale"), "{:?}", report.errors);
+    assert!(!right_dir.join("a.txt").exists());
+    assert_eq!(fs::read(right_dir.join("b.txt")).unwrap(), b"bravo");
+
+    let items = db.lock().unwrap().list_run_items(&report.run_id).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items.iter().find(|i| i.path == "a.txt").unwrap().status, "failed");
+    assert_eq!(items.iter().find(|i| i.path == "b.txt").unwrap().status, "completed");
+}
+
+#[test]
+fn fresh_run_stops_on_source_changed_after_scan_when_stop_on_error() {
+    let data_dir = TempDir::new().unwrap();
+    let db =
+        Mutex::new(crate::persistence::Database::open(&data_dir.path().join("test.db")).unwrap());
+    let left_dir = data_dir.path().join("left");
+    let right_dir = data_dir.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(left_dir.join("b.txt"), b"bravo").unwrap();
+
+    let mut pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    pair.continue_on_error = false;
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            if let ProgressEvent::Update(update) = event {
+                if update.phase == "running" && update.path == Some("a.txt") {
+                    fs::write(left_dir.join("a.txt"), b"alpha-changed-live").unwrap();
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.status, RunStatus::Failed);
+    assert_eq!(report.files_copied, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert!(!report.errors[0].contains("Preview needs refreshing"), "{:?}", report.errors);
+    assert!(!right_dir.join("a.txt").exists());
+    assert!(!right_dir.join("b.txt").exists());
+}

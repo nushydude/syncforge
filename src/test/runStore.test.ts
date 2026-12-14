@@ -794,4 +794,19 @@ describe("runStore", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not lock out Run sync behind reviewRequired when a fresh run fails", async () => {
+    vi.mocked(runApi.runPair)
+      .mockRejectedValueOnce(new Error("Preview needs refreshing: edge error"))
+      .mockResolvedValueOnce(sampleReport);
+
+    const first = await runSelectedPair(samplePair);
+    expect(first).toBeNull();
+    expect(runOf("pair-1")?.status).toBe("failed");
+    expect(pairsStore.getPairPreview(samplePair.id).reviewRequired).toBeFalsy();
+
+    expect(enqueuePairRun(samplePair)).toBe(true);
+    await vi.waitFor(() => expect(runOf("pair-1")?.status).toBe("completed"));
+    expect(runApi.runPair).toHaveBeenCalledTimes(2);
+  });
 });

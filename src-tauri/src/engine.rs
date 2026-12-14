@@ -925,25 +925,27 @@ where
         }
     };
     let PreparedPlan { mut plan, preconditions, .. } = prepared;
-    // Old cached plans may still contain recursive directory deletions.
-    for action in &mut plan.actions {
-        if cancel.load(Ordering::Relaxed) {
-            return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
-        }
-        let candidate = match action {
-            SyncAction::DeleteLeft { path } => Some((left_root, path.clone())),
-            SyncAction::DeleteRight { path } => Some((right_root, path.clone())),
-            _ => None,
-        };
-        if let Some((root, path)) = candidate {
-            match fs::symlink_metadata(join_relative(root, &path)) {
-                Ok(metadata) if metadata.is_dir() || metadata.file_type().is_symlink() => {
-                    return Err(format!("Preview needs refreshing: planned file changed to a directory or link at {path}"));
+    if is_reviewed {
+        // Old cached plans may still contain recursive directory deletions.
+        for action in &mut plan.actions {
+            if cancel.load(Ordering::Relaxed) {
+                return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
+            }
+            let candidate = match action {
+                SyncAction::DeleteLeft { path } => Some((left_root, path.clone())),
+                SyncAction::DeleteRight { path } => Some((right_root, path.clone())),
+                _ => None,
+            };
+            if let Some((root, path)) = candidate {
+                match fs::symlink_metadata(join_relative(root, &path)) {
+                    Ok(metadata) if metadata.is_dir() || metadata.file_type().is_symlink() => {
+                        return Err(format!("Preview needs refreshing: planned file changed to a directory or link at {path}"));
+                    }
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(format!("Cannot inspect planned deletion: {error}"))
+                    }
+                    _ => {}
                 }
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("Cannot inspect planned deletion: {error}"))
-                }
-                _ => {}
             }
         }
     }
@@ -1059,12 +1061,20 @@ where
             );
         }
 
-        if path_normalization::pair_root_keys(left_root, right_root)
-            .map_err(|e| format!("Preview needs refreshing: {e}"))?
-            != root_keys
-        {
-            flush_run_items(db, &mut run_items)?;
-            return Err("Preview needs refreshing: sync roots changed during execution".into());
+        match path_normalization::pair_root_keys(left_root, right_root) {
+            Ok(current_keys) if current_keys == root_keys => {}
+            Ok(_) => {
+                flush_run_items(db, &mut run_items)?;
+                return Err(if is_reviewed {
+                    "Preview needs refreshing: sync roots changed during execution".into()
+                } else {
+                    "Sync roots changed during execution".into()
+                });
+            }
+            Err(e) => {
+                flush_run_items(db, &mut run_items)?;
+                return Err(if is_reviewed { format!("Preview needs refreshing: {e}") } else { e });
+            }
         }
         let current = index as u32 + 1;
         last_current = current;
@@ -1097,8 +1107,8 @@ where
                     cancel,
                 ),
                 Err(error) => {
-                    flush_run_items(db, &mut run_items)?;
                     if matches!(error, PreconditionError::Cancelled) {
+                        flush_run_items(db, &mut run_items)?;
                         return finish_cancelled(
                             db,
                             pair,
@@ -1111,7 +1121,11 @@ where
                             last_executed_path.map(str::to_owned),
                         );
                     }
-                    return Err(format!("Preview needs refreshing: {error}"));
+                    if is_reviewed {
+                        flush_run_items(db, &mut run_items)?;
+                        return Err(format!("Preview needs refreshing: {error}"));
+                    }
+                    Err(format_fresh_precondition_error(&error))
                 }
             }
         };
@@ -1556,6 +1570,20 @@ enum PreconditionError {
     FileAccess(String),
     #[error("{0}")]
     UnsafePlan(String),
+}
+
+fn format_fresh_precondition_error(error: &PreconditionError) -> String {
+    match error {
+        PreconditionError::Cancelled => "run cancelled".into(),
+        PreconditionError::UnsafePlan(msg) => {
+            let body = msg.strip_prefix("Preview is stale: ").unwrap_or(msg.as_str());
+            body.replace(" changed at ", " changed after scan at ")
+                .replace(" disappeared at ", " disappeared after scan at ")
+        }
+        PreconditionError::FileAccess(msg) => {
+            msg.strip_prefix("Preview validation failed ").unwrap_or(msg.as_str()).to_string()
+        }
+    }
 }
 
 fn disk_path_for_validation(
