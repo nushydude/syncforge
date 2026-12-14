@@ -1439,3 +1439,255 @@ fn fresh_run_stops_on_source_changed_after_scan_when_stop_on_error() {
     assert!(!right_dir.join("a.txt").exists());
     assert!(!right_dir.join("b.txt").exists());
 }
+
+fn try_create_symlink_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(1314) => false,
+            Err(err) => panic!("unexpected symlink_file error: {err}"),
+        }
+    }
+}
+
+#[test]
+fn fresh_run_symlink_and_directory_deletion_safety() {
+    let temp = TempDir::new().unwrap();
+    let outside = temp.path().join("outside.txt");
+    fs::write(&outside, b"keep-me").unwrap();
+    let link = temp.path().join("link.txt");
+    if try_create_symlink_file(&outside, &link) {
+        let err = delete_path(&link, false).unwrap_err();
+        assert!(err.to_string().contains("symbolic link removal blocked"), "{err}");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-me");
+
+        let copy_err = safe_copy_file_cancellable(
+            &link,
+            &temp.path().join("dest.txt"),
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(copy_err.to_string().contains("source is a link"), "{copy_err}");
+        assert!(!temp.path().join("dest.txt").exists());
+    }
+
+    // Fresh DeleteRight refuses when a planned file becomes a directory or symlink after scan.
+    let db = Mutex::new(crate::persistence::Database::open(&temp.path().join("test.db")).unwrap());
+    let left_dir = temp.path().join("left");
+    let right_dir = temp.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"ok").unwrap();
+    fs::write(right_dir.join("extra.txt"), b"stale").unwrap();
+    fs::write(right_dir.join("swap.txt"), b"victim").unwrap();
+
+    let pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut mutated = false;
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            if !mutated {
+                if let ProgressEvent::Update(update) = event {
+                    if update.phase == "running" && update.path == Some("extra.txt") {
+                        mutated = true;
+                        // Replace extra.txt with a directory; swap.txt's opposite side gets a dangling symlink if supported.
+                        fs::remove_file(right_dir.join("extra.txt")).unwrap();
+                        fs::create_dir(right_dir.join("extra.txt")).unwrap();
+                        fs::write(right_dir.join("extra.txt/protected.txt"), b"keep").unwrap();
+                        let _ = try_create_symlink_file(
+                            &temp.path().join("dangling-target"),
+                            &left_dir.join("swap.txt"),
+                        );
+                    }
+                }
+            }
+        },
+    )
+    .unwrap();
+
+    assert!(mutated);
+    assert_eq!(report.status, RunStatus::CompletedWithErrors);
+    assert!(right_dir.join("extra.txt/protected.txt").exists());
+    assert_eq!(fs::read(right_dir.join("a.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn fresh_synchronize_retains_baseline_when_post_scan_change_occurs() {
+    let temp = TempDir::new().unwrap();
+    let left_dir = temp.path().join("left");
+    let right_dir = temp.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("base.txt"), b"base").unwrap();
+
+    let db = Mutex::new(crate::persistence::Database::open(&temp.path().join("test.db")).unwrap());
+    let mut pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Synchronize,
+        crate::models::ConflictPolicy::Left,
+    );
+    pair.continue_on_error = true;
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let init = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(init.status, RunStatus::Completed);
+    let keys = path_normalization::pair_root_keys(&left_dir, &right_dir).unwrap();
+    let rev_before = db.load_sync_baseline(&pair, &keys).unwrap().baseline.unwrap().revision;
+
+    fs::write(left_dir.join("live.txt"), b"v1").unwrap();
+    fs::write(left_dir.join("ok.txt"), b"ok").unwrap();
+    let mut mutated = false;
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            if !mutated {
+                if let ProgressEvent::Update(update) = event {
+                    if update.phase == "running" && update.path == Some("live.txt") {
+                        mutated = true;
+                        fs::write(left_dir.join("live.txt"), b"v2-changed-live").unwrap();
+                    }
+                }
+            }
+        },
+    )
+    .unwrap();
+    assert!(mutated);
+    assert_eq!(report.status, RunStatus::CompletedWithErrors);
+    assert_eq!(report.files_copied, 1);
+    assert_eq!(db.load_sync_baseline(&pair, &keys).unwrap().baseline.unwrap().revision, rev_before);
+}
+
+#[test]
+fn prebuilt_fresh_run_handles_post_scan_change_per_item_and_prefixes_path() {
+    let temp = TempDir::new().unwrap();
+    let left_dir = temp.path().join("left");
+    let right_dir = temp.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(left_dir.join("b.txt"), b"bravo").unwrap();
+
+    let db = Mutex::new(crate::persistence::Database::open(&temp.path().join("test.db")).unwrap());
+    let mut pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    pair.continue_on_error = true;
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let (plan, left_pre, right_pre) = crate::commands::preview::build_fresh_plan_observed(
+        &pair,
+        None,
+        &cancel,
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
+
+    fs::write(left_dir.join("a.txt"), b"alpha-changed-before-run").unwrap();
+    let report = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions {
+            prepared: Some(prepared),
+            prebuilt_fresh: true,
+            use_recycle_bin: false,
+            ..Default::default()
+        },
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.status, RunStatus::CompletedWithErrors);
+    assert_eq!(report.files_copied, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].starts_with("a.txt: "), "{:?}", report.errors);
+    assert!(!report.errors[0].contains("Preview needs refreshing"), "{:?}", report.errors);
+    assert_eq!(fs::read(right_dir.join("b.txt")).unwrap(), b"bravo");
+}
+
+#[test]
+fn reviewed_run_aborts_globally_on_mid_run_source_change_even_when_continue_on_error() {
+    let temp = TempDir::new().unwrap();
+    let left_dir = temp.path().join("left");
+    let right_dir = temp.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("a.txt"), b"alpha").unwrap();
+    fs::write(left_dir.join("b.txt"), b"bravo").unwrap();
+
+    let db = Mutex::new(crate::persistence::Database::open(&temp.path().join("test.db")).unwrap());
+    let mut pair = make_pair(
+        &left_dir,
+        &right_dir,
+        crate::models::SyncMode::Echo,
+        crate::models::ConflictPolicy::Left,
+    );
+    pair.continue_on_error = true;
+    db.lock().unwrap().save_pair(&pair).unwrap();
+
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let (plan, left_pre, right_pre) =
+        crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
+
+    let err = run_pair_impl(
+        &db,
+        &pair,
+        RunOptions { prepared: Some(prepared), use_recycle_bin: false, ..Default::default() },
+        &cancel,
+        |event| {
+            if let ProgressEvent::Update(update) = event {
+                if update.phase == "running" && update.path == Some("a.txt") {
+                    fs::write(left_dir.join("a.txt"), b"alpha-changed-mid-run").unwrap();
+                }
+            }
+        },
+    )
+    .unwrap_err();
+
+    assert!(err.starts_with("Preview needs refreshing:"), "{err}");
+    assert!(!right_dir.join("a.txt").exists());
+    assert!(!right_dir.join("b.txt").exists());
+}
+
+#[test]
+fn fresh_precondition_file_access_error_omits_duplicate_path_prefix() {
+    let err = PreconditionError::file_access_at("a.txt", "Permission denied");
+    assert_eq!(format_fresh_precondition_error(&err), "Permission denied");
+    assert!(err.to_string().starts_with("Preview validation failed at a.txt:"));
+}

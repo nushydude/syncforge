@@ -541,13 +541,7 @@ async function executeRun(
       // Never keep progress adopted from another run in the failed record.
       progress: null,
     });
-    const hasConflictChoices =
-      options.conflictResolutions !== undefined &&
-      Object.keys(options.conflictResolutions).length > 0;
-    if (
-      options.intent.kind === "reviewed" ||
-      (isPreviewRefreshRequired(message) && hasConflictChoices)
-    ) {
+    if (options.intent.kind === "reviewed") {
       requireFreshPreview(
         pair.id,
         "Preview needs refreshing: review a new preview before syncing.",
@@ -663,21 +657,23 @@ async function resolveConflictsThenRun(
       emit();
       return null;
     }
-    return await executeRun(
-      pair,
-      { ...options, intent: { kind: "reviewed", planId } },
-      pairEditRevision,
-    );
+    const nextOptions =
+      options.intent.kind === "reviewed"
+        ? { ...options, intent: { kind: "reviewed" as const, planId } }
+        : options;
+    return await executeRun(pair, nextOptions, pairEditRevision);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     finishRun(pair.id, "failed", {
       error: message,
     });
-    if (isPreviewRefreshRequired(message)) {
+    if (options.intent.kind === "reviewed") {
       requireFreshPreview(
         pair.id,
         "Preview needs refreshing: review a new preview before syncing.",
       );
+    } else {
+      clearPairPreview(pair.id);
     }
     emit();
     return null;

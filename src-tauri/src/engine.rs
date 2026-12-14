@@ -260,6 +260,10 @@ fn safe_copy_file_cancellable(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     ensure_parent(dest)?;
+    let src_before = fs::symlink_metadata(src)?;
+    if src_before.file_type().is_symlink() || !src_before.is_file() {
+        return Err(io::Error::other("source is a link or directory"));
+    }
     let dest_before = match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || meta.is_dir() {
@@ -364,11 +368,14 @@ fn safe_copy_file_cancellable(
 }
 
 pub fn delete_path(path: &Path, use_recycle_bin: bool) -> io::Result<()> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
         Err(error) => return Err(error),
     };
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other("symbolic link removal blocked"));
+    }
     if metadata.is_dir() {
         // A plan never proves membership of an entire physical subtree. In particular,
         // filters and files added after scanning must not be removed recursively.
@@ -756,6 +763,9 @@ where
         return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
     }
 
+    if !is_reviewed && !conflict_resolutions.is_empty() {
+        return Err("Preview needs refreshing: conflict choices require a reviewed plan".into());
+    }
     let root_keys = crate::path_normalization::pair_root_keys(left_root, right_root)?;
     let baseline = db.load_sync_baseline(pair, &root_keys).map_err(|e| e.to_string())?;
     let prepared = if let Some(prepared) = prepared {
@@ -765,7 +775,11 @@ where
                 != baseline.baseline.as_ref().map(|b| b.revision.as_str())
             || prepared.plan.pair_id != pair.id
         {
-            return Err("Preview needs refreshing: roots or baseline changed".into());
+            return Err(if is_reviewed {
+                "Preview needs refreshing: roots or baseline changed".into()
+            } else {
+                "Sync roots or baseline changed before execution".into()
+            });
         }
         if prebuilt_fresh {
             prepared
@@ -894,9 +908,6 @@ where
             prepared
         }
     } else {
-        if !conflict_resolutions.is_empty() {
-            return Err("Preview needs refreshing: conflict choices require a reviewed plan".into());
-        }
         let (plan, left, right) = crate::commands::preview::build_fresh_plan_observed(
             pair,
             baseline.baseline.as_ref(),
@@ -927,7 +938,7 @@ where
     let PreparedPlan { mut plan, preconditions, .. } = prepared;
     if is_reviewed {
         // Old cached plans may still contain recursive directory deletions.
-        for action in &mut plan.actions {
+        for action in &plan.actions {
             if cancel.load(Ordering::Relaxed) {
                 return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
             }
@@ -953,7 +964,11 @@ where
     if plan.requires_attention
         && matches!(pair.mode, crate::models::SyncMode::Echo | crate::models::SyncMode::Synchronize)
     {
-        return Err("Preview needs refreshing: content verification requires attention. Fix file access and preview again.".into());
+        return Err(if is_reviewed {
+            "Preview needs refreshing: content verification requires attention. Fix file access and preview again.".into()
+        } else {
+            "Sync cannot continue: content verification requires attention. Fix file access and try again.".into()
+        });
     }
 
     let precondition_index = Some(PreconditionIndex::new_cancellable_with_actions(
@@ -1562,26 +1577,79 @@ impl<'a> PreconditionIndex<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PreconditionFailureKind {
+    Changed,
+    Disappeared,
+    ContentChanged,
+    Symlink,
+}
+
 #[derive(Debug, thiserror::Error)]
 enum PreconditionError {
     #[error("validation cancelled")]
     Cancelled,
-    #[error("{0}")]
-    FileAccess(String),
-    #[error("{0}")]
-    UnsafePlan(String),
+    #[error("Preview validation failed {context}: {detail}")]
+    FileAccess { context: String, detail: String, action_scoped: bool },
+    #[error("Preview is stale: {}", .message)]
+    UnsafePlan { label: String, path: String, kind: PreconditionFailureKind, message: String },
+}
+
+impl PreconditionError {
+    fn unsafe_plan(
+        label: impl Into<String>,
+        path: impl Into<String>,
+        kind: PreconditionFailureKind,
+    ) -> Self {
+        let label = label.into();
+        let path = path.into();
+        let message = match kind {
+            PreconditionFailureKind::Changed => format!("{label} changed at {path}"),
+            PreconditionFailureKind::Disappeared => format!("{label} disappeared at {path}"),
+            PreconditionFailureKind::ContentChanged => {
+                format!("{label} content changed at {path}")
+            }
+            PreconditionFailureKind::Symlink => format!("{label} is a symbolic link at {path}"),
+        };
+        Self::UnsafePlan { label, path, kind, message }
+    }
+
+    fn file_access_at(path: &str, detail: impl ToString) -> Self {
+        Self::FileAccess {
+            context: format!("at {path}"),
+            detail: detail.to_string(),
+            action_scoped: true,
+        }
+    }
+
+    fn file_access_subtree(directory: &str, detail: impl ToString) -> Self {
+        Self::FileAccess {
+            context: format!("while scanning {directory}"),
+            detail: detail.to_string(),
+            action_scoped: false,
+        }
+    }
 }
 
 fn format_fresh_precondition_error(error: &PreconditionError) -> String {
     match error {
         PreconditionError::Cancelled => "run cancelled".into(),
-        PreconditionError::UnsafePlan(msg) => {
-            let body = msg.strip_prefix("Preview is stale: ").unwrap_or(msg.as_str());
-            body.replace(" changed at ", " changed after scan at ")
-                .replace(" disappeared at ", " disappeared after scan at ")
-        }
-        PreconditionError::FileAccess(msg) => {
-            msg.strip_prefix("Preview validation failed ").unwrap_or(msg.as_str()).to_string()
+        PreconditionError::UnsafePlan { label, path, kind, .. } => match kind {
+            PreconditionFailureKind::Changed => format!("{label} changed after scan at {path}"),
+            PreconditionFailureKind::Disappeared => {
+                format!("{label} disappeared after scan at {path}")
+            }
+            PreconditionFailureKind::ContentChanged => {
+                format!("{label} content changed after scan at {path}")
+            }
+            PreconditionFailureKind::Symlink => format!("{label} is a symbolic link at {path}"),
+        },
+        PreconditionError::FileAccess { context, detail, action_scoped } => {
+            if *action_scoped {
+                detail.clone()
+            } else {
+                format!("{context}: {detail}")
+            }
         }
     }
 }
@@ -1863,11 +1931,8 @@ fn validate_subtree(
         .into_iter()
     {
         budget.check_cancel()?;
-        let entry = entry_result.map_err(|error| {
-            PreconditionError::FileAccess(format!(
-                "Preview validation failed while scanning {directory}: {error}"
-            ))
-        })?;
+        let entry = entry_result
+            .map_err(|error| PreconditionError::file_access_subtree(directory, error))?;
         let entry_path = entry.path();
         let Ok(relative) = entry_path.strip_prefix(root) else {
             continue;
@@ -1882,9 +1947,11 @@ fn validate_subtree(
         if projected_relative != directory
             && entries.binary_search_by(|(proj, _)| proj.as_ref().cmp(&projected_relative)).is_err()
         {
-            return Err(PreconditionError::UnsafePlan(format!(
-                "Preview is stale: {label} changed at {projected_relative}"
-            )));
+            return Err(PreconditionError::unsafe_plan(
+                label,
+                projected_relative,
+                PreconditionFailureKind::Changed,
+            ));
         }
     }
     let start = entries.partition_point(|(proj, _)| proj.as_ref() < prefix.as_str());
@@ -1926,23 +1993,32 @@ fn validate_precondition_at_disk_path(
 ) -> Result<(), PreconditionError> {
     budget.check_cancel()?;
     let path = join_relative(root, disk_relative_path);
-    let actual = match fs::metadata(&path) {
+    let actual = match fs::symlink_metadata(&path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(PreconditionError::FileAccess(format!(
-                "Preview validation failed at {display_relative_path}: {error}"
-            )));
+            return Err(PreconditionError::file_access_at(display_relative_path, error));
         }
     };
+    if actual.as_ref().is_some_and(|meta| meta.file_type().is_symlink()) {
+        return Err(PreconditionError::unsafe_plan(
+            label,
+            display_relative_path,
+            PreconditionFailureKind::Symlink,
+        ));
+    }
     match (expected, actual) {
         (None, None) => Ok(()),
-        (None, Some(_)) => Err(PreconditionError::UnsafePlan(format!(
-            "Preview is stale: {label} changed at {display_relative_path}"
-        ))),
-        (Some(_), None) => Err(PreconditionError::UnsafePlan(format!(
-            "Preview is stale: {label} disappeared at {display_relative_path}"
-        ))),
+        (None, Some(_)) => Err(PreconditionError::unsafe_plan(
+            label,
+            display_relative_path,
+            PreconditionFailureKind::Changed,
+        )),
+        (Some(_), None) => Err(PreconditionError::unsafe_plan(
+            label,
+            display_relative_path,
+            PreconditionFailureKind::Disappeared,
+        )),
         (Some(expected), Some(actual)) => {
             let (modified_secs, modified_nanos) = crate::scanner::metadata_modified(&actual);
             if expected.is_dir != actual.is_dir()
@@ -1950,9 +2026,11 @@ fn validate_precondition_at_disk_path(
                 || expected.modified_secs != modified_secs
                 || expected.modified_nanos != modified_nanos
             {
-                return Err(PreconditionError::UnsafePlan(format!(
-                    "Preview is stale: {label} changed at {display_relative_path}"
-                )));
+                return Err(PreconditionError::unsafe_plan(
+                    label,
+                    display_relative_path,
+                    PreconditionFailureKind::Changed,
+                ));
             }
             // Scans intentionally avoid storing hashes for every entry. Reviewed runs
             // rehash regular files immediately before execution so same-metadata
@@ -1968,35 +2046,39 @@ fn validate_precondition_at_disk_path(
                         {
                             PreconditionError::Cancelled
                         } else if error.kind() == io::ErrorKind::NotFound {
-                            PreconditionError::UnsafePlan(format!(
-                                "Preview is stale: {label} disappeared at {display_relative_path}"
-                            ))
+                            PreconditionError::unsafe_plan(
+                                label,
+                                display_relative_path,
+                                PreconditionFailureKind::Disappeared,
+                            )
                         } else {
-                            PreconditionError::FileAccess(format!(
-                                "Preview validation failed at {display_relative_path}: {error}"
-                            ))
+                            PreconditionError::file_access_at(display_relative_path, error)
                         }
                     })?;
                     if expected.hash.as_deref() != Some(actual_hash.as_str()) {
-                        return Err(PreconditionError::UnsafePlan(format!(
-                            "Preview is stale: {label} content changed at {display_relative_path}"
-                        )));
+                        return Err(PreconditionError::unsafe_plan(
+                            label,
+                            display_relative_path,
+                            PreconditionFailureKind::ContentChanged,
+                        ));
                     }
                 } else if budget.verify_readable_only {
                     if expected.hash.is_none() {
-                        return Err(PreconditionError::UnsafePlan(format!(
-                            "Preview is stale: {label} content changed at {display_relative_path}"
-                        )));
+                        return Err(PreconditionError::unsafe_plan(
+                            label,
+                            display_relative_path,
+                            PreconditionFailureKind::ContentChanged,
+                        ));
                     }
                     if let Err(error) = File::open(&path) {
                         return Err(if error.kind() == io::ErrorKind::NotFound {
-                            PreconditionError::UnsafePlan(format!(
-                                "Preview is stale: {label} disappeared at {display_relative_path}"
-                            ))
+                            PreconditionError::unsafe_plan(
+                                label,
+                                display_relative_path,
+                                PreconditionFailureKind::Disappeared,
+                            )
                         } else {
-                            PreconditionError::FileAccess(format!(
-                                "Preview validation failed at {display_relative_path}: {error}"
-                            ))
+                            PreconditionError::file_access_at(display_relative_path, error)
                         });
                     }
                 }
