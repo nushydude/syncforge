@@ -27,6 +27,7 @@ const selectQueue = (s: RunStoreState) => {
     queue: s.queue,
     activeStatus: active?.status,
     activePhase: active?.progress?.phase,
+    activeMessage: active?.progress?.message ?? null,
     activeCurrent: active?.progress?.current ?? 0,
     activeTotal: active?.progress?.total ?? 0,
     pendingConflictPlanId: s.pendingConflicts?.planId ?? null,
@@ -41,6 +42,7 @@ type QueueSlice = ReturnType<typeof selectQueue>;
 const SCAN_PHASE_LABEL: Record<string, string> = {
   left: "Scanning left",
   right: "Scanning right",
+  reconciling: "Checking folder names",
   comparing: "Comparing contents",
   "hashing left": "Hashing left",
   "hashing right": "Hashing right",
@@ -51,6 +53,10 @@ function scanLabel(preview: PairPreviewState): string {
   return preview.scannedEntries > 0
     ? `${phase} · ${preview.scannedEntries.toLocaleString()}`
     : `${phase}…`;
+}
+
+function scanningStatusLabel(message: string | null | undefined): string {
+  return message && message !== "Scanning folders" ? message : "Scanning…";
 }
 
 function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
@@ -64,7 +70,7 @@ function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
     return "Waiting to retry…";
   }
   if (slice.activePhase === "scanning") {
-    return "Scanning…";
+    return scanningStatusLabel(slice.activeMessage);
   }
   if (slice.activeTotal > 0) {
     const percent = Math.min(
@@ -78,7 +84,7 @@ function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
 
 function backgroundLabel(progress: SyncProgress | null | undefined): string {
   if (progress?.phase === "scanning") {
-    return "Scanning…";
+    return scanningStatusLabel(progress.message);
   }
   const total = progress?.total ?? 0;
   if (total > 0) {

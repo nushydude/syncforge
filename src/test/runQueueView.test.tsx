@@ -1,4 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { listen } from "@tauri-apps/api/event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as pairsApi from "../api/pairs";
 import * as runApi from "../api/run";
@@ -466,5 +473,40 @@ describe("sync queue view", () => {
     await waitFor(() =>
       expect(runApi.cancelRun).toHaveBeenCalledWith("pair-1"),
     );
+  });
+
+  it("renders live scanning message and path from sync://progress in queue and progress views", async () => {
+    const handlers: Record<string, (event: { payload: unknown }) => void> = {};
+    vi.mocked(listen).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: { payload: unknown }) => void;
+      return Promise.resolve(() => {
+        delete handlers[event];
+      });
+    });
+
+    render(<PairsPanel />);
+    await screen.findAllByRole("button", { name: /^Docs/ });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));
+
+    await waitFor(() => expect(handlers["sync://progress"]).toBeDefined());
+    act(() => {
+      handlers["sync://progress"]({
+        payload: {
+          runId: "run-live-1",
+          pairId: "pair-1",
+          phase: "scanning",
+          current: 0,
+          total: 0,
+          path: "Projects/archive.zip",
+          message: "Scanning left folder (12,400 entries)",
+        },
+      });
+    });
+
+    expect(
+      await screen.findAllByText("Scanning left folder (12,400 entries)"),
+    ).toHaveLength(2);
+    expect(screen.getByText("Projects/archive.zip")).toBeInTheDocument();
   });
 });

@@ -90,64 +90,22 @@ pub(crate) fn preview_pair_impl(
     build_preview(pair, snapshot_entries, cancel).map(|(plan, _, _)| plan)
 }
 
-/// Reports `(phase, count, latest path)` throughout a preview.
-pub(crate) type ScanReporter = Arc<dyn Fn(&str, u64, &str) + Send + Sync>;
-
-fn silent_reporter() -> ScanReporter {
-    Arc::new(|_, _, _| {})
-}
-
-pub(crate) fn build_preview(
-    pair: &FolderPair,
-    snapshot_entries: Option<&SyncBaseline>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
-    build_preview_inner(pair, snapshot_entries, cancel, &silent_reporter())
-}
-
-/// `on_scan` receives `(phase, count, latest path)` through every phase of the
-/// preview — walking, comparing, and hashing — so a long pass never looks frozen.
-pub(crate) fn build_preview_observed(
-    pair: &FolderPair,
-    snapshot_entries: Option<&SyncBaseline>,
-    cancel: &Arc<AtomicBool>,
-    on_scan: &ScanReporter,
-) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
-    build_preview_inner(pair, snapshot_entries, cancel, on_scan)
-}
-
-pub(crate) fn build_fresh_plan(
-    pair: &FolderPair,
-    baseline: Option<&SyncBaseline>,
+pub(crate) fn scan_pair_observed(
+    left_root: &Path,
+    right_root: &Path,
+    filters: &crate::models::Filters,
     cancel: &AtomicBool,
-) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
-    build_preview_inner(pair, baseline, cancel, &silent_reporter())
-}
-
-fn build_preview_inner(
-    pair: &FolderPair,
-    snapshot_entries: Option<&SyncBaseline>,
-    cancel: &AtomicBool,
-    on_scan: &ScanReporter,
-) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
-    if pair.id.is_empty() {
-        return Err("pair id required for preview".into());
-    }
-
-    let left_path = path_normalization::to_long_path(&pair.left_path);
-    let right_path = path_normalization::to_long_path(&pair.right_path);
-    path_normalization::validate_pair_roots(Path::new(&left_path), Path::new(&right_path))?;
-
-    let left_root = Path::new(&left_path);
-    let right_root = Path::new(&right_path);
+    on_scan: &mut dyn FnMut(&str, u64, &str),
+) -> (crate::scanner::ScanResult, crate::scanner::ScanResult) {
     #[cfg(test)]
     let counting = crate::scanner::is_counting_scans();
-    let (left_res, right_res) = std::thread::scope(|s| {
-        let on_left = Arc::clone(on_scan);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(&'static str, u64, String)>(16);
+    std::thread::scope(|s| {
+        let tx_left = tx.clone();
         let left_handle = s.spawn(move || {
             let run = || {
-                scan_directory_observed(left_root, &pair.filters, cancel, &mut |entries, path| {
-                    on_left("left", entries, path)
+                scan_directory_observed(left_root, filters, cancel, &mut |entries, path| {
+                    let _ = tx_left.try_send(("left", entries, path.to_string()));
                 })
             };
             #[cfg(test)]
@@ -159,19 +117,87 @@ fn build_preview_inner(
                 run()
             }
         });
-        let right_res =
-            scan_directory_observed(right_root, &pair.filters, cancel, &mut |entries, path| {
-                on_scan("right", entries, path)
-            });
+        let right_handle = s.spawn(move || {
+            let run = || {
+                scan_directory_observed(right_root, filters, cancel, &mut |entries, path| {
+                    let _ = tx.try_send(("right", entries, path.to_string()));
+                })
+            };
+            #[cfg(test)]
+            {
+                crate::scanner::with_inherited_scan_counting(counting, run)
+            }
+            #[cfg(not(test))]
+            {
+                run()
+            }
+        });
+        while let Ok((side, entries, path)) = rx.recv() {
+            on_scan(side, entries, &path);
+        }
         let left_res = left_handle.join().unwrap_or_else(|_| {
             Err(crate::scanner::ScanError::Io(std::io::Error::other("scan left panicked")))
         });
+        let right_res = right_handle.join().unwrap_or_else(|_| {
+            Err(crate::scanner::ScanError::Io(std::io::Error::other("scan right panicked")))
+        });
         (left_res, right_res)
-    });
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn build_preview(
+    pair: &FolderPair,
+    snapshot_entries: Option<&SyncBaseline>,
+    cancel: &AtomicBool,
+) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
+    build_preview_inner(pair, snapshot_entries, cancel, true, &mut |_, _, _| {})
+}
+
+/// `on_scan` receives `(phase, count, latest path)` through every phase of the
+/// preview — walking, comparing, and hashing — so a long pass never looks frozen.
+pub(crate) fn build_preview_observed(
+    pair: &FolderPair,
+    snapshot_entries: Option<&SyncBaseline>,
+    cancel: &AtomicBool,
+    on_scan: &mut dyn FnMut(&str, u64, &str),
+) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
+    build_preview_inner(pair, snapshot_entries, cancel, true, on_scan)
+}
+
+pub(crate) fn build_fresh_plan_observed(
+    pair: &FolderPair,
+    baseline: Option<&SyncBaseline>,
+    cancel: &AtomicBool,
+    on_scan: &mut dyn FnMut(&str, u64, &str),
+) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
+    build_preview_inner(pair, baseline, cancel, false, on_scan)
+}
+
+fn build_preview_inner(
+    pair: &FolderPair,
+    snapshot_entries: Option<&SyncBaseline>,
+    cancel: &AtomicBool,
+    populate_action_hashes: bool,
+    on_scan: &mut dyn FnMut(&str, u64, &str),
+) -> Result<(SyncPlan, Vec<FileEntry>, Vec<FileEntry>), String> {
+    if pair.id.is_empty() {
+        return Err("pair id required for preview".into());
+    }
+
+    let left_path = path_normalization::to_long_path(&pair.left_path);
+    let right_path = path_normalization::to_long_path(&pair.right_path);
+    path_normalization::validate_pair_roots(Path::new(&left_path), Path::new(&right_path))?;
+
+    let left_root = Path::new(&left_path);
+    let right_root = Path::new(&right_path);
+    let (left_res, right_res) =
+        scan_pair_observed(left_root, right_root, &pair.filters, cancel, on_scan);
     let mut left_scan = left_res.map_err(|e| format!("scan left failed: {e}"))?;
     let mut right_scan = right_res.map_err(|e| format!("scan right failed: {e}"))?;
 
     assert_destructive_scan_allowed(pair.mode, &left_scan, &right_scan)?;
+    on_scan("reconciling", 0, "");
     let reconciled = reconcile_name_mapping_cancellable(
         Path::new(&left_path),
         Path::new(&right_path),
@@ -200,15 +226,15 @@ fn build_preview_inner(
             left_disk_paths: Some(&reconciled.left_disk_paths),
             right_disk_paths: Some(&reconciled.right_disk_paths),
             cancel: Some(cancel),
-            hash_progress: Some({
-                let reporter = Arc::clone(on_scan);
-                Arc::new(move |files, path: &str| reporter("comparing", files, path))
-            }),
+            hash_progress: Some(Box::new(|files, path: &str| {
+                on_scan("comparing", files, path);
+            })),
             ..DiffOptions::default()
         },
     );
-    if !reconciled.renames.is_empty() {
-        for rename in &reconciled.renames {
+    let crate::scanner::ReconciledMapping { renames, .. } = reconciled;
+    if !renames.is_empty() {
+        for rename in &renames {
             let action = match rename.side {
                 CaseRenameSide::Left => {
                     SyncAction::RenameLeft { from: rename.from.clone(), path: rename.to.clone() }
@@ -230,35 +256,37 @@ fn build_preview_inner(
     {
         return Err("Preview requires attention: a content hash could not be read safely. Fix access and preview again.".into());
     }
-    let left_renames = rename_pairs_for_side(&plan.actions, true);
-    let right_renames = rename_pairs_for_side(&plan.actions, false);
-    let mut preview_hash_files = 0;
-    populate_preview_hashes_for_actions(
-        &mut left_scan.entries,
-        Path::new(&left_path),
-        &plan.actions,
-        &left_renames,
-        &mut preview_hash_files,
-        cancel,
-        pair.continue_on_error.then_some(&mut plan.preview_file_errors),
-        &mut |files, path| on_scan("hashing left", files, path),
-    )?;
+    if populate_action_hashes {
+        let left_renames = rename_pairs_for_side(&plan.actions, true);
+        let right_renames = rename_pairs_for_side(&plan.actions, false);
+        let mut preview_hash_files = 0;
+        populate_preview_hashes_for_actions(
+            &mut left_scan.entries,
+            Path::new(&left_path),
+            &plan.actions,
+            &left_renames,
+            &mut preview_hash_files,
+            cancel,
+            pair.continue_on_error.then_some(&mut plan.preview_file_errors),
+            &mut |files, path| on_scan("hashing left", files, path),
+        )?;
 
-    populate_preview_hashes_for_actions(
-        &mut right_scan.entries,
-        Path::new(&right_path),
-        &plan.actions,
-        &right_renames,
-        &mut preview_hash_files,
-        cancel,
-        pair.continue_on_error.then_some(&mut plan.preview_file_errors),
-        &mut |files, path| on_scan("hashing right", files, path),
-    )?;
-    if let Some(first_error) = plan.preview_file_errors.values().next() {
-        plan.scan_warnings.push(format!(
-            "{} file(s) could not be verified. Affected actions will be skipped. {first_error}",
-            plan.preview_file_errors.len()
-        ));
+        populate_preview_hashes_for_actions(
+            &mut right_scan.entries,
+            Path::new(&right_path),
+            &plan.actions,
+            &right_renames,
+            &mut preview_hash_files,
+            cancel,
+            pair.continue_on_error.then_some(&mut plan.preview_file_errors),
+            &mut |files, path| on_scan("hashing right", files, path),
+        )?;
+        if let Some(first_error) = plan.preview_file_errors.values().next() {
+            plan.scan_warnings.push(format!(
+                "{} file(s) could not be verified. Affected actions will be skipped. {first_error}",
+                plan.preview_file_errors.len()
+            ));
+        }
     }
     Ok((plan, left_scan.entries, right_scan.entries))
 }
@@ -388,23 +416,20 @@ pub async fn preview_pair(
         )?;
         let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
         let progress_pair_id = pair.id.clone();
-        let last_event = std::sync::Mutex::new(None::<std::time::Instant>);
-        let reporter: ScanReporter = Arc::new(move |side: &str, entries, path: &str| {
+        let mut last_event: Option<(String, std::time::Instant)> = None;
+        let mut reporter = |side: &str, entries: u64, path: &str| {
+            let now = std::time::Instant::now();
+            // Always let a phase change through, otherwise the UI can sit on
+            // a stale phase for as long as the throttle window.
+            let phase_changed = last_event.as_ref().is_none_or(|(prev_side, _)| prev_side != side);
+            if !phase_changed
+                && last_event
+                    .as_ref()
+                    .is_some_and(|(_, at)| now.duration_since(*at) < SCAN_EVENT_INTERVAL)
             {
-                let Ok(mut last) = last_event.lock() else {
-                    return;
-                };
-                let now = std::time::Instant::now();
-                // Always let a phase change through, otherwise the UI can sit on
-                // a stale phase for as long as the throttle window.
-                let phase_changed = last.is_none();
-                if !phase_changed
-                    && last.is_some_and(|at| now.duration_since(at) < SCAN_EVENT_INTERVAL)
-                {
-                    return;
-                }
-                *last = Some(now);
+                return;
             }
+            last_event = Some((side.to_string(), now));
             let _ = crate::run_coordinator::emit_event(
                 &app,
                 "preview://scan-progress",
@@ -415,9 +440,9 @@ pub async fn preview_pair(
                     path: path.to_string(),
                 },
             );
-        });
+        };
         let (plan, left_preconditions, right_preconditions) =
-            build_preview_observed(&pair, baseline.baseline.as_ref(), &cancel, &reporter)?;
+            build_preview_observed(&pair, baseline.baseline.as_ref(), &cancel, &mut reporter)?;
         let created_at = now_millis();
         let fingerprint = config_fingerprint(&pair);
         let mut summary = preview_summary(&plan, String::new(), fingerprint.clone(), created_at);

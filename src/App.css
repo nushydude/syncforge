@@ -1558,7 +1558,8 @@ button:disabled {
   height: 0.5rem;
 }
 
-.run-progress-count {
+.run-progress-count,
+.run-progress-elapsed {
   font-size: 0.8rem;
   color: #64748b;
   white-space: nowrap;

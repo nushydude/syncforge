@@ -101,6 +101,7 @@ pub async fn run_pair(
         conflict_resolutions: options.conflict_resolutions,
         stop_on_error: options.stop_on_error,
         prepared,
+        prebuilt_fresh: false,
     };
 
     let pair_name = pair.name.clone();
