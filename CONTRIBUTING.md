@@ -36,12 +36,12 @@ Run the narrowest checks for the area you are changing. Before handing off a bro
 pnpm run ci:local
 ```
 
-| Command                                    | Coverage                                                                                         |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------ |
-| `pnpm run ci:frontend`                     | Version consistency, Prettier, ESLint, Vitest, build-output script tests, and frontend build.    |
-| `pnpm run ci:rust`                         | Rust formatting, Clippy with warnings denied, and Rust tests.                                    |
-| `pnpm run test:cleanup`                    | Windows cleanup behavior in disposable Git fixtures.                                             |
-| `pnpm run perf:small -- --enforce-budgets` | Small production sync workload and counter checks. Substitute `perf:medium` for the medium case. |
+| Command                                    | Coverage                                                                                                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pnpm run ci:frontend`                     | Version consistency, backlog validation (`pnpm run check:backlog`), Prettier, ESLint, Vitest, build-output/version/backlog script tests, and frontend build. |
+| `pnpm run ci:rust`                         | Rust formatting, Clippy with warnings denied, and Rust tests.                                                                                                |
+| `pnpm run test:cleanup`                    | Windows cleanup behavior in disposable Git fixtures.                                                                                                         |
+| `pnpm run perf:small -- --enforce-budgets` | Small production sync workload and counter checks. Substitute `perf:medium` for the medium case.                                                             |
 
 The [hosted workflow](.github/workflows/ci.yml) runs the frontend on Linux, Rust on Linux and Windows, cleanup fixtures on Windows, and both performance cases on Linux. Record checks you ran and any that were unavailable. For changes that affect Explorer, the tray, or filesystem behavior, exercise the Windows app with fixture data and record the scenario and result.
 
