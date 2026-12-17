@@ -9,6 +9,7 @@
 | Release workflow                     | [Release guide](RELEASE_GUIDE.md)                                                         |
 | Benchmarks and how to interpret them | [Performance harness](performance-baseline.md)                                            |
 | Worktree and build-output closeout   | [Lifecycle](LIFECYCLE.md) and [closeout checklist](../CONTRIBUTING.md#close-out-the-work) |
+| Backlog and deferred work            | [Project backlog](../BACKLOG.md)                                                          |
 | Optional local story runner          | [Orchestrator](../orchestrator/README.md)                                                 |
 
 ## Historical references
