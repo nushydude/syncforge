@@ -875,15 +875,15 @@ where
             "This file or its matching keeper changed. Scan again before opening it. ({reason})"
         )
     };
-    validate_relative_path(&file.relative_path).map_err(&stale)?;
+    validate_relative_path(&file.relative_path).map_err(stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
     let path = candidate_abs_path(&root, &file.relative_path);
-    let _locks = lock_ancestors(&root, &path).map_err(&stale)?;
+    let _locks = lock_ancestors(&root, &path).map_err(stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
     }
-    let _target = lock_file(&path).map_err(&stale)?;
-    validate_file(&root, &path, file).map_err(&stale)?;
+    let _target = lock_file(&path).map_err(stale)?;
+    validate_file(&root, &path, file).map_err(stale)?;
     if mode == DuplicateMatchMode::Hash {
         let hash =
             file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
@@ -892,7 +892,7 @@ where
         }
         let mut cursor = 0;
         loop {
-            let page = page_keepers(cursor).map_err(&stale)?;
+            let page = page_keepers(cursor).map_err(stale)?;
             for keeper in page.files {
                 if keeper.id == file.id || validate_relative_path(&keeper.relative_path).is_err() {
                     continue;
@@ -905,7 +905,7 @@ where
                         && keeper.hash.as_deref() == Some(hash)
                         && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
                     {
-                        validate_file(&root, &path, file).map_err(&stale)?;
+                        validate_file(&root, &path, file).map_err(stale)?;
                         return reveal(&path)
                             .map_err(|e| format!("Could not send the Explorer request: {e}"));
                     }
@@ -951,22 +951,22 @@ where
     let stale = |reason: String| {
         format!("This file or its matching keeper changed. Scan again before recycling. ({reason})")
     };
-    validate_relative_path(&file.relative_path).map_err(&stale)?;
+    validate_relative_path(&file.relative_path).map_err(stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
     let path = candidate_abs_path(&root, &file.relative_path);
-    let locks = lock_ancestors(&root, &path).map_err(&stale)?;
+    let locks = lock_ancestors(&root, &path).map_err(stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
     }
-    let target = lock_file(&path).map_err(&stale)?;
-    validate_file(&root, &path, file).map_err(&stale)?;
+    let target = lock_file(&path).map_err(stale)?;
+    validate_file(&root, &path, file).map_err(stale)?;
     let hash = file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
     if hashing::hash_file(&path).map_err(|e| stale(e.to_string()))? != hash {
         return Err(stale("file contents changed".into()));
     }
     let mut cursor = 0;
     loop {
-        let page = page_keepers(cursor).map_err(&stale)?;
+        let page = page_keepers(cursor).map_err(stale)?;
         for keeper in page.files {
             if keeper.id == file.id {
                 continue;
@@ -987,7 +987,7 @@ where
                     && keeper.hash.as_deref() == Some(hash)
                     && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
                 {
-                    validate_file(&root, &path, file).map_err(&stale)?;
+                    validate_file(&root, &path, file).map_err(stale)?;
                     // Release handles on the target before invoking the OS Recycle Bin operation,
                     // while keeping the verified Keeper handle locked during removal.
                     drop(target);

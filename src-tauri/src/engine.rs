@@ -309,7 +309,7 @@ pub(crate) fn commit_temp_file_with_replace(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
     commit_temp_file_with_replace(temp, dest, true)
 }
