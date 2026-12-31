@@ -136,7 +136,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   const lastExternalNonce = useRef<number | null>(null);
   const [mode, setMode] = useState<DuplicateMatchMode>("hash");
   const [job, setJob] = useState<DuplicateScanJob | null>(null);
-  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedScope, setSelectedScope] = useState("");
   const [keeperByGroup, setKeeperByGroup] = useState<Record<string, string>>(
     {},
@@ -312,7 +312,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
     !!result?.cleanupAvailable && job?.status === "completed";
 
   useEffect(() => {
-    setSelectedPaths(new Set());
+    setSelectedFileId(null);
     setRecycledIds(new Set());
     setKeeperByGroup({});
     setRecycleModalOpen(false);
@@ -335,7 +335,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         setGroupPage(page);
         setActiveGroup(page.groups[0]?.id ?? null);
         setMemberCursor(0);
-        setSelectedPaths(new Set());
+        setSelectedFileId(null);
       })
       .catch((e) => {
         if (active) setPageError(String(e));
@@ -358,7 +358,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       .then((page) => {
         if (active) {
           setMemberPage(page);
-          setSelectedPaths(new Set());
+          setSelectedFileId(null);
         }
       })
       .catch((e) => {
@@ -372,19 +372,8 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   const cancelling = scanning && job.cancelRequested;
   const selectionScope = `${job?.id ?? ""}:${result?.revision ?? ""}:${activeGroup ?? ""}:${memberCursor}`;
   const selectionValid = selectedScope === selectionScope;
-  const selectedCount = selectionValid ? selectedPaths.size : 0;
-  const selectedBytes = useMemo(
-    () =>
-      memberPage?.files.reduce(
-        (total, file) =>
-          total +
-          (selectionValid && file.id && selectedPaths.has(file.id)
-            ? file.size
-            : 0),
-        0,
-      ) ?? 0,
-    [memberPage, selectedPaths, selectionValid],
-  );
+  const activeSelectedId = selectionValid ? selectedFileId : null;
+  const selectedCount = activeSelectedId ? 1 : 0;
 
   async function scan() {
     const trimmedRoot = root.trim();
@@ -394,7 +383,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
     }
     setError(null);
     setHandoffMessage(null);
-    setSelectedPaths(new Set());
+    setSelectedFileId(null);
     try {
       const nextJob = await startDuplicateScan(trimmedRoot, mode);
       acceptJob(nextJob);
@@ -406,7 +395,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   async function resume() {
     if (!job) return;
     setError(null);
-    setSelectedPaths(new Set());
+    setSelectedFileId(null);
     try {
       const nextJob = await resumeDuplicateScan(job.id);
       acceptJob(nextJob);
@@ -434,12 +423,11 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
     }
   }
 
-  function togglePath(path: string) {
+  function togglePath(itemId: string) {
     setSelectedScope(selectionScope);
-    setSelectedPaths((current) => {
-      if (selectionValid && current.has(path)) return new Set<string>();
-      return new Set([path]);
-    });
+    setSelectedFileId((current) =>
+      selectionValid && current === itemId ? null : itemId,
+    );
   }
 
   useEffect(() => {
@@ -451,18 +439,17 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   }, [externalTarget, cleaning]);
 
   async function openSelectedInExplorer() {
-    if (!result?.revision || !job || !cleanupAvailable || selectedCount !== 1)
+    if (!result?.revision || !job || !cleanupAvailable || !activeSelectedId)
       return;
-    const [itemId] = selectedPaths;
     setCleaning(true);
     setError(null);
     setHandoffMessage(null);
     try {
-      await revealDuplicate(job.id, result.revision, itemId);
+      await revealDuplicate(job.id, result.revision, activeSelectedId);
       setHandoffMessage(
         "Explorer request sent. Find and review the file there before removing it.",
       );
-      setSelectedPaths(new Set());
+      setSelectedFileId(null);
     } catch (handoffError) {
       setError(String(handoffError));
     } finally {
@@ -481,10 +468,10 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   }, [activeGroup, keeperByGroup, memberPage, recycledIds]);
 
   const selectedFile = useMemo(() => {
-    if (!selectionValid || selectedCount !== 1 || !memberPage) return null;
-    const [itemId] = selectedPaths;
-    return memberPage.files.find((f) => f.id === itemId) ?? null;
-  }, [selectionValid, selectedCount, memberPage, selectedPaths]);
+    if (!activeSelectedId || !memberPage) return null;
+    return memberPage.files.find((f) => f.id === activeSelectedId) ?? null;
+  }, [activeSelectedId, memberPage]);
+  const selectedBytes = selectedFile?.size ?? 0;
 
   const canRecycleSelected =
     Boolean(result?.mode === "hash") &&
@@ -505,7 +492,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
     try {
       await recycleDuplicate(job.id, result.revision, targetId, activeKeeperId);
       setRecycledIds((prev) => new Set(prev).add(targetId));
-      setSelectedPaths(new Set());
+      setSelectedFileId(null);
       setRecycleModalOpen(false);
       setHandoffMessage(
         `Moved “${selectedFile.relativePath}” to the Recycle Bin. Keeper copy remains protected.`,
@@ -729,7 +716,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
                         setActiveGroup(group.id);
                         setMemberCursor(0);
                         setMemberPage(null);
-                        setSelectedPaths(new Set());
+                        setSelectedFileId(null);
                       }}
                     >
                       {groupTitle(group, result.mode)} ({group.fileCount})
@@ -788,9 +775,8 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
                                 type="radio"
                                 name="duplicate-file-selection"
                                 checked={
-                                  selectionValid &&
-                                  !!file.id &&
-                                  selectedPaths.has(file.id)
+                                  Boolean(file.id) &&
+                                  activeSelectedId === file.id
                                 }
                                 onChange={() => file.id && togglePath(file.id)}
                                 disabled={
@@ -823,12 +809,9 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
                                       ...prev,
                                       [activeGroup]: file.id!,
                                     }));
-                                    setSelectedPaths((prev) => {
-                                      if (!prev.has(file.id!)) return prev;
-                                      const next = new Set(prev);
-                                      next.delete(file.id!);
-                                      return next;
-                                    });
+                                    setSelectedFileId((prev) =>
+                                      prev === file.id ? null : prev,
+                                    );
                                   }}
                                 >
                                   Set as Keeper
@@ -844,7 +827,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
                       disabled={cleaning || memberCursor === 0}
                       onClick={() => {
                         setMemberPage(null);
-                        setSelectedPaths(new Set());
+                        setSelectedFileId(null);
                         setMemberCursor(Math.max(0, memberCursor - 50));
                       }}
                     >
@@ -857,7 +840,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
                         if (memberPage.nextCursor != null) {
                           const next = memberPage.nextCursor;
                           setMemberPage(null);
-                          setSelectedPaths(new Set());
+                          setSelectedFileId(null);
                           setMemberCursor(next);
                         }
                       }}

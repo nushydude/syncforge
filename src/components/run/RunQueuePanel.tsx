@@ -1,4 +1,12 @@
+import { useCallback, useMemo } from "react";
+import { selectPairsList, usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
+import {
+  emptyPairPreview,
+  selectPair,
+  type PairPreviewState,
+  type PairsStoreState,
+} from "../../store/pairsStore";
 import {
   cancelBackgroundRun,
   cancelPairPreview,
@@ -8,15 +16,7 @@ import {
   isQueueActive,
   type RunStoreState,
 } from "../../store/runStore";
-import { useCallback } from "react";
 import type { SyncProgress } from "../../types";
-import { usePairsStore } from "../../hooks/usePairsStore";
-import {
-  emptyPairPreview,
-  selectPair,
-  type PairPreviewState,
-  type PairsStoreState,
-} from "../../store/pairsStore";
 
 const selectQueue = (s: RunStoreState) => {
   const active = getPairRun(s, s.activePairId);
@@ -59,6 +59,14 @@ function scanningStatusLabel(message: string | null | undefined): string {
   return message && message !== "Scanning folders" ? message : "Scanning…";
 }
 
+function formatSyncProgressLabel(current: number, total: number): string {
+  if (total > 0) {
+    const percent = Math.min(100, Math.round((current / total) * 100));
+    return `Syncing ${percent}%`;
+  }
+  return "Syncing…";
+}
+
 function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
   if (slice.activeKind === "preview") {
     return scanLabel(preview);
@@ -72,32 +80,15 @@ function activeLabel(slice: QueueSlice, preview: PairPreviewState): string {
   if (slice.activePhase === "scanning") {
     return scanningStatusLabel(slice.activeMessage);
   }
-  if (slice.activeTotal > 0) {
-    const percent = Math.min(
-      100,
-      Math.round((slice.activeCurrent / slice.activeTotal) * 100),
-    );
-    return `Syncing ${percent}%`;
-  }
-  return "Syncing…";
+  return formatSyncProgressLabel(slice.activeCurrent, slice.activeTotal);
 }
 
 function backgroundLabel(progress: SyncProgress | null | undefined): string {
   if (progress?.phase === "scanning") {
     return scanningStatusLabel(progress.message);
   }
-  const total = progress?.total ?? 0;
-  if (total > 0) {
-    const percent = Math.min(
-      100,
-      Math.round(((progress?.current ?? 0) / total) * 100),
-    );
-    return `Syncing ${percent}%`;
-  }
-  return "Syncing…";
+  return formatSyncProgressLabel(progress?.current ?? 0, progress?.total ?? 0);
 }
-
-const selectPairs = (s: PairsStoreState) => s.pairs;
 
 /**
  * The shared work queue. Scans and syncs both walk the disk, so they run one at
@@ -121,7 +112,11 @@ export function RunQueuePanel({
       [runState.activeKind, runState.activePairId],
     ),
   );
-  const pairs = usePairsStore(selectPairs);
+  const pairs = usePairsStore(selectPairsList);
+  const pairNameById = useMemo(
+    () => new Map(pairs.map((p) => [p.id, p.name])),
+    [pairs],
+  );
   const activePairName = runState.activePairName;
   const queued = runState.queue;
   const uiRunningPairId =
@@ -130,8 +125,12 @@ export function RunQueuePanel({
     runState.activeStatus === "running"
       ? runState.activePairId
       : null;
-  const backgroundActiveIds = runState.backendActivePairIds.filter(
-    (id) => id !== uiRunningPairId,
+  const backgroundActiveIds = useMemo(
+    () =>
+      uiRunningPairId
+        ? runState.backendActivePairIds.filter((id) => id !== uiRunningPairId)
+        : runState.backendActivePairIds,
+    [runState.backendActivePairIds, uiRunningPairId],
   );
   const uiRunning =
     runState.activePairId !== null &&
@@ -203,7 +202,7 @@ export function RunQueuePanel({
           </li>
         )}
         {backgroundActiveIds.map((pairId) => {
-          const pairName = pairs.find((p) => p.id === pairId)?.name ?? pairId;
+          const pairName = pairNameById.get(pairId) ?? pairId;
           const progress = runState.backendProgressByPair[pairId];
           return (
             <li

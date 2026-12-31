@@ -3,6 +3,7 @@ import * as previewApi from "../api/preview";
 import * as runApi from "../api/run";
 import { getWatchHealth } from "../api/pairs";
 import type { ConflictAction } from "../lib/conflictPolicy";
+import { getErrorMessage } from "../lib/errorMessage";
 import {
   clearPairPreview,
   getPairEditRevision,
@@ -117,14 +118,58 @@ function emptyState(): RunStoreState {
 let state: RunStoreState = emptyState();
 
 const listeners = new Set<Listener>();
-let progressSubscription: Promise<void> | null = null;
-let unlistenProgress: (() => void) | null = null;
-let watchSkippedSubscription: Promise<void> | null = null;
-let unlistenWatchSkipped: (() => void) | null = null;
-let watchHealthSubscription: Promise<void> | null = null;
-let unlistenWatchHealth: (() => void) | null = null;
-let activeSyncRunsSubscription: Promise<void> | null = null;
-let unlistenActiveSyncRuns: (() => void) | null = null;
+
+interface EventSubscription {
+  ensure: () => Promise<void>;
+  reset: () => void;
+}
+
+function createEventSubscription<T>({
+  event,
+  onEvent,
+  loadInitial,
+  rethrow = false,
+}: {
+  event: string;
+  onEvent: (payload: T) => void;
+  loadInitial?: () => Promise<T | undefined>;
+  rethrow?: boolean;
+}): EventSubscription {
+  let promise: Promise<void> | null = null;
+  let unlisten: (() => void) | null = null;
+
+  return {
+    ensure() {
+      if (promise) return promise;
+      promise = (async () => {
+        try {
+          let receivedChange = false;
+          unlisten = await listen<T>(event, (ev) => {
+            receivedChange = true;
+            onEvent(ev.payload);
+          });
+          if (loadInitial) {
+            const initial = await loadInitial().catch(() => undefined);
+            if (initial !== undefined && !receivedChange) {
+              onEvent(initial);
+            }
+          }
+        } catch (error) {
+          unlisten?.();
+          unlisten = null;
+          promise = null;
+          if (rethrow) throw error;
+        }
+      })();
+      return promise;
+    },
+    reset() {
+      unlisten?.();
+      unlisten = null;
+      promise = null;
+    },
+  };
+}
 
 /** Full pair snapshots for queued ids — the run uses the config as queued. */
 const queuedPairs = new Map<string, FolderPair>();
@@ -253,101 +298,95 @@ function patchRun(pairId: string, patch: Partial<PairRunState>): void {
   };
 }
 
-export function ensureProgressListener(): Promise<void> {
-  if (progressSubscription) {
-    return progressSubscription;
+function recordBackendProgress(pairId: string, progress: SyncProgress): void {
+  if (!state.backendActivePairIds.includes(pairId)) {
+    return;
   }
-  progressSubscription = (async () => {
-    try {
-      unlistenProgress = await listen<SyncProgress>(
-        "sync://progress",
-        (event) => {
-          const progress = event.payload;
-          const pairId = progress.pairId;
-          if (
-            progress.report?.status === "completed" &&
-            progress.report.finishedAt != null
-          ) {
-            setLastSyncedAt(pairId, progress.report.finishedAt);
-          }
-          // Only UI-owned runs drive the queue view; backend-initiated runs update background progress.
-          const isOwnedActive =
-            state.activePairId === pairId && activeRunIds.has(pairId);
-          if (!isOwnedActive) {
-            if (state.backendActivePairIds.includes(pairId)) {
-              state = {
-                ...state,
-                backendProgressByPair: {
-                  ...state.backendProgressByPair,
-                  [pairId]: progress,
-                },
-              };
-              emit();
-            }
-            return;
-          }
-          const ownedRunId = activeRunIds.get(pairId) ?? null;
-          if (ownedRunId === null) {
-            if (progress.runId.startsWith("bg-scan-")) {
-              if (state.backendActivePairIds.includes(pairId)) {
-                state = {
-                  ...state,
-                  backendProgressByPair: {
-                    ...state.backendProgressByPair,
-                    [pairId]: progress,
-                  },
-                };
-                emit();
-              }
-              return;
-            }
-            activeRunIds.set(pairId, progress.runId);
-          } else if (progress.runId !== ownedRunId) {
-            return;
-          }
-          const current = state.runsByPair[pairId];
-          if (!current) {
-            return;
-          }
-          patchRun(pairId, {
-            progress,
-            report: progress.report ?? current.report,
-          });
-          emit();
-        },
-      );
-    } catch (e) {
-      unlistenProgress?.();
-      unlistenProgress = null;
-      progressSubscription = null;
-      throw e;
+  state = {
+    ...state,
+    backendProgressByPair: {
+      ...state.backendProgressByPair,
+      [pairId]: progress,
+    },
+  };
+  emit();
+}
+
+const progressSub = createEventSubscription<SyncProgress>({
+  event: "sync://progress",
+  rethrow: true,
+  onEvent(progress) {
+    const pairId = progress.pairId;
+    if (
+      progress.report?.status === "completed" &&
+      progress.report.finishedAt != null
+    ) {
+      setLastSyncedAt(pairId, progress.report.finishedAt);
     }
-  })();
-  return progressSubscription;
+    // Only UI-owned runs drive the queue view; backend-initiated runs update background progress.
+    const isOwnedActive =
+      state.activePairId === pairId && activeRunIds.has(pairId);
+    if (!isOwnedActive) {
+      recordBackendProgress(pairId, progress);
+      return;
+    }
+    const ownedRunId = activeRunIds.get(pairId) ?? null;
+    if (ownedRunId === null) {
+      if (progress.runId.startsWith("bg-scan-")) {
+        recordBackendProgress(pairId, progress);
+        return;
+      }
+      activeRunIds.set(pairId, progress.runId);
+    } else if (progress.runId !== ownedRunId) {
+      return;
+    }
+    const current = state.runsByPair[pairId];
+    if (!current) {
+      return;
+    }
+    patchRun(pairId, {
+      progress,
+      report: progress.report ?? current.report,
+    });
+    emit();
+  },
+});
+
+const watchSkippedSub = createEventSubscription<WatchSkippedNotice>({
+  event: "sync://watch-skipped",
+  rethrow: true,
+  onEvent(payload) {
+    state = { ...state, watchSkipped: payload };
+    emit();
+  },
+});
+
+const watchHealthSub = createEventSubscription<WatchPairHealth[]>({
+  event: "watch://health",
+  onEvent: applyWatchHealth,
+  loadInitial: () => getWatchHealth(),
+});
+
+const activeSyncRunsSub = createEventSubscription<string[]>({
+  event: "sync://active-runs",
+  onEvent: applyBackendActiveRuns,
+  loadInitial: () => Promise.resolve(runApi.getActiveSyncRuns()),
+});
+
+const eventSubscriptions: readonly EventSubscription[] = [
+  progressSub,
+  watchSkippedSub,
+  watchHealthSub,
+  activeSyncRunsSub,
+];
+
+export function ensureProgressListener(): Promise<void> {
+  return progressSub.ensure();
 }
 
 /** Subscribes to backend watch-auto-sync skip events (conflicts, errors). */
 export function ensureWatchSkippedListener(): Promise<void> {
-  if (watchSkippedSubscription) {
-    return watchSkippedSubscription;
-  }
-  watchSkippedSubscription = (async () => {
-    try {
-      unlistenWatchSkipped = await listen<WatchSkippedNotice>(
-        "sync://watch-skipped",
-        (event) => {
-          state = { ...state, watchSkipped: event.payload };
-          emit();
-        },
-      );
-    } catch (e) {
-      unlistenWatchSkipped?.();
-      unlistenWatchSkipped = null;
-      watchSkippedSubscription = null;
-      throw e;
-    }
-  })();
-  return watchSkippedSubscription;
+  return watchSkippedSub.ensure();
 }
 
 export function dismissWatchSkipped(): void {
@@ -366,26 +405,7 @@ function applyWatchHealth(health: WatchPairHealth[]): void {
 }
 
 export function ensureWatchHealthListener(): Promise<void> {
-  if (watchHealthSubscription) return watchHealthSubscription;
-  watchHealthSubscription = (async () => {
-    try {
-      let receivedChange = false;
-      unlistenWatchHealth = await listen<WatchPairHealth[]>(
-        "watch://health",
-        (event) => {
-          receivedChange = true;
-          applyWatchHealth(event.payload);
-        },
-      );
-      const initial = await getWatchHealth().catch(() => undefined);
-      if (initial && !receivedChange) applyWatchHealth(initial);
-    } catch {
-      unlistenWatchHealth?.();
-      unlistenWatchHealth = null;
-      watchHealthSubscription = null;
-    }
-  })();
-  return watchHealthSubscription;
+  return watchHealthSub.ensure();
 }
 
 function applyBackendActiveRuns(pairIds: string[]): void {
@@ -413,28 +433,13 @@ function applyBackendActiveRuns(pairIds: string[]): void {
 }
 
 export function ensureActiveSyncRunsListener(): Promise<void> {
-  if (activeSyncRunsSubscription) return activeSyncRunsSubscription;
-  activeSyncRunsSubscription = (async () => {
-    try {
-      let receivedChange = false;
-      unlistenActiveSyncRuns = await listen<string[]>(
-        "sync://active-runs",
-        (event) => {
-          receivedChange = true;
-          applyBackendActiveRuns(event.payload);
-        },
-      );
-      const initial = await Promise.resolve(runApi.getActiveSyncRuns()).catch(
-        () => undefined,
-      );
-      if (initial && !receivedChange) applyBackendActiveRuns(initial);
-    } catch {
-      unlistenActiveSyncRuns?.();
-      unlistenActiveSyncRuns = null;
-      activeSyncRunsSubscription = null;
-    }
-  })();
-  return activeSyncRunsSubscription;
+  return activeSyncRunsSub.ensure();
+}
+
+export function ensureRunStoreListeners(): void {
+  for (const sub of eventSubscriptions) {
+    void sub.ensure();
+  }
 }
 
 function finishRun(
@@ -528,7 +533,7 @@ async function executeRun(
     emit();
     return report;
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     // Watch or schedule beat us to this pair; wait our turn instead of failing.
     if (
       isPairAlreadyRunningError(message) &&
@@ -684,7 +689,7 @@ async function resolveConflictsThenRun(
     }
     return await executeRun(pair, options, pairEditRevision);
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     const wasCancelled =
       abortRequested.has(pair.id) || isCancellationError(message);
     if (wasCancelled) {
@@ -970,7 +975,7 @@ export async function cancelPairPreview(pairId: string): Promise<void> {
   } catch (e) {
     // Never swallow this: a cancel that silently fails leaves the user watching
     // a scan they asked to stop.
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     if (isPreviewLoadingForPair(pairId)) {
       setPreviewError(pairId, `Could not cancel the scan: ${message}`);
     }
@@ -1060,7 +1065,7 @@ export async function cancelPairRun(pairId: string): Promise<void> {
   try {
     await runApi.cancelRun(pairId);
   } catch (e) {
-    patchRun(pairId, { error: e instanceof Error ? e.message : String(e) });
+    patchRun(pairId, { error: getErrorMessage(e) });
     emit();
   }
 }
@@ -1070,7 +1075,7 @@ export async function cancelBackgroundRun(pairId: string): Promise<void> {
   try {
     await runApi.cancelRun(pairId);
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     if (message.includes("no sync run in progress")) {
       applyBackendActiveRuns(
         state.backendActivePairIds.filter((id) => id !== pairId),
@@ -1156,7 +1161,7 @@ export async function loadConflictPage(cursor: number): Promise<void> {
     ) {
       return;
     }
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     const stale = isPreviewRefreshRequired(message);
     state = {
       ...state,
@@ -1248,22 +1253,14 @@ export async function confirmConflictResolutionAndRun(): Promise<RunReport | nul
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetRunStoreForTests(): void {
-  unlistenProgress?.();
-  unlistenProgress = null;
-  progressSubscription = null;
-  unlistenWatchSkipped?.();
-  unlistenWatchSkipped = null;
-  watchSkippedSubscription = null;
-  unlistenWatchHealth?.();
-  unlistenWatchHealth = null;
-  watchHealthSubscription = null;
-  unlistenActiveSyncRuns?.();
-  unlistenActiveSyncRuns = null;
-  activeSyncRunsSubscription = null;
+  for (const sub of eventSubscriptions) {
+    sub.reset();
+  }
   queuedPairs.clear();
   queuedSyncs.clear();
   activeRunIds.clear();
   pendingStarts.clear();
+  pendingPreRunScans.clear();
   abortRequested.clear();
   busyRequeues.clear();
   conflictPageRequestId = 0;

@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
+import { CONFLICT_POLICY_LABELS } from "../../lib/conflictPolicy";
 import {
   checkUpdateChannel,
   downloadAndInstallChannelUpdate,
@@ -8,13 +9,9 @@ import {
 import { updateAppSettings } from "../../store/settingsStore";
 import type { ConflictPolicy, UpdateChannel } from "../../types";
 
-const conflictPolicies: Array<{ value: ConflictPolicy; label: string }> = [
-  { value: "newerWins", label: "Newer file wins" },
-  { value: "left", label: "Always use left" },
-  { value: "right", label: "Always use right" },
-  { value: "keepBoth", label: "Keep both files" },
-  { value: "ask", label: "Ask before resolving" },
-];
+const conflictPolicies = (
+  Object.entries(CONFLICT_POLICY_LABELS) as Array<[ConflictPolicy, string]>
+).map(([value, label]) => ({ value, label }));
 
 function formatUpdateError(error: unknown): string {
   if (error instanceof Error) return error.message;

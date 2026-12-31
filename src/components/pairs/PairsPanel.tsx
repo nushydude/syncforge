@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ConflictDialog } from "../conflicts/ConflictDialog";
+import { RunConflictDialog } from "../conflicts/RunConflictDialog";
 import { HistoryView } from "../history/HistoryView";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
@@ -12,15 +12,7 @@ import {
 import type { PairsStoreState } from "../../store/pairsStore";
 import {
   dismissWatchSkipped,
-  cancelConflictResolution,
-  confirmConflictResolutionAndRun,
-  ensureWatchSkippedListener,
-  ensureWatchHealthListener,
-  ensureActiveSyncRunsListener,
-  ensureProgressListener,
-  loadConflictPage,
-  refreshStaleConflictPreview,
-  setConflictResolution,
+  ensureRunStoreListeners,
 } from "../../store/runStore";
 import type { RunStoreState } from "../../store/runStore";
 import { RunQueuePanel } from "../run/RunQueuePanel";
@@ -82,7 +74,6 @@ export function PairsPanel({
   const watchSkipped = useRunStore(selectWatchSkipped);
   const watchHealth = useRunStore(selectWatchHealth);
   const pendingConflicts = useRunStore((state) => state.pendingConflicts);
-  const conflictResolutions = useRunStore((state) => state.conflictResolutions);
   const showConflict =
     !externalShell &&
     active &&
@@ -108,10 +99,7 @@ export function PairsPanel({
   useEffect(() => {
     if (externalShell) return;
     void loadPairs();
-    void ensureWatchSkippedListener();
-    void ensureWatchHealthListener();
-    void ensureActiveSyncRunsListener();
-    void ensureProgressListener();
+    ensureRunStoreListeners();
   }, [externalShell]);
 
   useEffect(() => {
@@ -262,35 +250,9 @@ export function PairsPanel({
           </div>
         </>
       )}
-      {showConflict && pendingConflicts && (
-        <ConflictDialog
-          key={pendingConflicts.planId}
-          conflicts={pendingConflicts.conflicts}
-          resolutions={conflictResolutions}
-          onChoose={setConflictResolution}
-          onConfirm={() => void confirmConflictResolutionAndRun()}
-          onCancel={cancelConflictResolution}
-          page={Math.floor(pendingConflicts.cursor / 200) + 1}
-          total={pendingConflicts.total}
-          hasNextPage={pendingConflicts.nextCursor != null}
-          hasPreviousPage={pendingConflicts.cursor > 0}
-          loading={pendingConflicts.loading}
-          onNextPage={() =>
-            void loadConflictPage(pendingConflicts.nextCursor ?? 0)
-          }
-          onPreviousPage={() =>
-            void loadConflictPage(Math.max(0, pendingConflicts.cursor - 200))
-          }
-          pageError={pendingConflicts.pageError}
-          onRetryPage={() => {
-            if (pendingConflicts.pageError) {
-              void loadConflictPage(pendingConflicts.pageError.cursor);
-            }
-          }}
-          onRefresh={() => {
-            const pairId = refreshStaleConflictPreview();
-            if (pairId) showPairForRefresh(pairId);
-          }}
+      {showConflict && (
+        <RunConflictDialog
+          onRefreshPair={showPairForRefresh}
           onFocusFallback={restoreWorkspaceFocus}
         />
       )}

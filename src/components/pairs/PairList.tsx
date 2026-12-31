@@ -69,14 +69,13 @@ export function PairList() {
   const backendActivePairIds = useRunStore(selectBackendActive);
   const backendProgressByPair = useRunStore(selectBackendProgress);
 
+  const backendActiveSet = new Set(backendActivePairIds);
   const queueable = pairs.filter((pair) => {
     const status = runsByPair[pair.id]?.status;
     return (
       pair.enabled &&
-      status !== "queued" &&
-      status !== "running" &&
-      status !== "awaitingInput" &&
-      !backendActivePairIds.includes(pair.id) &&
+      !isRunStatusBusy(status) &&
+      !backendActiveSet.has(pair.id) &&
       // A pair mid-scan is rejected by the store, so do not count it here.
       !previews[pair.id]?.loading
     );
@@ -118,7 +117,7 @@ export function PairList() {
       <ul className="pair-list-items">
         {pairs.map((pair) => {
           const run = runsByPair[pair.id];
-          const isBgActive = backendActivePairIds.includes(pair.id);
+          const isBgActive = backendActiveSet.has(pair.id);
           const bgProgress = backendProgressByPair[pair.id];
           const isBusy = isRunStatusBusy(run?.status);
           const badge =

@@ -1,9 +1,4 @@
-import { useEffect, useState } from "react";
-
-function elapsedFrom(startedAt: number | null): number {
-  if (!startedAt) return 0;
-  return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-}
+import { useElapsedSeconds } from "../../hooks/useElapsedSeconds";
 
 /** A preview walks, then compares contents, then hashes — name the phase so a
  *  long pass is never mistaken for a hang. */
@@ -50,23 +45,7 @@ export function PreviewScanProgress({
   scanPath?: string | null;
   onCancel?: () => void;
 }) {
-  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
-    elapsedFrom(startedAt),
-  );
-
-  useEffect(() => {
-    if (!loading) {
-      setElapsedSeconds(0);
-      return;
-    }
-    // Derived from the stored start time, so navigating away and back keeps
-    // counting from when the scan actually began.
-    setElapsedSeconds(elapsedFrom(startedAt));
-    const timer = window.setInterval(() => {
-      setElapsedSeconds(elapsedFrom(startedAt));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [loading, startedAt]);
+  const elapsedSeconds = useElapsedSeconds(loading, startedAt);
 
   if (!loading && !queued) return null;
 

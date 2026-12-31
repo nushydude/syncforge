@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useHistoryStore } from "../../hooks/useHistoryStore";
 import { selectPairsList, usePairsStore } from "../../hooks/usePairsStore";
-import { runStatusLabel } from "../../lib/syncStats";
+import { formatExactTimestamp } from "../../lib/relativeTime";
+import { runStatusLabel, runStatusPillClass } from "../../lib/syncStats";
 import {
   clearRunSelection,
   loadHistory,
@@ -11,25 +12,6 @@ import {
 } from "../../store/historyStore";
 import type { HistoryStoreState } from "../../store/historyStore";
 import { RunDetail } from "./RunDetail";
-
-function formatTimestamp(ms: number): string {
-  return new Date(ms).toLocaleString();
-}
-
-function runStatusPillClass(status: string): string {
-  switch (status) {
-    case "completed":
-      return "sf-pill sf-pill-success";
-    case "failed":
-      return "sf-pill sf-pill-danger";
-    case "completedWithErrors":
-      return "sf-pill sf-pill-warn";
-    case "interrupted":
-      return "sf-pill sf-pill-purple";
-    default:
-      return "sf-pill";
-  }
-}
 
 const selectHistoryList = (s: HistoryStoreState) => ({
   runs: s.runs,
@@ -165,7 +147,7 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
                   </span>
                 </span>
                 <span className="history-run-time">
-                  {formatTimestamp(run.startedAt)}
+                  {formatExactTimestamp(run.startedAt)}
                 </span>
                 <span className="history-run-meta">
                   {run.filesCopied} copied · {run.filesDeleted} deleted

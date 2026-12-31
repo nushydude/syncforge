@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback } from "react";
+import { useElapsedSeconds } from "../../hooks/useElapsedSeconds";
 import { useRunStore } from "../../hooks/useRunStore";
 import { runStatusLabel } from "../../lib/syncStats";
 import {
@@ -11,10 +12,37 @@ import {
   type PairRunState,
   type RunStoreState,
 } from "../../store/runStore";
+import type { SyncProgress } from "../../types";
 
-function elapsedFrom(startedAt: number | null | undefined): number {
-  if (!startedAt) return 0;
-  return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+function ProgressBody({
+  progress,
+}: {
+  progress: SyncProgress | null | undefined;
+}) {
+  const total = progress?.total ?? 0;
+  const current = progress?.current ?? 0;
+  const percent =
+    total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+  return (
+    <>
+      {progress?.message && (
+        <p className="run-progress-message">{progress.message}</p>
+      )}
+      {progress?.path && (
+        <p className="run-progress-path" title={progress.path}>
+          {progress.path}
+        </p>
+      )}
+      {total > 0 && (
+        <div className="run-progress-bar-wrap">
+          <progress max={100} value={percent} />
+          <span className="run-progress-count">
+            {current} / {total}
+          </span>
+        </div>
+      )}
+    </>
+  );
 }
 
 function phaseLabel(run: PairRunState): string {
@@ -50,26 +78,14 @@ export const RunProgress = memo(function RunProgress({
   onViewReport?: (runId: string) => void;
   inlineError?: string;
 }) {
-  const selectRun = useCallback(
-    (s: RunStoreState) => getPairRun(s, pairId),
-    [pairId],
-  );
-  const run = useRunStore(selectRun);
-  const waitingAt = useRunStore(
+  const { run, waitingAt, isBackendActive, backendProgress } = useRunStore(
     useCallback(
-      (s: RunStoreState) => queuePosition(s, pairId, "sync"),
-      [pairId],
-    ),
-  );
-  const isBackendActive = useRunStore(
-    useCallback(
-      (s: RunStoreState) => s.backendActivePairIds.includes(pairId),
-      [pairId],
-    ),
-  );
-  const backendProgress = useRunStore(
-    useCallback(
-      (s: RunStoreState) => s.backendProgressByPair[pairId] ?? null,
+      (s: RunStoreState) => ({
+        run: getPairRun(s, pairId),
+        waitingAt: queuePosition(s, pairId, "sync"),
+        isBackendActive: s.backendActivePairIds.includes(pairId),
+        backendProgress: s.backendProgressByPair[pairId] ?? null,
+      }),
       [pairId],
     ),
   );
@@ -79,31 +95,13 @@ export const RunProgress = memo(function RunProgress({
     run?.status === "running" &&
     (!run.progress?.phase || run.progress.phase === "scanning");
   const startedAt = run?.startedAt ?? null;
-  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
-    elapsedFrom(startedAt),
-  );
-
-  useEffect(() => {
-    if (!isScanning || !startedAt) {
-      setElapsedSeconds(0);
-      return;
-    }
-    setElapsedSeconds(elapsedFrom(startedAt));
-    const timer = window.setInterval(() => {
-      setElapsedSeconds(elapsedFrom(startedAt));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isScanning, startedAt]);
+  const elapsedSeconds = useElapsedSeconds(isScanning, startedAt);
 
   if (!active && !isBackendActive) {
     if (!run) {
       return null;
     }
   } else if (!active && isBackendActive) {
-    const total = backendProgress?.total ?? 0;
-    const current = backendProgress?.current ?? 0;
-    const percent =
-      total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
     return (
       <section className="run-progress run-progress-running" aria-live="polite">
         <header className="run-progress-header">
@@ -118,22 +116,7 @@ export const RunProgress = memo(function RunProgress({
             Cancel
           </button>
         </header>
-        {backendProgress?.message && (
-          <p className="run-progress-message">{backendProgress.message}</p>
-        )}
-        {backendProgress?.path && (
-          <p className="run-progress-path" title={backendProgress.path}>
-            {backendProgress.path}
-          </p>
-        )}
-        {total > 0 && (
-          <div className="run-progress-bar-wrap">
-            <progress max={100} value={percent} />
-            <span className="run-progress-count">
-              {current} / {total}
-            </span>
-          </div>
-        )}
+        <ProgressBody progress={backendProgress} />
       </section>
     );
   }
@@ -143,10 +126,6 @@ export const RunProgress = memo(function RunProgress({
   }
 
   const report = run.report;
-  const total = run.progress?.total ?? 0;
-  const current = run.progress?.current ?? 0;
-  const percent =
-    total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
 
   return (
     <section
@@ -200,24 +179,7 @@ export const RunProgress = memo(function RunProgress({
         </p>
       )}
 
-      {run.progress?.message && (
-        <p className="run-progress-message">{run.progress.message}</p>
-      )}
-
-      {run.progress?.path && (
-        <p className="run-progress-path" title={run.progress.path}>
-          {run.progress.path}
-        </p>
-      )}
-
-      {total > 0 && (
-        <div className="run-progress-bar-wrap">
-          <progress max={100} value={percent} />
-          <span className="run-progress-count">
-            {current} / {total}
-          </span>
-        </div>
-      )}
+      <ProgressBody progress={run.progress} />
 
       {report && !active && (
         <p className="run-progress-summary">

@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
+import { getErrorMessage } from "../../lib/errorMessage";
+import { subscribeTauriEvent } from "../../lib/tauriEvents";
 import {
   checkUpdateChannel,
   downloadAndInstallChannelUpdate,
@@ -84,7 +85,6 @@ export function UpdateNotification({
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
 
     void invoke<TrayUpdateEvent | null>("get_tray_update_status")
       .then((payload) => {
@@ -111,32 +111,24 @@ export function UpdateNotification({
         // Non-Tauri web preview or unit test environment.
       });
 
-    void listen<TrayUpdateEvent>("tray://update-status", ({ payload }) => {
-      if (disposed) return;
-      if (payload.status === "available" && payload.version) {
-        setUpdateInfo({
-          version: payload.version,
-          body: payload.body,
-          channel: payload.channel,
-        });
-      } else if (payload.status === "upToDate") {
-        setUpdateInfo(null);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
+    const unlisten = subscribeTauriEvent<TrayUpdateEvent>(
+      "tray://update-status",
+      (payload) => {
+        if (payload.status === "available" && payload.version) {
+          setUpdateInfo({
+            version: payload.version,
+            body: payload.body,
+            channel: payload.channel,
+          });
+        } else if (payload.status === "upToDate") {
+          setUpdateInfo(null);
         }
-      })
-      .catch(() => {
-        // Non-Tauri web preview or unit test environment.
-      });
+      },
+    );
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisten();
     };
   }, []);
 
@@ -154,7 +146,7 @@ export function UpdateNotification({
         setUpdateInfo(null);
       }
     } catch (error) {
-      setInstallError(error instanceof Error ? error.message : String(error));
+      setInstallError(getErrorMessage(error));
       setStatus("installError");
     }
   };
