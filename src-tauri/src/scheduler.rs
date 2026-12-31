@@ -140,14 +140,6 @@ fn next_strictly_future(schedule: &Schedule, now: DateTime<Utc>) -> Option<DateT
     schedule.after(&now.with_timezone(&Local)).map(|dt| dt.with_timezone(&Utc)).find(|dt| *dt > now)
 }
 
-fn advance_deadline(
-    schedule: &Schedule,
-    _previous: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    next_strictly_future(schedule, now)
-}
-
 #[derive(Debug, Clone)]
 struct ScheduledPair {
     pair_id: String,
@@ -191,8 +183,8 @@ impl SchedulerState {
     fn advance(&mut self, pair_id: &str, now: DateTime<Utc>) {
         if let Some((cron, deadline)) = self.deadlines.get_mut(pair_id) {
             if let Ok(schedule) = Schedule::from_str(cron) {
-                *deadline = advance_deadline(&schedule, *deadline, now)
-                    .unwrap_or(now + chrono::Duration::days(1));
+                *deadline =
+                    next_strictly_future(&schedule, now).unwrap_or(now + chrono::Duration::days(1));
             }
         }
     }
@@ -417,9 +409,8 @@ mod tests {
     #[test]
     fn advancing_a_missed_deadline_uses_the_retained_occurrence() {
         let schedule = Schedule::from_str("0/1 * * * * * *").expect("schedule");
-        let previous = Utc.with_ymd_and_hms(2026, 8, 3, 0, 0, 0).single().expect("previous");
         let now = Utc.with_ymd_and_hms(2026, 8, 3, 0, 0, 3).single().expect("now");
-        let next = advance_deadline(&schedule, previous, now).expect("next deadline");
+        let next = next_strictly_future(&schedule, now).expect("next deadline");
         assert!(next > now);
         assert!(next - now <= chrono::Duration::seconds(1));
     }
@@ -427,9 +418,8 @@ mod tests {
     #[test]
     fn advancing_a_due_deadline_fires_once_then_moves_forward() {
         let schedule = Schedule::from_str("0/1 * * * * * *").expect("schedule");
-        let previous = Utc.with_ymd_and_hms(2026, 8, 3, 0, 0, 1).single().expect("previous");
         let now = Utc.with_ymd_and_hms(2026, 8, 3, 0, 0, 1).single().expect("now");
-        let next = advance_deadline(&schedule, previous, now).expect("next deadline");
+        let next = next_strictly_future(&schedule, now).expect("next deadline");
         assert_eq!(next, Utc.with_ymd_and_hms(2026, 8, 3, 0, 0, 2).single().unwrap());
     }
 

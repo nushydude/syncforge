@@ -15,7 +15,7 @@ import {
   resetHistoryStoreForTests,
   setPairFilter,
 } from "../store/historyStore";
-import { PairsPanel } from "../components/pairs/PairsPanel";
+import App from "../App";
 import { resetPairsStoreForTests } from "../store/pairsStore";
 import { getRunState, resetRunStoreForTests } from "../store/runStore";
 import {
@@ -30,7 +30,6 @@ vi.mock("../api/pairs", () => ({
   getLastSyncedAtByPair: vi.fn().mockResolvedValue({}),
   savePair: vi.fn(),
   deletePair: vi.fn(),
-  setSchedule: vi.fn(),
   pickFolder: vi.fn(),
   pathExists: vi.fn().mockResolvedValue(true),
   pathsEqual: vi.fn().mockResolvedValue(false),
@@ -98,7 +97,7 @@ describe("sync queue view", () => {
       },
       { pairId: photosPair.id, status: "watching", issues: [] },
     ]);
-    render(<PairsPanel />);
+    render(<App />);
     expect(
       await screen.findByText("Watch paused for Docs"),
     ).toBeInTheDocument();
@@ -116,7 +115,7 @@ describe("sync queue view", () => {
       "Invalid folder pair: one folder is inside the other.",
     );
 
-    render(<PairsPanel />);
+    render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /^Docs/ }));
     fireEvent.click(screen.getByRole("button", { name: "Edit pair" }));
     const leftFolder = screen.getByPlaceholderText("C:\\Users\\you\\Documents");
@@ -154,10 +153,10 @@ describe("sync queue view", () => {
       () => new Promise((resolve) => (finishPreview = resolve)),
     );
 
-    render(<PairsPanel />);
+    render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /^Docs/ }));
     fireEvent.click(screen.getByRole("button", { name: "Run sync" }));
-    const historyTab = screen.getByRole("tab", { name: "Sync history" });
+    const historyTab = screen.getByRole("button", { name: /Sync history/ });
     fireEvent.click(historyTab);
     finishPreview({
       pairId: pair.id,
@@ -200,7 +199,7 @@ describe("sync queue view", () => {
       actions: [{ kind: "deleteRight", path: "old.jpg" }],
     });
 
-    render(<PairsPanel />);
+    render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /^Photos/ }));
     fireEvent.click(screen.getByRole("button", { name: "Preview sync" }));
     await screen.findByRole("button", { name: "View results" });
@@ -271,7 +270,7 @@ describe("sync queue view", () => {
       .mockResolvedValueOnce({ report, items: [] });
     setPairFilter(photosPair.id);
 
-    render(<PairsPanel />);
+    render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /^Docs/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));
     expect(
@@ -280,10 +279,9 @@ describe("sync queue view", () => {
     expect(screen.getByText("Done with errors")).toBeInTheDocument();
     expect(screen.getByText(/Copied 3 .* 1 error/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View run report" }));
-    expect(screen.getByRole("tab", { name: "Sync history" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    expect(
+      screen.getByRole("button", { name: /Sync history/ }),
+    ).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText(report.errors[0])).toBeInTheDocument();
     expect(screen.getByText(/Summary: 3 file change/)).toBeInTheDocument();
     expect(historyApi.getRunDetail).toHaveBeenCalledWith(report.runId);
@@ -306,7 +304,7 @@ describe("sync queue view", () => {
   });
 
   it("queues a second pair while the first one runs", async () => {
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findByRole("button", { name: /Docs/ });
 
     fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
@@ -331,7 +329,7 @@ describe("sync queue view", () => {
       () => new Promise(() => {}),
     );
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findByRole("button", { name: /^Docs/ });
 
     fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
@@ -368,7 +366,7 @@ describe("sync queue view", () => {
       scanWarnings: [],
     });
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findAllByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(
@@ -397,7 +395,7 @@ describe("sync queue view", () => {
       scanWarnings: ["locked.txt: metadata unavailable"],
     });
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findAllByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(
@@ -410,7 +408,7 @@ describe("sync queue view", () => {
   });
 
   it("shows run status above the pair details grid", async () => {
-    const { container } = render(<PairsPanel />);
+    const { container } = render(<App />);
     await screen.findByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));
@@ -441,7 +439,7 @@ describe("sync queue view", () => {
       errors: [],
     });
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findAllByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));
@@ -460,7 +458,7 @@ describe("sync queue view", () => {
     vi.mocked(runApi.getActiveSyncRuns).mockResolvedValue(["pair-1"]);
     vi.mocked(runApi.cancelRun).mockResolvedValue(undefined);
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findAllByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
 
@@ -484,7 +482,7 @@ describe("sync queue view", () => {
       });
     });
 
-    render(<PairsPanel />);
+    render(<App />);
     await screen.findAllByRole("button", { name: /^Docs/ });
     fireEvent.click(screen.getAllByRole("button", { name: /^Docs/ })[0]);
     fireEvent.click(await screen.findByRole("button", { name: "Run sync" }));

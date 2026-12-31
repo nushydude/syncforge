@@ -227,15 +227,6 @@ pub struct SyncBaselineView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Snapshot {
-    pub id: String,
-    pub pair_id: String,
-    pub captured_at: i64,
-    pub entries: Vec<FileEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RunItem {
     pub id: String,
     pub run_id: String,

@@ -1,9 +1,12 @@
-import { listen } from "@tauri-apps/api/event";
 import * as previewApi from "../api/preview";
 import * as runApi from "../api/run";
 import { getWatchHealth } from "../api/pairs";
 import type { ConflictAction } from "../lib/conflictPolicy";
 import { getErrorMessage } from "../lib/errorMessage";
+import {
+  createEventSubscription,
+  type EventSubscription,
+} from "../lib/tauriEvents";
 import {
   clearPairPreview,
   getPairEditRevision,
@@ -118,58 +121,6 @@ function emptyState(): RunStoreState {
 let state: RunStoreState = emptyState();
 
 const listeners = new Set<Listener>();
-
-interface EventSubscription {
-  ensure: () => Promise<void>;
-  reset: () => void;
-}
-
-function createEventSubscription<T>({
-  event,
-  onEvent,
-  loadInitial,
-  rethrow = false,
-}: {
-  event: string;
-  onEvent: (payload: T) => void;
-  loadInitial?: () => Promise<T | undefined>;
-  rethrow?: boolean;
-}): EventSubscription {
-  let promise: Promise<void> | null = null;
-  let unlisten: (() => void) | null = null;
-
-  return {
-    ensure() {
-      if (promise) return promise;
-      promise = (async () => {
-        try {
-          let receivedChange = false;
-          unlisten = await listen<T>(event, (ev) => {
-            receivedChange = true;
-            onEvent(ev.payload);
-          });
-          if (loadInitial) {
-            const initial = await loadInitial().catch(() => undefined);
-            if (initial !== undefined && !receivedChange) {
-              onEvent(initial);
-            }
-          }
-        } catch (error) {
-          unlisten?.();
-          unlisten = null;
-          promise = null;
-          if (rethrow) throw error;
-        }
-      })();
-      return promise;
-    },
-    reset() {
-      unlisten?.();
-      unlisten = null;
-      promise = null;
-    },
-  };
-}
 
 /** Full pair snapshots for queued ids — the run uses the config as queued. */
 const queuedPairs = new Map<string, FolderPair>();

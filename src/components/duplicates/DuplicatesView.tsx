@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { pickFolder } from "../../api/pairs";
 import {
   cancelDuplicateScan,
@@ -11,7 +10,9 @@ import {
   resumeDuplicateScan,
   startDuplicateScan,
 } from "../../api/duplicates";
+import { getErrorMessage } from "../../lib/errorMessage";
 import { formatDisplayPath } from "../../lib/formatPath";
+import { subscribeTauriEvent } from "../../lib/tauriEvents";
 import { RecycleConfirmModal } from "../common/RecycleConfirmModal";
 import type {
   DuplicateGroupSummary,
@@ -198,49 +199,44 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
-    let stopFailure: (() => void) | undefined;
-    const failureListener = listen<{
+    const stopFailure = subscribeTauriEvent<{
       jobId: string;
       attempt: number;
       message: string;
-    }>("syncforge://duplicates-persistence-error", (event) => {
-      if (!active) return;
-      const failure = event.payload;
-      const current = latestJob.current;
-      if (
-        current &&
-        (current.id !== failure.jobId ||
-          current.attempt !== failure.attempt ||
-          current.status !== "running")
-      )
-        return;
-      pendingFailure.current = failure;
-      if (current) {
-        const overlay: DuplicateScanJob = {
-          ...current,
-          status: "interrupted",
-          error: failure.message,
-        };
-        latestJob.current = overlay;
-        setJob(overlay);
-      }
-    });
-    void failureListener
-      .then((stop) => {
-        if (active) stopFailure = stop;
-        else stop();
-      })
-      .catch((reason) => {
-        if (active)
-          setError(`Could not listen for scan errors: ${String(reason)}`);
-      });
-    const unlistenPromise = listen<DuplicateScanJob>(
-      DUPLICATE_PROGRESS_EVENT,
-      (event) => {
-        if (!active) return;
-        acceptJob(event.payload);
+    }>(
+      "syncforge://duplicates-persistence-error",
+      (failure) => {
+        const current = latestJob.current;
+        if (
+          current &&
+          (current.id !== failure.jobId ||
+            current.attempt !== failure.attempt ||
+            current.status !== "running")
+        )
+          return;
+        pendingFailure.current = failure;
+        if (current) {
+          const overlay: DuplicateScanJob = {
+            ...current,
+            status: "interrupted",
+            error: failure.message,
+          };
+          latestJob.current = overlay;
+          setJob(overlay);
+        }
       },
+      (reason) =>
+        setError(
+          `Could not listen for scan errors: ${getErrorMessage(reason)}`,
+        ),
+    );
+    const stopProgress = subscribeTauriEvent<DuplicateScanJob>(
+      DUPLICATE_PROGRESS_EVENT,
+      acceptJob,
+      (reason) =>
+        setError(
+          `Could not listen for scan updates: ${getErrorMessage(reason)}`,
+        ),
     );
 
     void getDuplicateScan()
@@ -256,26 +252,16 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         acceptJob(savedJob);
       })
       .catch((loadError) => {
-        if (active) setError(String(loadError));
+        if (active) setError(getErrorMessage(loadError));
       })
       .finally(() => {
         if (active) setLoadingJob(false);
       });
 
-    void unlistenPromise
-      .then((stop) => {
-        if (active) unlisten = stop;
-        else stop();
-      })
-      .catch((reason) => {
-        if (active)
-          setError(`Could not listen for scan updates: ${String(reason)}`);
-      });
-
     return () => {
       active = false;
-      unlisten?.();
-      stopFailure?.();
+      stopProgress();
+      stopFailure();
     };
   }, [acceptJob]);
 
@@ -292,7 +278,9 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         })
         .catch((reason) => {
           if (active)
-            setError(`Could not refresh scan status: ${String(reason)}`);
+            setError(
+              `Could not refresh scan status: ${getErrorMessage(reason)}`,
+            );
         })
         .finally(() => {
           inFlight = false;
@@ -338,7 +326,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         setSelectedFileId(null);
       })
       .catch((e) => {
-        if (active) setPageError(String(e));
+        if (active) setPageError(getErrorMessage(e));
       });
     return () => {
       active = false;
@@ -362,7 +350,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         }
       })
       .catch((e) => {
-        if (active) setPageError(String(e));
+        if (active) setPageError(getErrorMessage(e));
       });
     return () => {
       active = false;
@@ -388,7 +376,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       const nextJob = await startDuplicateScan(trimmedRoot, mode);
       acceptJob(nextJob);
     } catch (scanError) {
-      setError(String(scanError));
+      setError(getErrorMessage(scanError));
     }
   }
 
@@ -400,7 +388,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       const nextJob = await resumeDuplicateScan(job.id);
       acceptJob(nextJob);
     } catch (resumeError) {
-      setError(String(resumeError));
+      setError(getErrorMessage(resumeError));
     }
   }
 
@@ -410,7 +398,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       const nextJob = await cancelDuplicateScan(job.id, job.attempt);
       if (nextJob) acceptJob(nextJob);
     } catch (cancelError) {
-      setError(String(cancelError));
+      setError(getErrorMessage(cancelError));
     }
   }
 
@@ -419,7 +407,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       const folder = await pickFolder();
       if (folder) setRoot(folder);
     } catch (pickError) {
-      setError(String(pickError));
+      setError(getErrorMessage(pickError));
     }
   }
 
@@ -451,7 +439,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       );
       setSelectedFileId(null);
     } catch (handoffError) {
-      setError(String(handoffError));
+      setError(getErrorMessage(handoffError));
     } finally {
       setCleaning(false);
     }
@@ -498,7 +486,7 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         `Moved “${selectedFile.relativePath}” to the Recycle Bin. Keeper copy remains protected.`,
       );
     } catch (err) {
-      setRecycleError(String(err));
+      setRecycleError(getErrorMessage(err));
     } finally {
       setCleaning(false);
     }

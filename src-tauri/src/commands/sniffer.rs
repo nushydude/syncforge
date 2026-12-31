@@ -140,9 +140,7 @@ pub async fn execute_sniffer_action(
 ) -> Result<ActionResult, SnifferError> {
     let service = Arc::clone(&state.sniffer);
     let coordinator = Arc::clone(&state.work_coordinator);
-    tauri::async_runtime::spawn_blocking(move || service.execute_action(&token, &coordinator))
-        .await
-        .map_err(|error| SnifferError::new("failed", "action", true, error.to_string()))?
+    blocking("action", move || service.execute_action(&token, &coordinator)).await
 }
 #[tauri::command]
 pub async fn show_sniffer_item_properties(

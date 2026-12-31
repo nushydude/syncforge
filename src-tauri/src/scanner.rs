@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 
+use crate::engine::join_relative;
 use crate::models::{ConflictPolicy, FileEntry, Filters, SyncAction, SyncBaseline, SyncMode};
 use crate::path_normalization;
 
@@ -167,10 +168,6 @@ pub fn rename_pairs_for_side(actions: &[SyncAction], left_side: bool) -> Vec<(St
 
 fn path_depth(path: &str) -> usize {
     path.bytes().filter(|&b| b == b'/').count() + 1
-}
-
-fn join_relative(base: &Path, relative: &str) -> std::path::PathBuf {
-    crate::engine::join_relative(base, relative)
 }
 
 #[cfg(test)]

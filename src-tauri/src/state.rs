@@ -566,10 +566,6 @@ pub struct AppState {
     pub pending_watch_syncs: Mutex<HashSet<String>>,
     /// Pair ids whose scheduled sync could not start while that pair was busy.
     pub pending_schedule_syncs: Mutex<HashSet<String>>,
-    /// Unified automatic queue bound: one pending job per pair regardless of reason.
-    pub pending_automatic_syncs: Mutex<HashSet<String>>,
-    /// Pair ids currently executing sync (manual, watch, or schedule).
-    pub sync_in_progress: Mutex<HashSet<String>>,
     pub watch_service: Mutex<Option<WatchService>>,
     pub schedule_service: Mutex<Option<ScheduleService>>,
     pub preview_plans: Mutex<PreviewPlanStore>,
@@ -610,8 +606,6 @@ impl AppState {
             preview_cancels: Mutex::new(HashMap::new()),
             pending_watch_syncs: Mutex::new(HashSet::new()),
             pending_schedule_syncs: Mutex::new(HashSet::new()),
-            pending_automatic_syncs: Mutex::new(HashSet::new()),
-            sync_in_progress: Mutex::new(HashSet::new()),
             watch_service: Mutex::new(None),
             schedule_service: Mutex::new(None),
             preview_plans: Mutex::new(PreviewPlanStore::new()),
@@ -623,19 +617,19 @@ impl AppState {
             if clear_previews {
                 plans.clear();
             } else {
-                plans.purge_expired(now_millis());
+                plans.purge_expired(crate::now_millis());
             }
         }
         self.db.release_idle_memory();
         self.sniffer.release_idle_memory();
     }
-}
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+    pub fn active_run_ids(&self) -> Result<Vec<String>, String> {
+        let guard = self.active_runs.lock().map_err(|e| e.to_string())?;
+        let mut ids: Vec<String> = guard.keys().cloned().collect();
+        ids.sort();
+        Ok(ids)
+    }
 }
 
 /// Registration health and deferred Watch intent share one lock so recovery
@@ -732,9 +726,6 @@ fn acquire_pair_run_locked(state: &AppState, pair_id: &str) -> Result<Arc<Atomic
     if runs.contains_key(pair_id) {
         return Err(format!("sync run already in progress for pair {pair_id}"));
     }
-    let mut in_progress = state.sync_in_progress.lock().map_err(|e| e.to_string())?;
-    in_progress.insert(pair_id.to_string());
-    drop(in_progress);
     runs.insert(pair_id.to_string(), cancel.clone());
     Ok(cancel)
 }
@@ -755,18 +746,10 @@ pub fn release_pair_run_slot(
     runs.remove(pair_id);
     drop(runs);
 
-    if let Ok(mut in_progress) = state.sync_in_progress.lock() {
-        in_progress.remove(pair_id);
-    }
     let watch_pending =
         state.pending_watch_syncs.lock().ok().is_some_and(|mut g| g.remove(pair_id));
     let schedule_pending =
         state.pending_schedule_syncs.lock().ok().is_some_and(|mut g| g.remove(pair_id));
-    if watch_pending || schedule_pending {
-        if let Ok(mut automatic) = state.pending_automatic_syncs.lock() {
-            automatic.remove(pair_id);
-        }
-    }
 
     Some((watch_pending, schedule_pending))
 }
@@ -782,12 +765,7 @@ fn enqueue_locked(state: &AppState, pair_id: &str, reason: AutomaticReason) -> b
         AutomaticReason::Watch => &state.pending_watch_syncs,
         AutomaticReason::Schedule => &state.pending_schedule_syncs,
     };
-    let inserted =
-        target.lock().map(|mut pending| pending.insert(pair_id.to_owned())).unwrap_or(false);
-    if let Ok(mut all) = state.pending_automatic_syncs.lock() {
-        all.insert(pair_id.to_owned());
-    }
-    inserted
+    target.lock().map(|mut pending| pending.insert(pair_id.to_owned())).unwrap_or(false)
 }
 
 fn dequeue_locked(state: &AppState, pair_id: &str, reason: AutomaticReason) {
@@ -797,13 +775,6 @@ fn dequeue_locked(state: &AppState, pair_id: &str, reason: AutomaticReason) {
     };
     if let Ok(mut pending) = target.lock() {
         pending.remove(pair_id);
-    }
-    let watch = state.pending_watch_syncs.lock().map(|g| g.contains(pair_id)).unwrap_or(true);
-    let schedule = state.pending_schedule_syncs.lock().map(|g| g.contains(pair_id)).unwrap_or(true);
-    if !watch && !schedule {
-        if let Ok(mut all) = state.pending_automatic_syncs.lock() {
-            all.remove(pair_id);
-        }
     }
 }
 
@@ -840,9 +811,6 @@ pub(crate) fn defer_for_capacity(
         return false;
     }
     runs.remove(pair_id);
-    if let Ok(mut progress) = state.sync_in_progress.lock() {
-        progress.remove(pair_id);
-    }
     enqueue_locked(state, pair_id, reason);
     true
 }

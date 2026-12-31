@@ -1,23 +1,18 @@
 import { useRef, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
 import { CONFLICT_POLICY_LABELS } from "../../lib/conflictPolicy";
+import { getErrorMessage } from "../../lib/errorMessage";
 import {
-  checkUpdateChannel,
   downloadAndInstallChannelUpdate,
   updateChannelLabel,
 } from "../../services/updateService";
 import { updateAppSettings } from "../../store/settingsStore";
 import type { ConflictPolicy, UpdateChannel } from "../../types";
+import { checkUpdateChannelMetadata } from "../updates/updateHelpers";
 
 const conflictPolicies = (
   Object.entries(CONFLICT_POLICY_LABELS) as Array<[ConflictPolicy, string]>
 ).map(([value, label]) => ({ value, label }));
-
-function formatUpdateError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return "Unknown error";
-}
 
 export function SettingsView() {
   const settings = useSettingsStore();
@@ -36,22 +31,18 @@ export function SettingsView() {
     const channel = settings.updateChannel;
     setUpdateCheckState({ kind: "checking" });
     try {
-      const update = await checkUpdateChannel(channel);
-      try {
-        if (requestId !== checkRequestIdRef.current) {
-          return;
-        }
-        if (!update) {
-          setUpdateCheckState({ kind: "upToDate" });
-        } else {
-          setUpdateCheckState({
-            kind: "available",
-            version: update.version,
-            channel,
-          });
-        }
-      } finally {
-        await update?.close();
+      const metadata = await checkUpdateChannelMetadata(channel);
+      if (requestId !== checkRequestIdRef.current) {
+        return;
+      }
+      if (!metadata) {
+        setUpdateCheckState({ kind: "upToDate" });
+      } else {
+        setUpdateCheckState({
+          kind: "available",
+          version: metadata.version,
+          channel,
+        });
       }
     } catch (error) {
       if (requestId !== checkRequestIdRef.current) {
@@ -60,7 +51,7 @@ export function SettingsView() {
       setUpdateCheckState({
         kind: "error",
         source: "check",
-        message: formatUpdateError(error),
+        message: getErrorMessage(error),
       });
     }
   };
@@ -79,7 +70,7 @@ export function SettingsView() {
       setUpdateCheckState({
         kind: "error",
         source: "install",
-        message: formatUpdateError(error),
+        message: getErrorMessage(error),
       });
     }
   };

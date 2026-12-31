@@ -19,6 +19,7 @@ import { useSettingsStore } from "./hooks/useSettingsStore";
 import { subscribeTauriEvent } from "./lib/tauriEvents";
 import { setPairFilter } from "./store/historyStore";
 import { loadPairs, selectPair } from "./store/pairsStore";
+import { applyThemeDocument } from "./store/settingsStore";
 import {
   ensureRunStoreListeners,
   getBackgroundActivePairIds,
@@ -159,6 +160,7 @@ function App() {
     nonce: number;
   } | null>(null);
   const pairsNavRef = useRef<HTMLButtonElement>(null);
+  const historyNavRef = useRef<HTMLButtonElement>(null);
 
   const { theme } = useSettingsStore();
   const pairsCount = usePairsStore((s) => s.pairs.length);
@@ -166,9 +168,7 @@ function App() {
   const queueActive = useRunStore(isQueueActive);
   const pendingConflicts = useRunStore((s) => s.pendingConflicts);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+  useEffect(() => applyThemeDocument(theme), [theme]);
 
   useEffect(() => {
     void loadPairs();
@@ -255,9 +255,11 @@ function App() {
     [openView],
   );
 
-  const focusPairsNav = useCallback(() => {
-    pairsNavRef.current?.focus();
-  }, []);
+  const focusActiveNav = useCallback(() => {
+    const target =
+      view === "history" ? historyNavRef.current : pairsNavRef.current;
+    target?.focus();
+  }, [view]);
 
   const showConflict =
     pendingConflicts !== null &&
@@ -299,6 +301,7 @@ function App() {
             )}
           </button>
           <button
+            ref={historyNavRef}
             type="button"
             className={
               view === "history" ? "sf-rail-btn active" : "sf-rail-btn"
@@ -364,8 +367,6 @@ function App() {
 
           <div className="app-view" hidden={view !== "pairs"}>
             <PairsPanel
-              active={view === "pairs"}
-              externalShell
               onViewReport={openRunReport}
               onViewPairHistory={openPairHistory}
               onInspectInSniffer={openSnifferPath}
@@ -412,7 +413,7 @@ function App() {
       {showConflict && (
         <RunConflictDialog
           onRefreshPair={showPairForRefresh}
-          onFocusFallback={focusPairsNav}
+          onFocusFallback={focusActiveNav}
         />
       )}
     </div>

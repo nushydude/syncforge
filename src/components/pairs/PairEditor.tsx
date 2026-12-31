@@ -1,4 +1,7 @@
-import { PreviewResults } from "../preview/PreviewResults";
+import {
+  PairPreviewReadyCard,
+  PairPreviewResultsView,
+} from "../preview/PairPreviewPanel";
 import { PreviewScanProgress } from "../preview/PreviewScanProgress";
 import { RunProgress } from "../run/RunProgress";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
@@ -9,7 +12,6 @@ import {
   deleteSelected,
   emptyPairPreview,
   isPreviewRefreshRequired,
-  markPreviewReviewed,
   pickFolderForSide,
   saveEditing,
   updateEditing,
@@ -342,65 +344,27 @@ export function PairEditor({
       </fieldset>
 
       {!isNew && previewPlan && !previewLoading && !showResults && (
-        <section
-          className={
-            previewIsClean
-              ? "preview-ready-card preview-ready-clean"
-              : "preview-ready-card"
-          }
-          aria-live="polite"
-        >
-          <div>
-            <strong>
-              {previewIsClean ? "Nothing to sync" : "Preview ready"}
-            </strong>
-            <p>
-              {previewIsClean
-                ? "Both folders are already identical."
-                : "Review the planned changes before syncing."}
-            </p>
-          </div>
-          {/* Nothing to page through when the plan is empty. */}
-          {!previewIsClean && (
-            <button
-              ref={resultsTriggerRef}
-              type="button"
-              onClick={() => {
-                if (previewPlan?.planId)
-                  markPreviewReviewed(editing.id, previewPlan.planId);
-                setShowResults(true);
-              }}
-              disabled={runInProgress}
-            >
-              {previewReviewRequired
-                ? "Review refreshed preview"
-                : "View results"}
-            </button>
-          )}
-        </section>
+        <PairPreviewReadyCard
+          pairId={editing.id}
+          plan={previewPlan}
+          isClean={previewIsClean}
+          reviewRequired={!!previewReviewRequired}
+          disabled={runInProgress}
+          triggerRef={resultsTriggerRef}
+          onOpenResults={() => setShowResults(true)}
+        />
       )}
 
       {!isNew && showResults && previewPlan && (
-        <>
-          <button
-            type="button"
-            className="preview-back-button"
-            onClick={() => {
-              setShowResults(false);
-              window.requestAnimationFrame(() =>
-                resultsTriggerRef.current?.focus(),
-              );
-            }}
-            disabled={runInProgress}
-          >
-            ← Back to pair editor
-          </button>
-          <PreviewResults
-            plan={previewPlan}
-            pair={editing}
-            resultsTitleRef={resultsTitleRef}
-          />
-        </>
+        <PairPreviewResultsView
+          pair={editing}
+          plan={previewPlan}
+          backLabel="← Back to pair editor"
+          disabled={runInProgress}
+          resultsTitleRef={resultsTitleRef}
+          triggerRef={resultsTriggerRef}
+          onClose={() => setShowResults(false)}
+        />
       )}
 
       {!isNew && previewError && previewError !== rootError && (

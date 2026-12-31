@@ -19,13 +19,13 @@ fn fixture() -> (tempfile::TempDir, SnifferService, ScanSnapshot) {
         coverage_complete: true,
         stale: false,
         current_directory: None,
-        started_at: now_ms(),
-        finished_at: Some(now_ms()),
+        started_at: crate::now_millis(),
+        finished_at: Some(crate::now_millis()),
         error: None,
         refreshed_directory_id: None,
     };
     let db = service.db.lock().unwrap();
-    db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,root_node_id,status,revision,files,folders,bytes,issues,coverage,stale,started_at,last_accessed) VALUES('scan','generation',?1,?2,1,'completed',7,250,1,31375,0,1,0,?3,?3)", params![display(&root), path_bytes(&root), now_ms()]).unwrap();
+    db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,root_node_id,status,revision,files,folders,bytes,issues,coverage,stale,started_at,last_accessed) VALUES('scan','generation',?1,?2,1,'completed',7,250,1,31375,0,1,0,?3,?3)", params![display(&root), path_bytes(&root), crate::now_millis()]).unwrap();
     db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,state) VALUES(1,'scan',NULL,'root',?1,?2,'/',0,'directory',31375,250,1,'complete')", params![display(&root), path_bytes(&root)]).unwrap();
     db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,folders,state) VALUES(2,'scan',1,'nested',?1,?2,'/2/',1,'directory',31375,250,0,'complete')", params![display(&root.join("nested")), path_bytes(&root.join("nested"))]).unwrap();
     for index in 0..250_i64 {
@@ -184,7 +184,7 @@ fn retention_protects_displayed_and_reviewed_scans() {
     {
         let db = service.db.lock().unwrap();
         for index in 0..12 {
-            db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,status,revision,started_at,last_accessed) VALUES(?1,'generation','root',X'','completed',1,?2,?2)",params![format!("old-{index}"),now_ms()-100+index]).unwrap();
+            db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,status,revision,started_at,last_accessed) VALUES(?1,'generation','root',X'','completed',1,?2,?2)",params![format!("old-{index}"),crate::now_millis()-100+index]).unwrap();
         }
     }
     service.pin(Some("old-0".into())).unwrap();
@@ -311,7 +311,7 @@ fn staged_fixture(service: &SnifferService, old: &ScanSnapshot) -> ScanSnapshot 
         let db = service.db.lock().unwrap();
         db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files) VALUES(299,'scan',1,'sibling','sibling',X'','/299/',1,'file',10,1)",[]).unwrap();
         db.execute("UPDATE nodes SET size=size+10,files=files+1 WHERE id=1", []).unwrap();
-        db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,root_node_id,status,revision,started_at,last_accessed) VALUES('replacement','replacement-generation',?1,?2,300,'scanning',7,?3,?3)",params![snapshot.root,path_bytes(Path::new(&snapshot.root)),now_ms()]).unwrap();
+        db.execute("INSERT INTO scans(id,generation_id,root_display,root_native,root_node_id,status,revision,started_at,last_accessed) VALUES('replacement','replacement-generation',?1,?2,300,'scanning',7,?3,?3)",params![snapshot.root,path_bytes(Path::new(&snapshot.root)),crate::now_millis()]).unwrap();
         db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files) VALUES(300,'replacement',NULL,'nested',?1,?2,'/',0,'directory',500,1)",params![snapshot.root,path_bytes(Path::new(&snapshot.root))]).unwrap();
         db.execute("INSERT INTO nodes(id,scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files) VALUES(301,'replacement',300,'new.txt','new.txt',X'','/301/',1,'file',500,1)",[]).unwrap();
     }

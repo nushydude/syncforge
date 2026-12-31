@@ -186,10 +186,6 @@ fn watch_plan_fingerprint(
 const MAX_FAILED_WATCH_ACTIONS: usize = 1_024;
 const OVERFLOW_FINGERPRINT: &str = "\0whole-plan";
 
-fn watch_action_path(action: &SyncAction) -> &str {
-    action.path()
-}
-
 fn index_entries_for_actions<'a>(
     entries: &'a [crate::models::FileEntry],
     renames: &[(String, String)],
@@ -220,7 +216,7 @@ fn watch_action_evidence(
     prepared: &crate::engine::PreparedPlan,
 ) -> Vec<(String, String, String)> {
     let action_paths: std::collections::HashSet<&str> =
-        prepared.plan.actions.iter().map(watch_action_path).collect();
+        prepared.plan.actions.iter().map(SyncAction::path).collect();
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
     let left_entries =
@@ -232,8 +228,8 @@ fn watch_action_evidence(
         .actions
         .iter()
         .map(|action| {
-            let path = watch_action_path(action);
-            let key = format!("{}\0{path}", crate::engine::action_kind(action));
+            let path = action.path();
+            let key = format!("{}\0{path}", action.kind());
             let left = left_entries.get(path);
             let right = right_entries.get(path);
             let value = serde_json::to_vec(&(

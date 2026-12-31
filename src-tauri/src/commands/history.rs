@@ -24,7 +24,7 @@ pub async fn get_history(
     let hide = hide_unchanged.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if hide {
-            db.list_runs_filtered_only(pair_id.as_deref(), true).map_err(|e| e.to_string())
+            db.list_runs_hiding_unchanged(pair_id.as_deref()).map_err(|e| e.to_string())
         } else {
             db.list_runs(pair_id.as_deref()).map_err(|e| e.to_string())
         }

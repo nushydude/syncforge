@@ -4,7 +4,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const COPY_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -66,8 +65,6 @@ pub fn max_run_item_buffer() -> usize {
     MAX_RUN_ITEM_BUFFER.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-const TEMP_SUFFIX: &str = ".syncforge.tmp";
 /// Bounds run-item memory and SQLite transaction duration during large runs.
 pub const RUN_ITEM_BATCH_SIZE: usize = 1_000;
 
@@ -203,21 +200,6 @@ pub fn join_relative(base: &Path, relative: &str) -> PathBuf {
     joined
 }
 
-#[cfg(test)]
-fn temp_copy_path(dest: &Path) -> PathBuf {
-    let name =
-        dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    dest.with_file_name(format!("{name}{TEMP_SUFFIX}"))
-}
-
-pub fn action_kind(action: &SyncAction) -> &'static str {
-    action.kind()
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
-
 fn ensure_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -317,10 +299,6 @@ pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
     commit_temp_file_with_replace(temp, dest, true)
 }
 
-fn open_copy_source_no_follow(src: &Path) -> io::Result<File> {
-    crate::hashing::open_regular_file_no_follow(src)
-}
-
 #[cfg(test)]
 pub fn safe_copy_file(src: &Path, dest: &Path, verify: bool) -> io::Result<u64> {
     safe_copy_file_cancellable(src, dest, verify, &AtomicBool::new(false))
@@ -361,7 +339,7 @@ fn safe_copy_file_cancellable(
         }
     };
     let result = (|| {
-        let mut src_file = open_copy_source_no_follow(src)?;
+        let mut src_file = crate::hashing::open_regular_file_no_follow(src)?;
         let src_meta = src_file.metadata()?;
         if src_meta.len() != src_before.len()
             || src_meta.modified().ok() != src_before.modified().ok()
@@ -456,11 +434,7 @@ fn safe_copy_file_cancellable(
 }
 
 pub fn delete_path(path: &Path, use_recycle_bin: bool) -> io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
-        Err(error) => return Err(error),
-    };
+    let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(io::Error::other("symbolic link removal blocked"));
     }
@@ -663,19 +637,6 @@ fn save_post_run_snapshot(
     Ok(Some(entries))
 }
 
-#[cfg(test)]
-fn build_snapshot_entries(left: &[FileEntry], right: &[FileEntry]) -> Vec<FileEntry> {
-    use std::collections::BTreeMap;
-    let mut map: BTreeMap<String, FileEntry> = BTreeMap::new();
-    for entry in right {
-        map.insert(entry.relative_path.clone(), entry.clone());
-    }
-    for entry in left {
-        map.insert(entry.relative_path.clone(), entry.clone());
-    }
-    map.into_values().collect()
-}
-
 fn flush_run_items(db: &dyn DatabaseHandle, items: &mut Vec<RunItem>) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());
@@ -702,7 +663,7 @@ where
     }
 
     let run_id = Uuid::new_v4().to_string();
-    let started_at = now_millis();
+    let started_at = crate::now_millis();
     let left_root = PathBuf::from(path_normalization::to_long_path(&pair.left_path));
     let right_root = PathBuf::from(path_normalization::to_long_path(&pair.right_path));
 
@@ -741,17 +702,7 @@ where
     });
 
     if matches!(&result, Err(error) if error == "scan cancelled") {
-        return finish_cancelled(
-            db,
-            pair,
-            &left_root,
-            &right_root,
-            &mut report,
-            &mut counted_emit,
-            0,
-            0,
-            None,
-        );
+        return finish_cancelled(db, &mut report, &mut counted_emit, 0, 0, None);
     }
     if let Err(ref error) = result {
         if report.finished_at.is_none() {
@@ -809,7 +760,7 @@ where
 
     if cancel.load(Ordering::Relaxed) {
         flush_run_items(db, &mut run_items)?;
-        return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
+        return finish_cancelled(db, report, emit, 0, 0, None);
     }
 
     if !is_reviewed && !conflict_resolutions.is_empty() {
@@ -993,7 +944,7 @@ where
         // Old cached plans may still contain recursive directory deletions.
         for action in &plan.actions {
             if cancel.load(Ordering::Relaxed) {
-                return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, 0, None);
+                return finish_cancelled(db, report, emit, 0, 0, None);
             }
             let candidate = match action {
                 SyncAction::DeleteLeft { path } => Some((left_root, path.clone())),
@@ -1024,11 +975,8 @@ where
         });
     }
 
-    let precondition_index = Some(PreconditionIndex::new_cancellable_with_actions(
-        &preconditions,
-        &plan.actions,
-        cancel,
-    )?);
+    let precondition_index =
+        PreconditionIndex::new_cancellable_with_actions(&preconditions, &plan.actions, cancel)?;
     if is_reviewed {
         let mut initial_validation_budget = ValidationBudget {
             cancel: Some(cancel),
@@ -1036,37 +984,33 @@ where
             verify_readable_only: true,
         };
         let total_actions = plan.actions.len() as u32;
-        if let Some(index) = precondition_index.as_ref() {
-            for (idx, action) in plan.actions.iter().enumerate() {
-                if matches!(action, SyncAction::Skip { .. })
-                    || preview_file_error(&plan, action).is_some()
-                {
-                    continue;
-                }
-                progress(
-                    "scanning",
-                    idx as u32 + 1,
-                    total_actions,
-                    Some(action_path(action)),
-                    Some("Verifying planned files"),
-                );
-                match validate_action_precondition_in_phase(
-                    action,
-                    left_root,
-                    right_root,
-                    index,
-                    PreconditionPhase::BeforeExecution,
-                    &mut initial_validation_budget,
-                ) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        if matches!(error, PreconditionError::Cancelled) {
-                            return finish_cancelled(
-                                db, pair, left_root, right_root, report, emit, 0, 0, None,
-                            );
-                        }
-                        return Err(format!("Preview needs refreshing: {error}"));
+        for (idx, action) in plan.actions.iter().enumerate() {
+            if matches!(action, SyncAction::Skip { .. })
+                || preview_file_error(&plan, action).is_some()
+            {
+                continue;
+            }
+            progress(
+                "scanning",
+                idx as u32 + 1,
+                total_actions,
+                Some(action.path()),
+                Some("Verifying planned files"),
+            );
+            match validate_action_precondition_in_phase(
+                action,
+                left_root,
+                right_root,
+                &precondition_index,
+                PreconditionPhase::BeforeExecution,
+                &mut initial_validation_budget,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    if matches!(error, PreconditionError::Cancelled) {
+                        return finish_cancelled(db, report, emit, 0, 0, None);
                     }
+                    return Err(format!("Preview needs refreshing: {error}"));
                 }
             }
         }
@@ -1087,7 +1031,7 @@ where
     for action in &plan.actions {
         if cancel.load(Ordering::Relaxed) {
             flush_run_items(db, &mut run_items)?;
-            return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, total, None);
+            return finish_cancelled(db, report, emit, 0, total, None);
         }
         if let SyncAction::Skip { path, reason } = action {
             run_items.push(RunItem {
@@ -1123,9 +1067,6 @@ where
             flush_run_items(db, &mut run_items)?;
             return finish_cancelled(
                 db,
-                pair,
-                left_root,
-                right_root,
                 report,
                 emit,
                 index as u32,
@@ -1170,11 +1111,11 @@ where
         }
         let current = index as u32 + 1;
         last_current = current;
-        let path = action_path(action);
+        let path = action.path();
         progress("running", current, total, Some(path), None);
 
         let item_id = Uuid::new_v4().to_string();
-        let kind = action_kind(action);
+        let kind = action.kind();
         last_executed_path = Some(path);
         let under_failed_dir_rename = {
             let under_prefix = |prefixes: &[String]| {
@@ -1201,16 +1142,14 @@ where
         } else if let Some(error) = preview_file_error(&plan, action) {
             Err(error.to_owned())
         } else {
-            let precondition = precondition_index.as_ref().map_or(Ok(()), |index| {
-                validate_action_precondition_in_phase(
-                    action,
-                    left_root,
-                    right_root,
-                    index,
-                    PreconditionPhase::AtExecution,
-                    &mut action_validation_budget,
-                )
-            });
+            let precondition = validate_action_precondition_in_phase(
+                action,
+                left_root,
+                right_root,
+                &precondition_index,
+                PreconditionPhase::AtExecution,
+                &mut action_validation_budget,
+            );
             match precondition {
                 Ok(()) => execute_action(
                     action,
@@ -1225,9 +1164,6 @@ where
                         flush_run_items(db, &mut run_items)?;
                         return finish_cancelled(
                             db,
-                            pair,
-                            left_root,
-                            right_root,
                             report,
                             emit,
                             index as u32,
@@ -1246,18 +1182,12 @@ where
         if result.is_err() {
             match action {
                 SyncAction::RenameLeft { path: to, .. }
-                    if precondition_index
-                        .as_ref()
-                        .and_then(|idx| idx.left.get(to.as_str()))
-                        .is_some_and(|e| e.is_dir) =>
+                    if precondition_index.left.get(to.as_str()).is_some_and(|e| e.is_dir) =>
                 {
                     failed_dir_renames_left.push(to.clone());
                 }
                 SyncAction::RenameRight { path: to, .. }
-                    if precondition_index
-                        .as_ref()
-                        .and_then(|idx| idx.right.get(to.as_str()))
-                        .is_some_and(|e| e.is_dir) =>
+                    if precondition_index.right.get(to.as_str()).is_some_and(|e| e.is_dir) =>
                 {
                     failed_dir_renames_right.push(to.clone());
                 }
@@ -1297,9 +1227,6 @@ where
                     flush_run_items(db, &mut run_items)?;
                     return finish_cancelled(
                         db,
-                        pair,
-                        left_root,
-                        right_root,
                         report,
                         emit,
                         index as u32,
@@ -1337,9 +1264,6 @@ where
         flush_run_items(db, &mut run_items)?;
         return finish_cancelled(
             db,
-            pair,
-            left_root,
-            right_root,
             report,
             emit,
             last_current,
@@ -1360,9 +1284,6 @@ where
         if cancel.load(Ordering::Relaxed) {
             return finish_cancelled(
                 db,
-                pair,
-                left_root,
-                right_root,
                 report,
                 emit,
                 last_current,
@@ -1381,13 +1302,10 @@ where
     } else {
         RunStatus::CompletedWithErrors
     };
-    terminal.finished_at = Some(now_millis());
+    terminal.finished_at = Some(crate::now_millis());
     if cancel.load(Ordering::Relaxed) {
         return finish_cancelled(
             db,
-            pair,
-            left_root,
-            right_root,
             report,
             emit,
             last_current,
@@ -1444,7 +1362,7 @@ fn preview_file_error<'a>(plan: &'a SyncPlan, action: &SyncAction) -> Option<&'a
     if errors.is_empty() {
         return None;
     }
-    let path = action_path(action);
+    let path = action.path();
     if let Some(error) = errors.get(path) {
         return Some(error);
     }
@@ -1625,7 +1543,7 @@ impl<'a> PreconditionIndex<'a> {
             if matches!(action, SyncAction::Skip { .. }) {
                 continue;
             }
-            let path = action_path(action);
+            let path = action.path();
             action_paths.insert(path);
             match action {
                 SyncAction::DeleteLeft { .. } => {
@@ -1824,7 +1742,7 @@ fn validate_action_precondition_in_phase(
     budget: &mut ValidationBudget<'_>,
 ) -> Result<(), PreconditionError> {
     budget.check_cancel()?;
-    let path = action_path(action);
+    let path = action.path();
     match action {
         SyncAction::CopyLeftToRight { .. } | SyncAction::CopyRightToLeft { .. } => {
             let left_src = matches!(action, SyncAction::CopyLeftToRight { .. });
@@ -2234,10 +2152,6 @@ fn execute_action(
     }
 }
 
-fn action_path(action: &SyncAction) -> &str {
-    action.path()
-}
-
 fn finish_failed<F>(
     db: &dyn DatabaseHandle,
     report: &mut RunReport,
@@ -2252,7 +2166,7 @@ where
         report.errors.push(error.to_string());
     }
     report.status = RunStatus::Failed;
-    report.finished_at = Some(now_millis());
+    report.finished_at = Some(crate::now_millis());
     db.save_run(report).map_err(|e| e.to_string())?;
     emit(ProgressEvent::Owned(SyncProgress {
         run_id: report.run_id.clone(),
@@ -2267,12 +2181,8 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_cancelled<F>(
     db: &dyn DatabaseHandle,
-    _pair: &FolderPair,
-    _left_root: &Path,
-    _right_root: &Path,
     report: &mut RunReport,
     emit: &mut F,
     current: u32,
@@ -2283,7 +2193,7 @@ where
     F: FnMut(ProgressEvent<'_>),
 {
     report.status = RunStatus::Cancelled;
-    report.finished_at = Some(now_millis());
+    report.finished_at = Some(crate::now_millis());
     db.save_run(report).map_err(|e| e.to_string())?;
     emit(ProgressEvent::Owned(SyncProgress {
         run_id: report.run_id.clone(),

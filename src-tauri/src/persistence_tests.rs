@@ -43,13 +43,13 @@ fn trusted_baseline_is_scoped_cas_and_preserves_legacy_history() {
         hash: Some("hash".into()),
         deleted: false,
     };
-    let snapshot = Snapshot {
-        id: "legacy".into(),
-        pair_id: pair.id.clone(),
-        captured_at: 1,
-        entries: vec![entry.clone()],
-    };
-    db.save_snapshot(&snapshot).unwrap();
+    let legacy_entries = serde_json::to_string(&vec![entry.clone()]).unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO snapshots (id, pair_id, captured_at, entries_json) VALUES (?1, ?2, ?3, ?4)",
+            params!["legacy", pair.id, 1_i64, legacy_entries],
+        )
+        .unwrap();
     // Simulate an existing installation upgraded without a trusted row.
     db.conn.execute("DELETE FROM sync_baselines WHERE pair_id=?1", params![pair.id]).unwrap();
     let roots = ["root-a".into(), "root-b".into()];
@@ -112,7 +112,11 @@ fn trusted_baseline_is_scoped_cas_and_preserves_legacy_history() {
     assert_ne!(after.generation.as_deref(), Some(generation.as_str()));
     assert!(after.baseline.is_none());
     assert!(!db.save_sync_baseline(&pair, &roots, &generation, Some(&revision), &entries).unwrap());
-    assert_eq!(db.latest_snapshot(&pair.id).unwrap().unwrap(), snapshot);
+    let legacy_count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM snapshots WHERE id = 'legacy'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy_count, 1);
     let changed_roots = ["other".into(), "root-b".into()];
     let changed = db.load_sync_baseline(&pair, &changed_roots).unwrap();
     let returned = db.load_sync_baseline(&pair, &roots).unwrap();
@@ -188,14 +192,6 @@ fn existing_pairs_continue_on_error_by_default_and_can_opt_out() {
     let db = Database::open(&path).expect("reopen database");
     assert!(!db.get_pair(&pair.id).expect("load opt-out").unwrap().continue_on_error);
     assert!(!db.list_pairs().expect("list pairs")[0].continue_on_error);
-}
-
-fn snapshot_count_for_pair(db: &Database, pair_id: &str) -> i64 {
-    db.conn
-        .query_row("SELECT COUNT(*) FROM snapshots WHERE pair_id = ?1", params![pair_id], |row| {
-            row.get(0)
-        })
-        .expect("count snapshots")
 }
 
 #[test]
@@ -290,83 +286,6 @@ fn paging_queries_use_ordered_indexes() {
         "EXPLAIN QUERY PLAN SELECT id FROM run_items WHERE run_id = ?1 ORDER BY path COLLATE NOCASE, id LIMIT 100",
         params![run_id], |row| row.get(3)).expect("item plan");
     assert!(item_plan.contains("idx_run_items_run_path"), "{item_plan}");
-}
-
-#[test]
-fn save_snapshot_prunes_older_rows_for_pair() {
-    let (_dir, db) = temp_db();
-    let pair = FolderPair {
-        id: new_pair_id(),
-        name: "Prune".into(),
-        left_path: "/a".into(),
-        right_path: "/b".into(),
-        mode: SyncMode::Echo,
-        filters: Filters::default(),
-        conflict_policy: ConflictPolicy::NewerWins,
-        enabled: true,
-        continue_on_error: true,
-        watch_enabled: false,
-        schedule_enabled: false,
-        schedule_cron: None,
-        created_at: 1,
-        updated_at: 2,
-    };
-    db.save_pair(&pair).expect("save pair");
-
-    for captured_at in 1..=5_i64 {
-        db.save_snapshot(&Snapshot {
-            id: Uuid::new_v4().to_string(),
-            pair_id: pair.id.clone(),
-            captured_at,
-            entries: vec![],
-        })
-        .expect("save snapshot");
-    }
-
-    assert_eq!(snapshot_count_for_pair(&db, &pair.id), SNAPSHOT_RETAIN_COUNT as i64);
-    let latest = db.latest_snapshot(&pair.id).expect("latest").expect("snapshot");
-    assert_eq!(latest.captured_at, 5);
-}
-
-#[test]
-fn two_snapshots_for_same_pair_keeps_both_under_retain_limit() {
-    let (_dir, db) = temp_db();
-    let pair = FolderPair {
-        id: new_pair_id(),
-        name: "Pair".into(),
-        left_path: "/a".into(),
-        right_path: "/b".into(),
-        mode: SyncMode::Echo,
-        filters: Filters::default(),
-        conflict_policy: ConflictPolicy::NewerWins,
-        enabled: true,
-        continue_on_error: true,
-        watch_enabled: false,
-        schedule_enabled: false,
-        schedule_cron: None,
-        created_at: 1,
-        updated_at: 2,
-    };
-    db.save_pair(&pair).expect("save pair");
-
-    db.save_snapshot(&Snapshot {
-        id: Uuid::new_v4().to_string(),
-        pair_id: pair.id.clone(),
-        captured_at: 1,
-        entries: vec![],
-    })
-    .expect("first snapshot");
-    db.save_snapshot(&Snapshot {
-        id: Uuid::new_v4().to_string(),
-        pair_id: pair.id.clone(),
-        captured_at: 2,
-        entries: vec![],
-    })
-    .expect("second snapshot");
-
-    assert_eq!(snapshot_count_for_pair(&db, &pair.id), 2);
-    let latest = db.latest_snapshot(&pair.id).expect("latest").expect("snapshot");
-    assert_eq!(latest.captured_at, 2);
 }
 
 #[test]
@@ -534,23 +453,6 @@ fn snapshot_and_run_tables_accept_rows() {
     };
     db.save_pair(&pair).expect("save pair");
 
-    let snapshot = Snapshot {
-        id: Uuid::new_v4().to_string(),
-        pair_id: pair.id.clone(),
-        captured_at: 10,
-        entries: vec![FileEntry {
-            relative_path: "file.txt".into(),
-            size: 5,
-            modified_secs: 9,
-            modified_nanos: 123,
-            is_dir: false,
-            hash: None,
-            deleted: false,
-        }],
-    };
-    db.save_snapshot(&snapshot).expect("save snapshot");
-    assert!(db.latest_snapshot(&pair.id).expect("latest").is_some());
-
     let report = RunReport {
         run_id: Uuid::new_v4().to_string(),
         pair_id: pair.id.clone(),
@@ -577,43 +479,12 @@ fn snapshot_and_run_tables_accept_rows() {
 }
 
 #[test]
-fn snapshot_loads_entries_without_modified_nanos() {
-    let (_dir, db) = temp_db();
-    let pair = FolderPair {
-        id: new_pair_id(),
-        name: "Legacy".into(),
-        left_path: "/a".into(),
-        right_path: "/b".into(),
-        mode: SyncMode::Echo,
-        filters: Filters::default(),
-        conflict_policy: ConflictPolicy::NewerWins,
-        enabled: true,
-        continue_on_error: true,
-        watch_enabled: false,
-        schedule_enabled: false,
-        schedule_cron: None,
-        created_at: 1,
-        updated_at: 2,
-    };
-    db.save_pair(&pair).expect("save pair");
-
+fn legacy_file_entry_json_defaults_modified_nanos_to_zero() {
     let legacy_json = r#"[{"relativePath":"old.txt","size":3,"modifiedSecs":42,"isDir":false}]"#;
-    db.conn
-        .execute(
-            "INSERT INTO snapshots (id, pair_id, captured_at, entries_json) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                Uuid::new_v4().to_string(),
-                pair.id,
-                10_i64,
-                legacy_json,
-            ],
-        )
-        .expect("insert legacy snapshot");
-
-    let loaded = db.latest_snapshot(&pair.id).expect("load").expect("snapshot");
-    assert_eq!(loaded.entries.len(), 1);
-    assert_eq!(loaded.entries[0].modified_nanos, 0);
-    assert_eq!(loaded.entries[0].modified_secs, 42);
+    let entries: Vec<FileEntry> = serde_json::from_str(legacy_json).expect("deserialize");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].modified_nanos, 0);
+    assert_eq!(entries[0].modified_secs, 42);
 }
 
 #[test]
@@ -729,13 +600,12 @@ fn delete_pair_cascades_snapshots_and_runs() {
     };
     db.save_pair(&pair).expect("save pair");
 
-    let snapshot = Snapshot {
-        id: Uuid::new_v4().to_string(),
-        pair_id: pair.id.clone(),
-        captured_at: 10,
-        entries: vec![],
-    };
-    db.save_snapshot(&snapshot).expect("save snapshot");
+    db.conn
+        .execute(
+            "INSERT INTO snapshots (id, pair_id, captured_at, entries_json) VALUES (?1, ?2, ?3, '[]')",
+            params![Uuid::new_v4().to_string(), pair.id, 10_i64],
+        )
+        .expect("insert legacy snapshot");
 
     let report = RunReport {
         run_id: Uuid::new_v4().to_string(),
@@ -1461,13 +1331,12 @@ fn migration_v2_purges_legacy_snapshots_and_upgrades_auto_vacuum() {
             updated_at: 1,
         };
         db.save_pair(&pair).unwrap();
-        db.save_snapshot(&Snapshot {
-            id: "snap-1".into(),
-            pair_id: "p1".into(),
-            captured_at: 1,
-            entries: vec![],
-        })
-        .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO snapshots (id, pair_id, captured_at, entries_json) VALUES ('snap-1', 'p1', 1, '[]')",
+                [],
+            )
+            .unwrap();
         // Force back to v1 and NONE to exercise upgrade path.
         db.conn
             .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM; PRAGMA user_version = 1;")

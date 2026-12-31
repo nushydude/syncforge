@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PreviewResults } from "../preview/PreviewResults";
+import {
+  PairPreviewReadyCard,
+  PairPreviewResultsView,
+} from "../preview/PairPreviewPanel";
 import { PreviewScanProgress } from "../preview/PreviewScanProgress";
 import { RunProgress } from "../run/RunProgress";
 import { usePairsStore } from "../../hooks/usePairsStore";
@@ -11,7 +14,6 @@ import {
   beginEdit,
   emptyPairPreview,
   isPreviewRefreshRequired,
-  markPreviewReviewed,
 } from "../../store/pairsStore";
 import {
   cancelPairPreview,
@@ -168,64 +170,25 @@ export function PairDetails({
       <RunProgress pairId={pair.id} onViewReport={onViewReport} />
 
       {showResults && previewPlan ? (
-        <>
-          <button
-            type="button"
-            className="preview-back-button"
-            onClick={() => {
-              setShowResults(false);
-              window.requestAnimationFrame(() =>
-                resultsTriggerRef.current?.focus(),
-              );
-            }}
-          >
-            ← Back to pair details
-          </button>
-          <PreviewResults
-            plan={previewPlan}
-            pair={pair}
-            resultsTitleRef={resultsTitleRef}
-          />
-        </>
+        <PairPreviewResultsView
+          pair={pair}
+          plan={previewPlan}
+          backLabel="← Back to pair details"
+          resultsTitleRef={resultsTitleRef}
+          triggerRef={resultsTriggerRef}
+          onClose={() => setShowResults(false)}
+        />
       ) : (
         <>
           {previewPlan && !previewLoading && (
-            <section
-              className={
-                previewIsClean
-                  ? "preview-ready-card preview-ready-clean"
-                  : "preview-ready-card"
-              }
-              aria-live="polite"
-            >
-              <div>
-                <strong>
-                  {previewIsClean ? "Nothing to sync" : "Preview ready"}
-                </strong>
-                <p>
-                  {previewIsClean
-                    ? "Both folders are already identical."
-                    : "Review the planned changes before syncing."}
-                </p>
-              </div>
-              {/* A clean result has nothing to page through — do not make the
-                  user click into an empty table to learn that. */}
-              {!previewIsClean && (
-                <button
-                  ref={resultsTriggerRef}
-                  type="button"
-                  onClick={() => {
-                    if (previewPlan?.planId)
-                      markPreviewReviewed(pair.id, previewPlan.planId);
-                    setShowResults(true);
-                  }}
-                >
-                  {previewReviewRequired
-                    ? "Review refreshed preview"
-                    : "View results"}
-                </button>
-              )}
-            </section>
+            <PairPreviewReadyCard
+              pairId={pair.id}
+              plan={previewPlan}
+              isClean={previewIsClean}
+              reviewRequired={!!previewReviewRequired}
+              triggerRef={resultsTriggerRef}
+              onOpenResults={() => setShowResults(true)}
+            />
           )}
 
           <div className="pair-details-grid">

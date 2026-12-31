@@ -50,13 +50,6 @@ fn default_recycle_bin() -> bool {
     true
 }
 
-fn current_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 #[tauri::command]
 pub async fn run_pair(
     pair: FolderPair,
@@ -84,7 +77,7 @@ pub async fn run_pair(
         RunIntent::Reviewed { plan_id } => {
             let result =
                 state.preview_plans.lock().map_err(|e| e.to_string()).and_then(|mut plans| {
-                    plans.take(plan_id, &pair.id, &config_fingerprint(&pair), current_millis())
+                    plans.take(plan_id, &pair.id, &config_fingerprint(&pair), crate::now_millis())
                 });
             match result {
                 Ok(prepared) => Some(prepared),
@@ -171,8 +164,5 @@ pub fn cancel_run(pair_id: Option<String>, state: State<'_, Arc<AppState>>) -> R
 /// Returns pair IDs currently holding an active sync run slot in the backend.
 #[tauri::command]
 pub fn get_active_sync_runs(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
-    let guard = state.sync_in_progress.lock().map_err(|e| e.to_string())?;
-    let mut ids: Vec<String> = guard.iter().cloned().collect();
-    ids.sort();
-    Ok(ids)
+    state.active_run_ids()
 }

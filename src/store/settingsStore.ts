@@ -97,6 +97,26 @@ export function updateAppSettings(patch: Partial<AppSettings>): void {
   emit();
 }
 
+export function applyThemeDocument(theme: AppSettings["theme"]): () => void {
+  if (typeof document === "undefined") return () => {};
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  if (theme !== "system") {
+    root.dataset.resolvedTheme = theme;
+    return () => {};
+  }
+  const media =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : null;
+  const sync = () => {
+    root.dataset.resolvedTheme = media?.matches ? "dark" : "light";
+  };
+  sync();
+  media?.addEventListener?.("change", sync);
+  return () => media?.removeEventListener?.("change", sync);
+}
+
 export function resetSettingsForTests(): void {
   state = defaultAppSettings();
   emit();

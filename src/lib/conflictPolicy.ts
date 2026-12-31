@@ -1,12 +1,6 @@
-import type {
-  ConflictChoice,
-  ConflictPolicy,
-  FileEntry,
-  SyncAction,
-  SyncPlan,
-} from "../types";
+import type { ConflictPolicy, FileEntry, SyncAction } from "../types";
 
-export type PathChangeKind =
+type PathChangeKind =
   | "inSync"
   | "newOnLeft"
   | "newOnRight"
@@ -58,7 +52,7 @@ export const CONFLICT_POLICY_LABELS: Record<ConflictPolicy, string> = {
   ask: "Ask before resolving",
 };
 
-export function entriesEqual(a: FileEntry, b: FileEntry): boolean {
+function entriesEqual(a: FileEntry, b: FileEntry): boolean {
   return (
     !!a.deleted === !!b.deleted &&
     a.isDir === b.isDir &&
@@ -142,98 +136,4 @@ export function pathChangeKindLabel(kind: PathChangeKind): string {
     default:
       return "In sync";
   }
-}
-
-export function resolveConflictAction(
-  policy: ConflictPolicy,
-  path: string,
-  left: FileEntry,
-  right: FileEntry,
-): SyncAction {
-  switch (policy) {
-    case "ask":
-      return { kind: "conflict", path, left, right };
-    case "left":
-      return { kind: "copyLeftToRight", path };
-    case "right":
-      return { kind: "copyRightToLeft", path };
-    case "keepBoth":
-      return {
-        kind: "skip",
-        path,
-        reason: "keep both (conflict policy)",
-      };
-    case "newerWins":
-    default: {
-      const leftNanos = left.modifiedNanos ?? 0;
-      const rightNanos = right.modifiedNanos ?? 0;
-      if (
-        left.modifiedSecs > right.modifiedSecs ||
-        (left.modifiedSecs === right.modifiedSecs && leftNanos > rightNanos) ||
-        (left.modifiedSecs === right.modifiedSecs &&
-          leftNanos === rightNanos &&
-          left.size !== right.size)
-      ) {
-        return { kind: "copyLeftToRight", path };
-      }
-      if (
-        right.modifiedSecs > left.modifiedSecs ||
-        (right.modifiedSecs === left.modifiedSecs && rightNanos > leftNanos)
-      ) {
-        return { kind: "copyRightToLeft", path };
-      }
-      return { kind: "copyLeftToRight", path };
-    }
-  }
-}
-
-export function applyConflictChoice(
-  action: ConflictAction,
-  choice: ConflictChoice,
-): SyncAction {
-  const { path, left, right } = action;
-  switch (choice) {
-    case "left":
-      return { kind: "copyLeftToRight", path };
-    case "right":
-      return { kind: "copyRightToLeft", path };
-    case "keepBoth":
-      return { kind: "skip", path, reason: "keep both (user choice)" };
-    case "skip":
-      return { kind: "skip", path, reason: "skipped by user" };
-    default:
-      return resolveConflictAction("newerWins", path, left, right);
-  }
-}
-
-export function listConflictActions(plan: SyncPlan): ConflictAction[] {
-  return plan.actions.filter(
-    (action): action is ConflictAction => action.kind === "conflict",
-  );
-}
-
-export function applyResolutionsToPlan(
-  plan: SyncPlan,
-  resolutions: Record<string, ConflictChoice>,
-): SyncPlan {
-  return {
-    ...plan,
-    actions: plan.actions.map((action) => {
-      if (action.kind !== "conflict") {
-        return action;
-      }
-      const choice = resolutions[action.path];
-      if (!choice) {
-        return action;
-      }
-      return applyConflictChoice(action, choice);
-    }),
-  };
-}
-
-export function allConflictsResolved(
-  conflicts: ConflictAction[],
-  resolutions: Record<string, ConflictChoice>,
-): boolean {
-  return conflicts.every((c) => resolutions[c.path] !== undefined);
 }
