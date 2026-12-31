@@ -587,7 +587,20 @@ function requeueBusyPair(
 }
 
 /** Tracks pairs currently inside the pre-run `previewPair` scan of `resolveConflictsThenRun`. */
-const pendingPreRunScans = new Set<string>();
+const pendingPreRunScans = new Map<string, number>();
+let nextPreRunScanToken = 0;
+
+function isCancellationError(message: string): boolean {
+  const normalized = message.trim().toLowerCase();
+  return (
+    normalized === "cancelled" ||
+    normalized === "scan cancelled" ||
+    normalized === "preview cancelled" ||
+    normalized === "run cancelled" ||
+    normalized === "sync cancelled" ||
+    normalized === "operation cancelled"
+  );
+}
 
 /** Scans first for `ask` pairs so conflicts can be resolved before executing. */
 async function resolveConflictsThenRun(
@@ -613,11 +626,14 @@ async function resolveConflictsThenRun(
     verifyQueuedPairRevision(pair.id, pairEditRevision);
     let plan: PreviewSummary | null = null;
     if (options.intent.kind === "fresh") {
-      pendingPreRunScans.add(pair.id);
+      const scanToken = ++nextPreRunScanToken;
+      pendingPreRunScans.set(pair.id, scanToken);
       try {
         plan = await previewApi.previewPair(pair);
       } finally {
-        pendingPreRunScans.delete(pair.id);
+        if (pendingPreRunScans.get(pair.id) === scanToken) {
+          pendingPreRunScans.delete(pair.id);
+        }
       }
     }
     if (abortRequested.has(pair.id)) {
@@ -670,8 +686,7 @@ async function resolveConflictsThenRun(
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     const wasCancelled =
-      abortRequested.has(pair.id) ||
-      message.toLowerCase().includes("cancelled");
+      abortRequested.has(pair.id) || isCancellationError(message);
     if (wasCancelled) {
       consumeAbort(pair.id);
       finishRun(pair.id, "cancelled");

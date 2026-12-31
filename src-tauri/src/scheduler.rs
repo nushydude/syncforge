@@ -87,6 +87,26 @@ fn translate_posix_dow_field(field: &str) -> String {
             } else {
                 false
             }
+        } else if let Some((day_s, nth_s)) = base.split_once('#') {
+            if step.is_none() {
+                if let Ok(day) = day_s.parse::<u8>() {
+                    if day <= 7 {
+                        out_parts.push(format!("{}#{nth_s}", posix_dow_to_quartz(day)));
+                        continue;
+                    }
+                }
+            }
+            false
+        } else if let Some(day_s) = base.strip_suffix('L').or_else(|| base.strip_suffix('l')) {
+            if step.is_none() {
+                if let Ok(day) = day_s.parse::<u8>() {
+                    if day <= 7 {
+                        out_parts.push(format!("{}L", posix_dow_to_quartz(day)));
+                        continue;
+                    }
+                }
+            }
+            false
         } else {
             false
         };

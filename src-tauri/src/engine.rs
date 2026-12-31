@@ -258,15 +258,26 @@ pub(crate) fn commit_temp_file_with_replace(
                     return Ok(());
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
-                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                    // Filesystem does not support hard links (e.g. FAT/exFAT); re-check absence.
-                    if fs::symlink_metadata(dest).is_ok() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "destination appeared during copy staging",
-                        ));
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Some filesystems (FAT32/exFAT/SMB/FUSE on Linux) return EOPNOTSUPP or EPERM
+                    // for hard_link; only fall back to rename when dest is confirmed absent.
+                    match fs::symlink_metadata(dest) {
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "destination appeared during copy staging",
+                            ));
+                        }
+                        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                            return fs::rename(temp, dest);
+                        }
+                        Err(_) => return Err(err),
                     }
-                    return fs::rename(temp, dest);
                 }
                 Err(err) => return Err(err),
             }
@@ -304,40 +315,7 @@ pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn open_copy_source_no_follow(src: &Path) -> io::Result<File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        let file =
-            OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(src)?;
-        let meta = file.metadata()?;
-        if crate::scanner::is_reparse_link(src, &meta) || !meta.is_file() {
-            return Err(io::Error::other("source is a link or directory"));
-        }
-        Ok(file)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let link_meta = fs::symlink_metadata(src)?;
-        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-            return Err(io::Error::other("source is a link or directory"));
-        }
-        let file = File::open(src)?;
-        let meta = file.metadata()?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.dev() != link_meta.dev()
-            || meta.ino() != link_meta.ino()
-        {
-            return Err(io::Error::other("source changed or became a link"));
-        }
-        Ok(file)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        File::open(src)
-    }
+    crate::hashing::open_regular_file_no_follow(src)
 }
 
 #[cfg(test)]

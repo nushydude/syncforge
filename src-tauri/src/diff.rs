@@ -329,7 +329,9 @@ fn plan_synchronize(
         (Some(l), Some(r)) if !l.is_dir && !r.is_dir => {
             // Fast path: when a verified baseline already proves both sides matched and
             // neither side's size or nanosecond mtime changed since that baseline, skip
-            // re-reading 100% of both trees unless explicit content hashing is requested.
+            // re-reading 100% of both trees unless explicit content hashing is requested
+            // or either file's mtime falls within a 2-second racy-clean window of now
+            // (guarding rapid same-size edits on coarse-timestamp volumes like FAT32/exFAT).
             if !ctx.options.content_hash_compare {
                 if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
                     let l_meta_same = l.size == old_l.size
@@ -338,7 +340,14 @@ fn plan_synchronize(
                     let r_meta_same = r.size == old_r.size
                         && r.modified_secs == old_r.modified_secs
                         && r.modified_nanos == old_r.modified_nanos;
-                    if l_meta_same && r_meta_same {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs() as i64);
+                    let racy_clean = now_secs.is_some_and(|now| {
+                        (now - l.modified_secs).abs() <= 2 || (now - r.modified_secs).abs() <= 2
+                    });
+                    if l_meta_same && r_meta_same && !racy_clean {
                         return;
                     }
                 }

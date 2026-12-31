@@ -1,4 +1,4 @@
-﻿# Run one story: implement -> review loop -> approve -> merge commit on main
+# Run one story: implement -> review loop -> approve -> merge commit on main
 param(
     [Parameter(Mandatory)]
     [string]$StoryId,

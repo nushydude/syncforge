@@ -162,8 +162,10 @@ impl Database {
         Ok(conn)
     }
 
-    /// Reclaim free pages outside any open transaction, then truncate WAL.
-    fn reclaim_sqlite_pages(conn: &Connection, max_pages: usize) {
+    /// Reclaim free pages outside any open transaction, then checkpoint WAL.
+    /// Routine post-run paths pass `truncate = false` (`PASSIVE`) so they never block
+    /// on concurrent export readers; idle/startup reclamation passes `truncate = true` (`TRUNCATE`).
+    fn reclaim_sqlite_pages(conn: &Connection, max_pages: usize, truncate: bool) {
         if !conn.is_autocommit() {
             return;
         }
@@ -181,7 +183,12 @@ impl Database {
                 }
             }
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        let checkpoint = if truncate {
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;"
+        } else {
+            "PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;"
+        };
+        let _ = conn.execute_batch(checkpoint);
     }
 
     fn migrate(&self, path: &Path) -> Result<()> {
@@ -296,28 +303,96 @@ impl Database {
         Ok(())
     }
 
+    fn delete_in_batches(&self, sql: &str) -> Result<()> {
+        let mut batches = 0usize;
+        loop {
+            let deleted = self.conn.execute(sql, [])?;
+            if deleted == 0 {
+                break;
+            }
+            batches += 1;
+            if batches.is_multiple_of(4) {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_excess_run_items_chunked(&self, max_items: i64) -> Result<bool> {
+        let total: i64 = self.conn.query_row("SELECT COUNT(*) FROM run_items", [], |r| r.get(0))?;
+        if total <= max_items {
+            return Ok(false);
+        }
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT r.id, COUNT(i.id) AS item_count
+                 FROM runs r
+                 JOIN run_items i ON i.run_id = r.id
+                 WHERE r.status <> 'running'
+                   AND r.id NOT IN (
+                       SELECT id FROM (
+                           SELECT id, ROW_NUMBER() OVER (PARTITION BY pair_id ORDER BY started_at DESC) AS rn
+                           FROM runs
+                           WHERE status <> 'running'
+                       ) WHERE rn = 1
+                   )
+                 GROUP BY r.id
+                 ORDER BY r.started_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut remaining = total;
+        let mut pruned = false;
+        let mut runs_pruned = 0usize;
+        let mut del_stmt = self.conn.prepare_cached("DELETE FROM run_items WHERE run_id = ?1")?;
+        for (run_id, count) in candidates {
+            if remaining <= max_items {
+                break;
+            }
+            let removed = del_stmt.execute(params![run_id])?;
+            if removed > 0 {
+                pruned = true;
+                runs_pruned += 1;
+                remaining = remaining.saturating_sub(count);
+                if runs_pruned.is_multiple_of(10) {
+                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                }
+            }
+        }
+        Ok(pruned)
+    }
+
     fn migrate_v2_storage_hygiene(&self, path: &Path) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
+        // Run bulk cleanups in bounded, resumable commits so multi-GiB legacy DBs
+        // never hold a giant WAL transaction or lose progress if interrupted.
+        self.delete_in_batches(
+            "DELETE FROM snapshots WHERE rowid IN (SELECT rowid FROM snapshots LIMIT 5000)",
         )?;
-        // Purge obsolete legacy sync snapshots (superseded by sync_baselines).
-        tx.execute("DELETE FROM snapshots", [])?;
-        // Remove orphaned duplicate index rows and superseded revisions.
-        tx.execute(
-            "DELETE FROM duplicate_member_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-            [],
+        self.delete_in_batches(
+            "DELETE FROM duplicate_member_index WHERE rowid IN (
+                SELECT rowid FROM duplicate_member_index
+                WHERE job_id NOT IN (SELECT id FROM duplicate_scans)
+                LIMIT 5000
+             )",
         )?;
-        tx.execute(
-            "DELETE FROM duplicate_group_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-            [],
+        self.delete_in_batches(
+            "DELETE FROM duplicate_group_index WHERE rowid IN (
+                SELECT rowid FROM duplicate_group_index
+                WHERE job_id NOT IN (SELECT id FROM duplicate_scans)
+                LIMIT 5000
+             )",
         )?;
-        tx.execute(
-            "DELETE FROM duplicate_result_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-            [],
+        self.delete_in_batches(
+            "DELETE FROM duplicate_result_index WHERE rowid IN (
+                SELECT rowid FROM duplicate_result_index
+                WHERE job_id NOT IN (SELECT id FROM duplicate_scans)
+                LIMIT 5000
+             )",
         )?;
+
         let active_revisions: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = self.conn.prepare(
                 "SELECT id, summary_json FROM duplicate_scans WHERE summary_json IS NOT NULL",
             )?;
             let rows =
@@ -334,6 +409,10 @@ impl Database {
             list
         };
         for (job_id, revision) in &active_revisions {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             tx.execute(
                 "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
                 params![job_id, revision],
@@ -346,29 +425,45 @@ impl Database {
                 "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
                 params![job_id, revision],
             )?;
+            tx.commit()?;
         }
-        // Clear duplicate raw JSON blobs once the normalized index summary exists.
-        tx.execute(
-            "UPDATE duplicate_scans SET result_json = NULL WHERE summary_json IS NOT NULL AND result_json IS NOT NULL",
-            [],
-        )?;
-        Self::prune_duplicate_scans(&tx)?;
-        Self::prune_excess_run_items_in_tx(&tx, RUN_ITEMS_RETAIN_MAX)?;
-        tx.commit()?;
+        {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            tx.execute(
+                "UPDATE duplicate_scans SET result_json = NULL WHERE summary_json IS NOT NULL AND result_json IS NOT NULL",
+                [],
+            )?;
+            Self::prune_duplicate_scans(&tx)?;
+            tx.commit()?;
+        }
+        self.prune_excess_run_items_chunked(RUN_ITEMS_RETAIN_MAX)?;
 
-        self.conn.execute_batch("PRAGMA user_version = 2;")?;
-
-        // Convert small/medium pre-0.16.2 databases from auto_vacuum=NONE to INCREMENTAL.
-        // Larger databases skip blocking startup VACUUM and reclaim via WAL truncation + explicit compaction.
+        // Convert small/medium pre-0.16.2 databases from auto_vacuum=NONE to INCREMENTAL
+        // *before* advancing user_version=2 so transient VACUUM failures (e.g. low disk)
+        // retry cleanly on the next startup while the already-empty deletes stay instant.
+        // Databases > 256 MiB intentionally skip startup VACUUM and reclaim via WAL truncation.
         let auto_vacuum: i64 =
             self.conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
         if auto_vacuum != 2 {
             let db_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
             if db_bytes <= AUTO_VACUUM_MIGRATION_MAX_BYTES {
-                let _ = self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+                if let Err(err) =
+                    self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                {
+                    eprintln!(
+                        "SyncForge: deferring v2 auto_vacuum conversion after VACUUM error: {err}"
+                    );
+                    Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET, true);
+                    return Ok(());
+                }
             }
         }
-        Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET);
+
+        self.conn.execute_batch("PRAGMA user_version = 2;")?;
+        Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET, true);
         Ok(())
     }
 
@@ -685,7 +780,7 @@ impl Database {
         };
         tx.commit()?;
         if pruned_dups {
-            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET, false);
         }
         Ok(sequence as u64)
     }
@@ -1079,9 +1174,14 @@ impl Database {
     }
 
     fn save_run_json(&self, report: &RunReport, summary_json: &str) -> Result<()> {
-        let pruned = Self::save_run_in_tx(&self.conn, report, summary_json)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let pruned = Self::save_run_in_tx(&tx, report, summary_json)?;
+        tx.commit()?;
         if pruned && self.conn.is_autocommit() {
-            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET, false);
         }
         Ok(())
     }
@@ -1264,28 +1364,26 @@ impl Database {
         expected_revision: Option<&str>,
         json: &str,
     ) -> Result<bool> {
-        let existing: Option<(Option<String>, Option<String>)> = tx
+        // Select only `revision` (avoiding copying a multi-MB `entries_json` blob into Rust heap),
+        // then let SQLite skip the UPDATE when revision is already set and entries_json is identical.
+        let existing: Option<Option<String>> = tx
             .query_row(
-                "SELECT revision, entries_json FROM sync_baselines
+                "SELECT revision FROM sync_baselines
                  WHERE pair_id = ?1 AND generation = ?2 AND root_keys_json = ?3",
                 params![pair_id, expected_generation, roots],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        let Some((current_rev, current_entries)) = existing else {
+        let Some(current_rev) = existing else {
             return Ok(false);
         };
         if current_rev.as_deref() != expected_revision {
             return Ok(false);
         }
-        // Skip rewriting multi-MB overflow pages into the WAL when baseline content is unchanged
-        // and already carries a revision.
-        if current_rev.is_some() && current_entries.as_deref() == Some(json) {
-            return Ok(true);
-        }
-        let changed = tx.execute(
+        tx.execute(
             "UPDATE sync_baselines SET revision = ?1, entries_json = ?2
-             WHERE pair_id = ?3 AND generation = ?4 AND root_keys_json = ?5 AND revision IS ?6",
+             WHERE pair_id = ?3 AND generation = ?4 AND root_keys_json = ?5 AND revision IS ?6
+               AND (revision IS NULL OR entries_json IS NOT ?2)",
             params![
                 Uuid::new_v4().to_string(),
                 json,
@@ -1295,7 +1393,7 @@ impl Database {
                 expected_revision
             ],
         )?;
-        Ok(changed == 1)
+        Ok(true)
     }
 
     pub fn save_sync_baseline(
@@ -1402,7 +1500,7 @@ impl Database {
         let pruned = Self::save_run_in_tx(&tx, report, summary_json)?;
         tx.commit()?;
         if pruned {
-            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET, false);
         }
         Ok(true)
     }
@@ -1412,7 +1510,7 @@ impl Database {
         if changed == 0 {
             return Err(PersistenceError::PairNotFound(id.to_string()));
         }
-        Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+        Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET, false);
         Ok(())
     }
 
@@ -1835,9 +1933,11 @@ impl DatabaseManager {
         };
         let db = Database { conn };
         let result = f(&db);
-        if let Ok(mut pool) = self.readers.lock() {
-            if pool.len() < MAX_READ_POOL {
-                pool.push(db.conn);
+        if db.conn.is_autocommit() {
+            if let Ok(mut pool) = self.readers.lock() {
+                if pool.len() < MAX_READ_POOL {
+                    pool.push(db.conn);
+                }
             }
         }
         result
@@ -1848,7 +1948,7 @@ impl DatabaseManager {
             pool.clear();
         }
         if let Ok(db) = self.writer.lock() {
-            Database::reclaim_sqlite_pages(&db.conn, IDLE_RECLAIM_PAGE_BUDGET);
+            Database::reclaim_sqlite_pages(&db.conn, IDLE_RECLAIM_PAGE_BUDGET, true);
         }
     }
 
@@ -1996,7 +2096,9 @@ impl DatabaseManager {
                     db.list_run_items_page_filtered(run_id, cursor, limit, action_filter)?;
                 Ok(Some((report, items, has_more)))
             })();
-            let _ = db.conn.execute_batch("COMMIT");
+            if db.conn.execute_batch("COMMIT").is_err() {
+                let _ = db.conn.execute_batch("ROLLBACK");
+            }
             result
         })
     }
@@ -2060,7 +2162,9 @@ impl DatabaseManager {
             }
             Ok(())
         })();
-        let _ = conn.execute_batch("COMMIT");
+        if conn.execute_batch("COMMIT").is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
         outcome
     }
 }

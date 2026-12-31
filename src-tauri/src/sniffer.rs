@@ -2239,24 +2239,34 @@ impl SnifferService {
             warning,
         })
     }
-    pub fn native_node_path(&self, scan_id: &str, node_id: &str) -> Result<PathBuf, SnifferError> {
+    pub fn native_node_info(
+        &self,
+        scan_id: &str,
+        node_id: &str,
+    ) -> Result<(PathBuf, String), SnifferError> {
         let _publication = self.publication.lock().map_err(|e| sql_error("properties", e))?;
         let id = node_id
             .parse::<i64>()
             .map_err(|_| SnifferError::new("notFound", "properties", false, "Invalid node."))?;
-        let native: Vec<u8> = self
+        let (native, kind): (Vec<u8>, String) = self
             .db
             .lock()
             .map_err(|e| sql_error("properties", e))?
             .query_row(
-                "SELECT path_native FROM nodes WHERE scan_id=?1 AND id=?2",
+                "SELECT n.path_native, n.kind
+                 FROM nodes n
+                 JOIN scans s ON s.id = n.scan_id
+                 WHERE n.scan_id=?1 AND n.id=?2 AND s.published=1",
                 params![scan_id, id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| {
                 SnifferError::new("notFound", "properties", false, "Node was not found.")
             })?;
-        Ok(bytes_path(&native))
+        Ok((bytes_path(&native), kind))
+    }
+    pub fn native_node_path(&self, scan_id: &str, node_id: &str) -> Result<PathBuf, SnifferError> {
+        self.native_node_info(scan_id, node_id).map(|(path, _)| path)
     }
 }
 

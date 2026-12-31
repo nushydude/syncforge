@@ -564,7 +564,21 @@ fn physical_file_identity(fp: &str) -> Option<&str> {
     if cut == 0 || !fp[..cut].contains(':') {
         return None;
     }
-    Some(&fp[..cut])
+    let identity = &fp[..cut];
+    // Guard against FAT/older SMB drivers that return an all-zero file ID for every file.
+    let (_, file_id_part) = identity.split_once(':')?;
+    let all_zero_id = file_id_part == "0"
+        || file_id_part == "0:0"
+        || file_id_part == "0000000000000000"
+        || (file_id_part.starts_with('[')
+            && file_id_part.ends_with(']')
+            && file_id_part[1..file_id_part.len() - 1]
+                .split(',')
+                .all(|b| b.trim() == "00" || b.trim() == "0"));
+    if all_zero_id {
+        return None;
+    }
+    Some(identity)
 }
 
 fn deduplicate_hardlinks<'a>(
@@ -710,8 +724,10 @@ fn build_groups(
                     if bucket.len() >= 2 {
                         survivors.push(bucket);
                     } else if let Some((pruned_file, _)) = bucket.first() {
-                        // Advance UI progress for candidates pruned by partial hash so large
-                        // same-size unique sets do not stall at 0%.
+                        // Advance UI progress and result count for candidates pruned by partial
+                        // hash so large same-size unique sets do not stall at 0% and live
+                        // progress matches the final DuplicateScanResult.hashed_files total.
+                        hashed_files += 1;
                         on_hash_progress(pruned_file, pruned_file.size, pruned_file.size, true);
                     }
                 }
@@ -1357,6 +1373,9 @@ mod tests {
         let b = physical_file_identity("deadbeef:0000000000000002:4096:100:200");
         assert_eq!(a, Some("deadbeef:0000000000000001"));
         assert_eq!(b, Some("deadbeef:0000000000000002"));
+        // All-zero IDs (some FAT/SMB shares) must return None so distinct files are not deduplicated.
+        assert_eq!(physical_file_identity("deadbeef:0000000000000000:4096:100:200"), None);
+        assert_eq!(physical_file_identity("1a2b:[00, 00, 00, 00]:4096:100:200"), None);
         assert_ne!(a, b);
         // Legacy 2-colon fallback (`vol:high:low:len:mtime:ctime`) must also preserve `low`
         let leg_a = physical_file_identity("12345:0:101:4096:100:200");

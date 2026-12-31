@@ -31,24 +31,140 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
     hash_file_with_progress(path, &mut noop)
 }
 
+#[cfg(windows)]
+fn windows_handle_file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+    };
+    let mut id_info = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+        && id_info.FileId.Identifier.iter().any(|&b| b != 0)
+    {
+        return Some((id_info.VolumeSerialNumber, id_info.FileId.Identifier));
+    }
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut basic) } != 0
+        && (basic.nFileIndexHigh != 0 || basic.nFileIndexLow != 0)
+    {
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&basic.nFileIndexHigh.to_le_bytes());
+        bytes[4..8].copy_from_slice(&basic.nFileIndexLow.to_le_bytes());
+        return Some((basic.dwVolumeSerialNumber as u64, bytes));
+    }
+    None
+}
+
 /// Opens a regular file without following symbolic links or Windows name-surrogate reparse points.
-fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
+/// Non-surrogate Windows cloud placeholders (OneDrive / Google Drive) are re-opened normally
+/// without `FILE_FLAG_OPEN_REPARSE_POINT` after handle-level verification so `ReadFile` hydrates
+/// their data stream safely.
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        let got_tag = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } != 0;
+
+        if got_tag {
+            if tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if tag_info.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+                    return Err(io::Error::other("refusing to open reparse point link"));
+                }
+                // Non-surrogate reparse point (e.g. cloud placeholder): re-open without
+                // FILE_FLAG_OPEN_REPARSE_POINT so ReadFile streams/hydrates file content,
+                // then confirm the handle still refers to the same non-surrogate file.
+                let expected_id = windows_handle_file_id(&file);
+                drop(file);
+                let hydrated = File::open(path)?;
+                let mut check_tag = FILE_ATTRIBUTE_TAG_INFO::default();
+                if unsafe {
+                    GetFileInformationByHandleEx(
+                        hydrated.as_raw_handle(),
+                        FileAttributeTagInfo,
+                        (&mut check_tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                        std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                    )
+                } != 0
+                    && check_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && check_tag.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0
+                {
+                    return Err(io::Error::other("refusing to open reparse point link"));
+                }
+                if let Some(expected) = expected_id {
+                    if windows_handle_file_id(&hydrated) != Some(expected) {
+                        return Err(io::Error::other(
+                            "file identity changed while reopening cloud placeholder",
+                        ));
+                    }
+                }
+                let meta = hydrated.metadata()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::other("not a regular file"));
+                }
+                return Ok(hydrated);
+            }
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::other("not a regular file"));
+            }
+            return Ok(file);
+        }
+
+        // Fallback when filesystem driver does not support FileAttributeTagInfo.
         let meta = file.metadata()?;
         if meta.file_type().is_symlink() {
-            return Err(io::Error::other("refusing to hash symbolic link"));
+            return Err(io::Error::other("refusing to open symbolic link"));
         }
-        // Reject Windows name-surrogate reparse points (symlinks/junctions) while
-        // permitting cloud placeholder files (e.g. OneDrive / Google Drive).
-        if meta.file_attributes() & 0x400 != 0 && crate::scanner::is_reparse_link(path, &meta) {
-            return Err(io::Error::other("refusing to hash reparse point link"));
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if crate::scanner::is_reparse_link(path, &meta) {
+                return Err(io::Error::other("refusing to open reparse point link"));
+            }
+            let expected_id = windows_handle_file_id(&file);
+            drop(file);
+            let hydrated = File::open(path)?;
+            let hydrated_meta = hydrated.metadata()?;
+            if hydrated_meta.file_type().is_symlink()
+                || crate::scanner::is_reparse_link(path, &hydrated_meta)
+                || !hydrated_meta.is_file()
+            {
+                return Err(io::Error::other("not a regular file"));
+            }
+            if let Some(expected) = expected_id {
+                if windows_handle_file_id(&hydrated) != Some(expected) {
+                    return Err(io::Error::other(
+                        "file identity changed while reopening cloud placeholder",
+                    ));
+                }
+            }
+            return Ok(hydrated);
         }
         if !meta.is_file() {
             return Err(io::Error::other("not a regular file"));
@@ -57,19 +173,41 @@ fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const OPEN_FLAGS: i32 = 0x10000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+        const OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        )))]
+        const OPEN_FLAGS: i32 = 0;
+
         let link_meta = std::fs::symlink_metadata(path)?;
         if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-            return Err(io::Error::other("refusing to hash non-regular file or symlink"));
+            return Err(io::Error::other("refusing to open non-regular file or symlink"));
         }
-        let file = File::open(path)?;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(path)?;
         let meta = file.metadata()?;
         if meta.file_type().is_symlink()
             || !meta.is_file()
             || meta.dev() != link_meta.dev()
             || meta.ino() != link_meta.ino()
         {
-            return Err(io::Error::other("refusing to hash changed or symlinked file"));
+            return Err(io::Error::other("refusing to open changed or symlinked file"));
         }
         Ok(file)
     }
@@ -77,7 +215,7 @@ fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(io::Error::other("refusing to hash non-regular file or symlink"));
+            return Err(io::Error::other("refusing to open non-regular file or symlink"));
         }
         File::open(path)
     }

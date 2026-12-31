@@ -52,6 +52,7 @@ PromptFile: $PromptFile
     try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
         try {
             $output = & agent @agentArgs 2>&1 | Out-String
             $exitCode = $LASTEXITCODE

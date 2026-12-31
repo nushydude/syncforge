@@ -252,6 +252,17 @@ pub(crate) fn actual_disk_relative_path(
     )
 }
 
+#[cfg(windows)]
+fn has_dot_or_dotdot_segment(path: &str) -> bool {
+    path.split('\\').any(|seg| matches!(seg, "." | ".."))
+}
+
+#[cfg(windows)]
+fn has_trailing_dot_or_space_segment(path: &str) -> bool {
+    path.split('\\')
+        .any(|seg| !matches!(seg, "." | "..") && (seg.ends_with('.') || seg.ends_with(' ')))
+}
+
 /// Converts a path to an extended-length Windows path when beneficial
 /// (long paths >= 248 chars, UNC paths, or segments with trailing dots/spaces).
 pub fn to_long_path(path: &str) -> String {
@@ -269,12 +280,9 @@ pub fn to_long_path(path: &str) -> String {
             let b = normalized.as_bytes();
             b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
         };
-        let needs_verbatim_for_trailing =
-            normalized.split('\\').any(|seg| seg.ends_with('.') || seg.ends_with(' '));
         if has_drive_prefix
-            && !normalized.contains(r"\..\")
-            && !normalized.ends_with(r"\..")
-            && (normalized.len() >= 248 || needs_verbatim_for_trailing)
+            && !has_dot_or_dotdot_segment(&normalized)
+            && (normalized.len() >= 248 || has_trailing_dot_or_space_segment(&normalized))
         {
             return format!(r"\\?\{}", normalized);
         }
@@ -311,11 +319,7 @@ fn normalize_windows_path(path: &str) -> String {
         let b = path.as_bytes();
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
     };
-    if path.len() >= MAX_PATH
-        && has_drive_prefix
-        && !path.contains(r"\..\")
-        && !path.ends_with(r"\..")
-    {
+    if path.len() >= MAX_PATH && has_drive_prefix && !has_dot_or_dotdot_segment(&path) {
         return format!(r"\\?\{}", path);
     }
 
@@ -438,5 +442,14 @@ mod tests {
         assert!(path_is_within_root(r"\\?\C:\Docs\Sub\File.txt", r"C:\Docs"));
         assert!(pair_roots_nested(r"\\?\C:\Docs\Sub", r"C:\Docs\"));
         assert!(!paths_equal(r"C:\Docs", r"C:\Docs2"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_long_path_ignores_dot_segments_but_prefixes_trailing_dot_or_space() {
+        assert_eq!(to_long_path(r"C:\Docs\.\Projects"), r"C:\Docs\.\Projects");
+        assert_eq!(to_long_path(r"C:\Docs\..\Projects"), r"C:\Docs\..\Projects");
+        assert_eq!(to_long_path(r"C:\Docs\trailing."), r"\\?\C:\Docs\trailing.");
+        assert_eq!(to_long_path(r"C:\Docs\trailing \file.txt"), r"\\?\C:\Docs\trailing \file.txt");
     }
 }

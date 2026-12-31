@@ -90,17 +90,24 @@ function run(script, args) {
   const pnpmArgs = ["run", script, ...args];
   const ext = extname(pnpm).toLowerCase();
   const isNodeScript = ext === ".js" || ext === ".cjs" || ext === ".mjs";
-  const executable = isNodeScript ? process.execPath : pnpm;
-  const result = spawnSync(
-    executable,
-    isNodeScript ? [pnpm, ...pnpmArgs] : pnpmArgs,
-    {
-      cwd: repo,
-      env: { ...process.env, CARGO_TARGET_DIR: target },
-      stdio: "inherit",
-      shell: !isNodeScript && (ext === ".cmd" || ext === ".bat"),
-    },
-  );
+  const isCmdShim = !isNodeScript && (ext === ".cmd" || ext === ".bat");
+  const quoteCmd = (value) => `"${String(value).replace(/"/g, '""')}"`;
+  const executable = isNodeScript
+    ? process.execPath
+    : isCmdShim
+      ? process.env.ComSpec || "cmd.exe"
+      : pnpm;
+  const spawnArgs = isNodeScript
+    ? [pnpm, ...pnpmArgs]
+    : isCmdShim
+      ? ["/d", "/s", "/c", [pnpm, ...pnpmArgs].map(quoteCmd).join(" ")]
+      : pnpmArgs;
+  const result = spawnSync(executable, spawnArgs, {
+    cwd: repo,
+    env: { ...process.env, CARGO_TARGET_DIR: target },
+    stdio: "inherit",
+    windowsVerbatimArguments: isCmdShim,
+  });
   if (result.status !== 0) {
     console.error(
       result.error ??

@@ -13,13 +13,19 @@ Write-Host "Waiting for 'agent login' to complete..."
 while ((Get-Date) -lt $deadline) {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
     try {
         $status = & agent status 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+    }
+    catch {
+        $status = $_.Exception.Message
+        $exitCode = 1
     }
     finally {
         $ErrorActionPreference = $prevPref
     }
-    if ($LASTEXITCODE -eq 0 -and $status -notmatch "Not logged in") {
+    if ($exitCode -eq 0 -and $status -notmatch "Not logged in") {
         Write-Host "Authenticated. Starting orchestrator."
         & "$PSScriptRoot\Run-All.ps1"
         exit $LASTEXITCODE

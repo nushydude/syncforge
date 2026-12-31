@@ -168,7 +168,31 @@ pub async fn open_sniffer_item(
     use tauri_plugin_opener::OpenerExt;
     let service = state.sniffer.clone();
     blocking("open", move || {
-        let path = service.native_node_path(&scan_id, &node_id)?;
+        let (path, kind) = service.native_node_info(&scan_id, &node_id)?;
+        if kind == "link" {
+            return Err(SnifferError::new(
+                "forbidden",
+                "open",
+                false,
+                "Refusing to open symbolic link or junction.",
+            ));
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            SnifferError::new(
+                "notFound",
+                "open",
+                false,
+                format!("Item is no longer accessible: {e}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || crate::scanner::is_reparse_link(&path, &meta) {
+            return Err(SnifferError::new(
+                "forbidden",
+                "open",
+                false,
+                "Refusing to open symbolic link or junction.",
+            ));
+        }
         app.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| {
             SnifferError::new("failed", "open", true, format!("Could not open item: {e}"))
         })
