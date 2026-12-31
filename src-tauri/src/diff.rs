@@ -327,13 +327,30 @@ fn plan_synchronize(
         }
         (Some(l), Some(r)) if l.is_dir && r.is_dir => {}
         (Some(l), Some(r)) if !l.is_dir && !r.is_dir => {
+            // Fast path: when a verified baseline already proves both sides matched and
+            // neither side's size or nanosecond mtime changed since that baseline, skip
+            // re-reading 100% of both trees unless explicit content hashing is requested.
+            if !ctx.options.content_hash_compare {
+                if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
+                    let l_meta_same = l.size == old_l.size
+                        && l.modified_secs == old_l.modified_secs
+                        && l.modified_nanos == old_l.modified_nanos;
+                    let r_meta_same = r.size == old_r.size
+                        && r.modified_secs == old_r.modified_secs
+                        && r.modified_nanos == old_r.modified_nanos;
+                    if l_meta_same && r_meta_same {
+                        return;
+                    }
+                }
+            }
             let (left_hash, right_hash) =
                 match (hash_entry(l, EntrySide::Left, ctx), hash_entry(r, EntrySide::Right, ctx)) {
                     (Some(Ok(left_hash)), Some(Ok(right_hash))) => (left_hash, right_hash),
                     _ => {
-                        ctx.hash_warnings
-                            .borrow_mut()
-                            .push(format!("{path}: live content comparison unavailable"));
+                        push_hash_warning(
+                            &mut ctx.hash_warnings.borrow_mut(),
+                            format!("{path}: live content comparison unavailable"),
+                        );
                         actions.push(SyncAction::Skip {
                             path: path.into(),
                             reason: "content comparison unavailable".into(),
@@ -804,15 +821,25 @@ fn hash_entry(
     let result = hashing::hash_file_with_progress(&path, |_, _| !ctx.options.cancelled())
         .map_err(|error| format!("{}: content hash failed: {error}", entry.relative_path));
     if let Err(error) = &result {
-        ctx.hash_warnings.borrow_mut().push(error.clone());
+        push_hash_warning(&mut ctx.hash_warnings.borrow_mut(), error.clone());
     }
     ctx.hashes.borrow_mut().insert(key, result.clone());
     Some(result)
 }
 
+const MAX_HASH_WARNINGS: usize = 50;
+
+fn push_hash_warning(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < MAX_HASH_WARNINGS {
+        warnings.push(message);
+    } else if warnings.len() == MAX_HASH_WARNINGS {
+        warnings
+            .push(format!("Additional hash warnings omitted after {MAX_HASH_WARNINGS} entries"));
+    }
+}
+
 fn join_relative(base: &std::path::Path, relative: &str) -> PathBuf {
-    let rel = relative.replace('/', std::path::MAIN_SEPARATOR_STR);
-    base.join(rel)
+    crate::engine::join_relative(base, relative)
 }
 
 pub fn resolve_conflict_action(

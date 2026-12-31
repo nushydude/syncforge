@@ -170,7 +170,7 @@ fn path_depth(path: &str) -> usize {
 }
 
 fn join_relative(base: &Path, relative: &str) -> std::path::PathBuf {
-    base.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+    crate::engine::join_relative(base, relative)
 }
 
 #[cfg(test)]
@@ -911,6 +911,13 @@ fn validate_prospective_windows_names_order(
                 }
                 parent.push(a);
             }
+            // Walk up to the nearest existing ancestor inside target_root so absent
+            // subdirectories inherit their parent directory's case-sensitivity policy.
+            while !parent.exists() && parent != target_root {
+                if !parent.pop() {
+                    break;
+                }
+            }
             if !windows_directory_case_sensitive(&parent)? {
                 return Err(format!(
                     "Cannot plan sync: {side_label} contains both '{}' and '{}', which map to the same destination on {other_label}. Rename one of them.",
@@ -947,10 +954,16 @@ fn windows_directory_case_sensitive(path: &Path) -> Result<bool, String> {
         )
     };
     if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        // FAT32, exFAT, and some SMB/NAS shares do not support FileCaseSensitiveInfo
+        // (ERROR_INVALID_FUNCTION=1, ERROR_NOT_SUPPORTED=50, ERROR_INVALID_PARAMETER=87);
+        // treat them as standard case-insensitive Windows volumes.
+        if matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Ok(false);
+        }
         return Err(format!(
-            "Cannot establish destination case sensitivity for '{}': {}",
+            "Cannot establish destination case sensitivity for '{}': {err}",
             path.display(),
-            std::io::Error::last_os_error()
         ));
     }
     Ok(flags & 1 != 0)

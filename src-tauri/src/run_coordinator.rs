@@ -349,9 +349,11 @@ fn build_background_prepared_plan(
     pair: &crate::models::FolderPair,
     cancel: &AtomicBool,
 ) -> Result<crate::engine::PreparedPlan, String> {
+    let left_long = crate::path_normalization::to_long_path(&pair.left_path);
+    let right_long = crate::path_normalization::to_long_path(&pair.right_path);
     let root_keys = crate::path_normalization::pair_root_keys(
-        std::path::Path::new(&pair.left_path),
-        std::path::Path::new(&pair.right_path),
+        std::path::Path::new(&left_long),
+        std::path::Path::new(&right_long),
     )?;
     let scan_run_id = format!("bg-scan-{}", pair.id);
     let mut scan_progress = ProgressCoalescer::system(|progress| {
@@ -497,7 +499,8 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 return Ok(());
             }
             if watch_plan_is_empty(&prepared.plan.actions)
-                && pair.mode != crate::models::SyncMode::Synchronize
+                && (pair.mode != crate::models::SyncMode::Synchronize
+                    || prepared.baseline_revision.is_some())
             {
                 return Ok(());
             }
@@ -543,9 +546,15 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 if let Ok(mut all) = state.watch_failed_fingerprints.lock() {
                     let cache = all.entry(pair.id.clone()).or_default();
                     cache.remove(OVERFLOW_FINGERPRINT);
-                    let mut overflow = false;
+                    // When report.errors reached its truncation cap, additional failing items
+                    // may be omitted from report.errors; suppress the whole plan fingerprint
+                    // until files change so Watch does not retry in a tight loop.
+                    let mut overflow = report.errors.len() >= 500;
+                    let mut matched_any_item_error = false;
                     let errors: std::collections::BTreeSet<&str> =
                         report.errors.iter().map(String::as_str).collect();
+                    let active_keys: std::collections::HashSet<&str> =
+                        evidence.iter().map(|(k, _, _)| k.as_str()).collect();
                     for (key, value, path) in &evidence {
                         if suppressed.contains(key) {
                             continue;
@@ -556,6 +565,7 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                             .next()
                             .is_some_and(|error| error.starts_with(&prefix))
                         {
+                            matched_any_item_error = true;
                             if cache.len() < MAX_FAILED_WATCH_ACTIONS || cache.contains_key(key) {
                                 cache.insert(key.clone(), value.clone());
                             } else {
@@ -564,6 +574,16 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                         } else if report.status == RunStatus::Completed {
                             cache.remove(key);
                         }
+                    }
+                    if report.status == RunStatus::Completed {
+                        // Prune stale keys for files that were resolved or deleted externally.
+                        cache.retain(|k, _| {
+                            k == OVERFLOW_FINGERPRINT || active_keys.contains(k.as_str())
+                        });
+                    } else if result.is_err() && !matched_any_item_error {
+                        // Non-item fatal failures (e.g. precondition/convergence error) would
+                        // otherwise re-trigger Watch indefinitely on self-generated events.
+                        overflow = true;
                     }
                     if overflow {
                         cache.insert(OVERFLOW_FINGERPRINT.into(), fingerprint);

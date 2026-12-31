@@ -37,38 +37,75 @@ pub fn normalize_path(path: &str) -> String {
 }
 
 /// Returns true when `path` is the same as or nested under `root`.
+/// Strips Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and non-root trailing
+/// separators so equivalent conventional and extended paths compare identically.
+fn compare_key(path: &str) -> String {
+    let normalized = normalize_path(path);
+    #[cfg(windows)]
+    {
+        let stripped = if let Some(unc) = normalized.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            normalized
+        };
+        let bytes = stripped.as_bytes();
+        let is_drive_root = bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\';
+        let trimmed = if is_drive_root {
+            stripped
+        } else {
+            let t = stripped.trim_end_matches('\\');
+            if t.len() == 2 && t.as_bytes()[1] == b':' {
+                format!("{t}\\")
+            } else {
+                t.to_string()
+            }
+        };
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        if normalized.len() > 1 {
+            normalized.trim_end_matches('/').to_string()
+        } else {
+            normalized
+        }
+    }
+}
+
+/// Returns true when `path` is equal to `root` or strictly inside `root`.
 ///
-/// Both arguments are normalized the same way as sync paths (`to_long_path`), including
+/// Both arguments are normalized the same way as sync paths, including
 /// `\\?\` vs conventional Windows paths and UNC extended prefixes.
 pub fn path_is_within_root(path: &str, root: &str) -> bool {
-    if paths_equal(path, root) {
+    let path_key = compare_key(path);
+    let root_key = compare_key(root);
+    if path_key == root_key {
         return true;
     }
 
-    let path_norm = to_long_path(path);
-    let root_norm = to_long_path(root);
-
     #[cfg(windows)]
     {
-        let path_lower = path_norm.to_ascii_lowercase();
-        let mut root_lower = root_norm.to_ascii_lowercase();
-        if !root_lower.ends_with('\\') {
-            root_lower.push('\\');
+        let mut root_prefix = root_key;
+        if !root_prefix.ends_with('\\') {
+            root_prefix.push('\\');
         }
-        path_lower.starts_with(&root_lower)
+        path_key.starts_with(&root_prefix)
     }
 
     #[cfg(not(windows))]
     {
-        let root_prefix =
-            if root_norm.ends_with('/') { root_norm } else { format!("{root_norm}/") };
-        path_norm.starts_with(&root_prefix)
+        let root_prefix = if root_key.ends_with('/') { root_key } else { format!("{root_key}/") };
+        path_key.starts_with(&root_prefix)
     }
 }
 
 /// Returns true when one folder root is the same as or nested inside the other.
 pub fn pair_roots_nested(left: &str, right: &str) -> bool {
-    if paths_equal(left, right) {
+    let left_key = compare_key(left);
+    let right_key = compare_key(right);
+    if left_key == right_key {
         return true;
     }
     path_is_within_root(left, right) || path_is_within_root(right, left)
@@ -76,18 +113,7 @@ pub fn pair_roots_nested(left: &str, right: &str) -> bool {
 
 /// Compares two paths after normalization (case-insensitive on Windows).
 pub fn paths_equal(a: &str, b: &str) -> bool {
-    let na = normalize_path(a);
-    let nb = normalize_path(b);
-
-    #[cfg(windows)]
-    {
-        na.eq_ignore_ascii_case(&nb)
-    }
-
-    #[cfg(not(windows))]
-    {
-        na == nb
-    }
+    compare_key(a) == compare_key(b)
 }
 
 /// Resolve both execution roots before scanning or writing. Canonicalization rejects
@@ -209,7 +235,7 @@ pub(crate) fn actual_disk_relative_path(
     root: &std::path::Path,
     relative_path: &str,
 ) -> Option<String> {
-    let target = root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let target = crate::engine::join_relative(root, relative_path);
     let meta = std::fs::symlink_metadata(&target).ok()?;
     if meta.file_type().is_symlink() {
         return None;
@@ -226,7 +252,8 @@ pub(crate) fn actual_disk_relative_path(
     )
 }
 
-/// Converts a path to an extended-length Windows path when beneficial.
+/// Converts a path to an extended-length Windows path when beneficial
+/// (long paths >= 248 chars, UNC paths, or segments with trailing dots/spaces).
 pub fn to_long_path(path: &str) -> String {
     let normalized = normalize_path(path);
     #[cfg(windows)]
@@ -238,7 +265,17 @@ pub fn to_long_path(path: &str) -> String {
             let rest = normalized.trim_start_matches('\\');
             return format!(r"\\?\UNC\{rest}");
         }
-        if normalized.len() >= MAX_PATH && !normalized.contains("..") {
+        let has_drive_prefix = {
+            let b = normalized.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        };
+        let needs_verbatim_for_trailing =
+            normalized.split('\\').any(|seg| seg.ends_with('.') || seg.ends_with(' '));
+        if has_drive_prefix
+            && !normalized.contains(r"\..\")
+            && !normalized.ends_with(r"\..")
+            && (normalized.len() >= 248 || needs_verbatim_for_trailing)
+        {
             return format!(r"\\?\{}", normalized);
         }
         normalized
@@ -270,7 +307,15 @@ fn normalize_windows_path(path: &str) -> String {
         return path;
     }
 
-    if path.len() >= MAX_PATH {
+    let has_drive_prefix = {
+        let b = path.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    if path.len() >= MAX_PATH
+        && has_drive_prefix
+        && !path.contains(r"\..\")
+        && !path.ends_with(r"\..")
+    {
         return format!(r"\\?\{}", path);
     }
 
@@ -382,5 +427,16 @@ mod tests {
     fn pair_roots_nested_respects_directory_boundary() {
         assert!(!pair_roots_nested("/tmp/ab", "/tmp/a"));
         assert!(pair_roots_nested("/tmp/a/b", "/tmp/a"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_equal_and_nested_handle_verbatim_prefix_and_trailing_slashes() {
+        assert!(paths_equal(r"\\?\C:\Docs", r"C:\Docs"));
+        assert!(paths_equal(r"C:\Docs\", r"C:\Docs"));
+        assert!(paths_equal(r"\\?\UNC\server\share\dir", r"\\server\share\dir"));
+        assert!(path_is_within_root(r"\\?\C:\Docs\Sub\File.txt", r"C:\Docs"));
+        assert!(pair_roots_nested(r"\\?\C:\Docs\Sub", r"C:\Docs\"));
+        assert!(!paths_equal(r"C:\Docs", r"C:\Docs2"));
     }
 }

@@ -372,7 +372,7 @@ fn populate_preview_hashes_for_actions(
             return Err("scan cancelled".into());
         }
         on_hash(*hashed_files as u64, &entry.relative_path);
-        let path = root.join(entry.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let path = crate::engine::join_relative(root, &entry.relative_path);
         match crate::hashing::hash_file_with_progress(&path, |_, _| {
             !cancel.load(std::sync::atomic::Ordering::Relaxed)
         }) {
@@ -384,7 +384,7 @@ fn populate_preview_hashes_for_actions(
                 let message = format!("content hash failed at {}: {error}", entry.relative_path);
                 match file_errors.as_deref_mut() {
                     Some(file_errors) if error.kind() != ErrorKind::NotFound => {
-                        file_errors.insert(entry.relative_path.clone(), message);
+                        file_errors.insert(projected.into_owned(), message);
                     }
                     _ => return Err(message),
                 }
@@ -420,16 +420,16 @@ pub async fn preview_pair(
     let work_coordinator = Arc::clone(&state.work_coordinator);
     let app_state = Arc::clone(&state);
     let db = Arc::clone(&state.db);
-    let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
     let cancel = register_preview_cancel(&state, &pair.id)?;
     let cancel_pair_id = pair.id.clone();
     let cancel_state = Arc::clone(&state);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
         let _permit = admit_preview(&work_coordinator, roots, &cancel)?;
-        let root_keys = path_normalization::pair_root_keys(
-            Path::new(&pair.left_path),
-            Path::new(&pair.right_path),
-        )?;
+        let left_long = path_normalization::to_long_path(&pair.left_path);
+        let right_long = path_normalization::to_long_path(&pair.right_path);
+        let root_keys =
+            path_normalization::pair_root_keys(Path::new(&left_long), Path::new(&right_long))?;
         let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
         let progress_pair_id = pair.id.clone();
         let mut last_event: Option<(String, std::time::Instant)> = None;

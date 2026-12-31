@@ -189,7 +189,18 @@ pub enum ProgressEvent<'a> {
 
 pub fn join_relative(base: &Path, relative: &str) -> PathBuf {
     let rel = relative.replace('/', std::path::MAIN_SEPARATOR_STR);
-    base.join(rel)
+    let joined = base.join(rel);
+    #[cfg(windows)]
+    {
+        if let Some(s) = joined.to_str() {
+            let needs_verbatim = s.len() >= 248
+                || relative.split('/').any(|seg| seg.ends_with('.') || seg.ends_with(' '));
+            if needs_verbatim && !s.starts_with(r"\\?\") {
+                return PathBuf::from(path_normalization::to_long_path(s));
+            }
+        }
+    }
+    joined
 }
 
 #[cfg(test)]
@@ -217,8 +228,50 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
 }
 
 /// Commit a verified sibling stage without truncating the current destination.
-/// A failed rename leaves the destination in place; Windows uses its replace API.
-pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
+/// When `allow_replace` is false (target was absent before staging), publication fails
+/// atomically if another writer created `dest` concurrently.
+pub(crate) fn commit_temp_file_with_replace(
+    temp: &Path,
+    dest: &Path,
+    allow_replace: bool,
+) -> io::Result<()> {
+    if !allow_replace {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dest_wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+            let moved = unsafe {
+                windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                    temp_wide.as_ptr(),
+                    dest_wide.as_ptr(),
+                    windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            return if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        }
+        #[cfg(not(windows))]
+        {
+            match fs::hard_link(temp, dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(temp);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    // Filesystem does not support hard links (e.g. FAT/exFAT); re-check absence.
+                    if fs::symlink_metadata(dest).is_ok() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "destination appeared during copy staging",
+                        ));
+                    }
+                    return fs::rename(temp, dest);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
     let renamed = fs::rename(temp, dest);
     #[cfg(not(windows))]
     {
@@ -246,6 +299,48 @@ pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn commit_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
+    commit_temp_file_with_replace(temp, dest, true)
+}
+
+fn open_copy_source_no_follow(src: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file =
+            OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(src)?;
+        let meta = file.metadata()?;
+        if crate::scanner::is_reparse_link(src, &meta) || !meta.is_file() {
+            return Err(io::Error::other("source is a link or directory"));
+        }
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let link_meta = fs::symlink_metadata(src)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(io::Error::other("source is a link or directory"));
+        }
+        let file = File::open(src)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.dev() != link_meta.dev()
+            || meta.ino() != link_meta.ino()
+        {
+            return Err(io::Error::other("source changed or became a link"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        File::open(src)
+    }
+}
+
+#[cfg(test)]
 pub fn safe_copy_file(src: &Path, dest: &Path, verify: bool) -> io::Result<u64> {
     safe_copy_file_cancellable(src, dest, verify, &AtomicBool::new(false))
 }
@@ -261,15 +356,16 @@ fn safe_copy_file_cancellable(
     }
     ensure_parent(dest)?;
     let src_before = fs::symlink_metadata(src)?;
-    if src_before.file_type().is_symlink() || !src_before.is_file() {
+    if crate::scanner::is_reparse_link(src, &src_before) || !src_before.is_file() {
         return Err(io::Error::other("source is a link or directory"));
     }
     let dest_before = match fs::symlink_metadata(dest) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_dir() {
+            if crate::scanner::is_reparse_link(dest, &meta) || meta.is_dir() {
                 return Err(io::Error::other("destination is a link or directory"));
             }
-            Some((meta.len(), meta.modified().ok()))
+            let identity = path_normalization::file_identity(dest).ok();
+            Some((meta.len(), meta.modified().ok(), identity))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -284,8 +380,13 @@ fn safe_copy_file_cancellable(
         }
     };
     let result = (|| {
-        let mut src_file = File::open(src)?;
+        let mut src_file = open_copy_source_no_follow(src)?;
         let src_meta = src_file.metadata()?;
+        if src_meta.len() != src_before.len()
+            || src_meta.modified().ok() != src_before.modified().ok()
+        {
+            return Err(io::Error::other("source changed during copy staging"));
+        }
         let mut hasher = verify.then(blake3::Hasher::new);
         let mut bytes: u64 = 0;
         let mut copy_with_buf = |buffer: &mut [u8]| -> io::Result<()> {
@@ -312,6 +413,9 @@ fn safe_copy_file_cancellable(
                 copy_with_buf(&mut fallback)
             }
         })?;
+        if bytes != src_meta.len() {
+            return Err(io::Error::other("source changed during copy staging"));
+        }
         dest_file.flush()?;
         if let Ok(modified) = src_meta.modified() {
             let _ = dest_file.set_modified(modified);
@@ -332,25 +436,28 @@ fn safe_copy_file_cancellable(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let src_now = fs::symlink_metadata(src)?;
-        if src_now.file_type().is_symlink()
+        if crate::scanner::is_reparse_link(src, &src_now)
             || !src_now.is_file()
             || src_now.len() != src_meta.len()
             || src_now.modified().ok() != src_meta.modified().ok()
         {
             return Err(io::Error::other("source changed during copy staging"));
         }
-        match (dest_before, fs::symlink_metadata(dest)) {
+        match (&dest_before, fs::symlink_metadata(dest)) {
             (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
-            (Some((len, modified)), Ok(now))
-                if !now.file_type().is_symlink()
+            (Some((len, modified, expected_id)), Ok(now))
+                if !crate::scanner::is_reparse_link(dest, &now)
                     && !now.is_dir()
-                    && now.len() == len
-                    && now.modified().ok() == modified => {}
+                    && now.len() == *len
+                    && now.modified().ok() == *modified
+                    && expected_id.as_ref().is_none_or(|id| {
+                        path_normalization::file_identity(dest).ok().as_ref() == Some(id)
+                    }) => {}
             _ => {
                 return Err(io::Error::other("destination changed during copy staging"));
             }
         }
-        commit_temp_file(&temp, dest)?;
+        commit_temp_file_with_replace(&temp, dest, dest_before.is_some())?;
         Ok(bytes)
     })();
     if result.is_err() {
@@ -482,7 +589,7 @@ pub fn rename_case_only(from: &Path, to: &Path) -> io::Result<()> {
                     }
                 };
                 fs::rename(from, &temp)?;
-                if let Err(err) = fs::rename(&temp, to) {
+                if let Err(err) = commit_temp_file_with_replace(&temp, to, false) {
                     let _ = fs::rename(&temp, from);
                     return Err(err);
                 }
@@ -942,6 +1049,10 @@ where
         }
     };
     let PreparedPlan { mut plan, preconditions, .. } = prepared;
+    if !conflict_resolutions.is_empty() {
+        apply_conflict_resolutions(&mut plan.actions, &conflict_resolutions);
+    }
+
     if is_reviewed {
         // Old cached plans may still contain recursive directory deletions.
         for action in &plan.actions {
@@ -991,7 +1102,9 @@ where
         let total_actions = plan.actions.len() as u32;
         if let Some(index) = precondition_index.as_ref() {
             for (idx, action) in plan.actions.iter().enumerate() {
-                if preview_file_error(&plan, action).is_some() {
+                if matches!(action, SyncAction::Skip { .. })
+                    || preview_file_error(&plan, action).is_some()
+                {
                     continue;
                 }
                 progress(
@@ -1023,10 +1136,6 @@ where
         }
     }
 
-    if !conflict_resolutions.is_empty() {
-        apply_conflict_resolutions(&mut plan.actions, &conflict_resolutions);
-    }
-
     if plan.actions.iter().any(|action| matches!(action, SyncAction::Conflict { .. })) {
         return Err(
             "Cannot run sync: unresolved conflicts remain. Resolve every conflict and try again."
@@ -1040,6 +1149,10 @@ where
     progress("running", 0, total, None, Some("Applying sync actions"));
 
     for action in &plan.actions {
+        if cancel.load(Ordering::Relaxed) {
+            flush_run_items(db, &mut run_items)?;
+            return finish_cancelled(db, pair, left_root, right_root, report, emit, 0, total, None);
+        }
         if let SyncAction::Skip { path, reason } = action {
             run_items.push(RunItem {
                 id: Uuid::new_v4().to_string(),
@@ -1059,6 +1172,9 @@ where
     let mut stopped_on_error = false;
     let mut last_executed_path = None;
     let mut last_current = 0;
+    let mut last_root_check = std::time::Instant::now();
+    let mut failed_dir_renames_left: Vec<String> = Vec::new();
+    let mut failed_dir_renames_right: Vec<String> = Vec::new();
     let mut action_validation_budget = ValidationBudget {
         cancel: Some(cancel),
         verify_content_hash: is_reviewed,
@@ -1082,19 +1198,38 @@ where
             );
         }
 
-        match path_normalization::pair_root_keys(left_root, right_root) {
-            Ok(current_keys) if current_keys == root_keys => {}
-            Ok(_) => {
-                flush_run_items(db, &mut run_items)?;
-                return Err(if is_reviewed {
-                    "Preview needs refreshing: sync roots changed during execution".into()
-                } else {
-                    "Sync roots changed during execution".into()
-                });
-            }
-            Err(e) => {
-                flush_run_items(db, &mut run_items)?;
-                return Err(if is_reviewed { format!("Preview needs refreshing: {e}") } else { e });
+        let is_high_risk_action = matches!(
+            action,
+            SyncAction::DeleteLeft { .. }
+                | SyncAction::DeleteRight { .. }
+                | SyncAction::RenameLeft { .. }
+                | SyncAction::RenameRight { .. }
+        );
+        if index == 0
+            || is_high_risk_action
+            || index.is_multiple_of(256)
+            || last_root_check.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            match path_normalization::pair_root_keys(left_root, right_root) {
+                Ok(current_keys) if current_keys == root_keys => {
+                    last_root_check = std::time::Instant::now();
+                }
+                Ok(_) => {
+                    flush_run_items(db, &mut run_items)?;
+                    return Err(if is_reviewed {
+                        "Preview needs refreshing: sync roots changed during execution".into()
+                    } else {
+                        "Sync roots changed during execution".into()
+                    });
+                }
+                Err(e) => {
+                    flush_run_items(db, &mut run_items)?;
+                    return Err(if is_reviewed {
+                        format!("Preview needs refreshing: {e}")
+                    } else {
+                        e
+                    });
+                }
             }
         }
         let current = index as u32 + 1;
@@ -1105,7 +1240,29 @@ where
         let item_id = Uuid::new_v4().to_string();
         let kind = action_kind(action);
         last_executed_path = Some(path);
-        let result = if let Some(error) = preview_file_error(&plan, action) {
+        let under_failed_dir_rename = {
+            let under_prefix = |prefixes: &[String]| {
+                prefixes.iter().any(|p| {
+                    path.len() > p.len()
+                        && path.starts_with(p.as_str())
+                        && path.as_bytes()[p.len()] == b'/'
+                })
+            };
+            match action {
+                SyncAction::CopyRightToLeft { .. }
+                | SyncAction::DeleteLeft { .. }
+                | SyncAction::CreateDirLeft { .. }
+                | SyncAction::RenameLeft { .. } => under_prefix(&failed_dir_renames_left),
+                SyncAction::CopyLeftToRight { .. }
+                | SyncAction::DeleteRight { .. }
+                | SyncAction::CreateDirRight { .. }
+                | SyncAction::RenameRight { .. } => under_prefix(&failed_dir_renames_right),
+                _ => false,
+            }
+        };
+        let result = if under_failed_dir_rename {
+            Err("skipped because parent folder rename failed".into())
+        } else if let Some(error) = preview_file_error(&plan, action) {
             Err(error.to_owned())
         } else {
             let precondition = precondition_index.as_ref().map_or(Ok(()), |index| {
@@ -1150,6 +1307,29 @@ where
                 }
             }
         };
+        if result.is_err() {
+            match action {
+                SyncAction::RenameLeft { path: to, .. } => {
+                    if precondition_index
+                        .as_ref()
+                        .and_then(|idx| idx.left.get(to.as_str()))
+                        .is_some_and(|e| e.is_dir)
+                    {
+                        failed_dir_renames_left.push(to.clone());
+                    }
+                }
+                SyncAction::RenameRight { path: to, .. } => {
+                    if precondition_index
+                        .as_ref()
+                        .and_then(|idx| idx.right.get(to.as_str()))
+                        .is_some_and(|e| e.is_dir)
+                    {
+                        failed_dir_renames_right.push(to.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
 
         match result {
             Ok(stats) => {
@@ -2184,7 +2364,8 @@ where
     F: FnMut(ProgressEvent<'_>),
 {
     if !report.errors.iter().any(|e| e == error) {
-        push_report_error(&mut report.errors, error.to_string());
+        // Always record fatal run errors even if per-item errors reached MAX_REPORT_ERRORS.
+        report.errors.push(error.to_string());
     }
     report.status = RunStatus::Failed;
     report.finished_at = Some(now_millis());
