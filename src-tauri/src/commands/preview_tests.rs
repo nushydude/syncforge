@@ -29,7 +29,7 @@ fn save_echo_pair(
 }
 
 fn preview_with_db(db: &Database, pair: &FolderPair) -> Result<crate::models::SyncPlan, String> {
-    let keys = crate::path_normalization::pair_root_keys(
+    let keys = crate::fs_identity::pair_root_keys(
         std::path::Path::new(&pair.left_path),
         std::path::Path::new(&pair.right_path),
     )?;
@@ -147,7 +147,7 @@ fn run_preview_with_locked_file(lock_before_preview: bool) {
     drop(lock);
     let lock = (!lock_before_preview).then(lock_file);
 
-    let root_keys = crate::path_normalization::pair_root_keys(&left, &right).unwrap();
+    let root_keys = crate::fs_identity::pair_root_keys(&left, &right).unwrap();
     let baseline =
         crate::persistence::DatabaseHandle::load_sync_baseline(&db, &pair, &root_keys).unwrap();
     let options = RunOptions {
@@ -400,14 +400,18 @@ fn selection_does_not_impose_read_budgets() {
     let mut entries = vec![item; 10_001];
     let actions = vec![SyncAction::CopyLeftToRight { path: "fixture".into() }];
     let mut count = 0;
-    super::populate_preview_hashes_for_actions(
+    let cancel = AtomicBool::new(false);
+    let mut hash_ctx = crate::planner::PreviewHashContext {
+        actions: &actions,
+        hashed_files: &mut count,
+        cancel: &cancel,
+        file_errors: None,
+    };
+    crate::planner::populate_preview_hashes_for_actions(
         &mut entries,
         dir.path(),
-        &actions,
         &[],
-        &mut count,
-        &AtomicBool::new(false),
-        None,
+        &mut hash_ctx,
         &mut |_, _| {},
     )
     .unwrap();
@@ -473,7 +477,7 @@ fn preview_accepts_real_sparse_file_over_512_mib() {
     ));
     assert_eq!(entries[0].size, 512 * 1024 * 1024 + 1);
     assert!(entries[0].hash.is_some());
-    let root_keys = crate::path_normalization::pair_root_keys(&left, &right).unwrap();
+    let root_keys = crate::fs_identity::pair_root_keys(&left, &right).unwrap();
     let baseline =
         crate::persistence::DatabaseHandle::load_sync_baseline(&db, &pair, &root_keys).unwrap();
     let options = crate::engine::RunOptions {
@@ -518,7 +522,7 @@ fn reviewed_run_rejects_late_target_edit_with_same_size_and_mtime() {
     let pair = db.get_pair("late-edit").unwrap().unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (plan, left_entries, right_entries) = super::build_preview(&pair, None, &cancel).unwrap();
-    let root_keys = crate::path_normalization::pair_root_keys(&left, &right).unwrap();
+    let root_keys = crate::fs_identity::pair_root_keys(&left, &right).unwrap();
     let baseline =
         crate::persistence::DatabaseHandle::load_sync_baseline(&db, &pair, &root_keys).unwrap();
     let options = crate::engine::RunOptions {
@@ -565,7 +569,7 @@ fn reviewed_run_accepts_over_10000_distinct_files() {
     let (plan, left_entries, right_entries) = super::build_preview(&pair, None, &cancel).unwrap();
     assert_eq!(plan.actions.len(), 10_001);
     assert!(left_entries.iter().all(|entry| entry.hash.is_some()));
-    let root_keys = crate::path_normalization::pair_root_keys(&left, &right).unwrap();
+    let root_keys = crate::fs_identity::pair_root_keys(&left, &right).unwrap();
     let baseline =
         crate::persistence::DatabaseHandle::load_sync_baseline(&db, &pair, &root_keys).unwrap();
     let prepared = crate::engine::PreparedPlan {

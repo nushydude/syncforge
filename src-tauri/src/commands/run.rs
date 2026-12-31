@@ -6,10 +6,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use tauri::{AppHandle, State};
 
-use crate::commands::preview::config_fingerprint;
 use crate::engine::{run_pair_impl, RunOptions};
 use crate::models::{ConflictResolution, FolderPair, RunReport, RunStatus};
 use crate::notifications::notify_sync_report;
+use crate::planner::config_fingerprint;
 use crate::progress::ProgressCoalescer;
 use crate::run_coordinator::{emit_event, release_sync_slot};
 use crate::state::{

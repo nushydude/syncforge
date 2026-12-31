@@ -220,10 +220,7 @@ fn every_heavy_job_command_route_uses_the_same_admission_gate() {
         crate::commands::run::admit_manual_run(&coordinator, roots.clone(), &cancel)
             .expect("manual"),
     );
-    drop(
-        crate::commands::preview::admit_preview(&coordinator, roots.clone(), &cancel)
-            .expect("preview"),
-    );
+    drop(crate::planner::admit_preview(&coordinator, roots.clone(), &cancel).expect("preview"));
     drop(
         crate::run_coordinator::admit_watch(&coordinator, roots.clone())
             .expect("watch")

@@ -25,79 +25,29 @@ import type {
   SnifferEntryPage,
   SnifferError,
   SnifferIssuePage,
+  SnifferMapTile,
   SnifferQuery,
   SnifferScan,
   SnifferSummary,
-  SnifferMapTile,
 } from "../../types";
+import { SnifferEntriesTable } from "./SnifferEntriesTable";
+import { SnifferFilterBar } from "./SnifferFilterBar";
+import { SnifferIssuesDrawer } from "./SnifferIssuesDrawer";
+import { SnifferItemDetails } from "./SnifferItemDetails";
+import { SnifferStorageMap } from "./SnifferStorageMap";
+import {
+  errorDetail,
+  formatBytes,
+  formatCount,
+  localDateBoundary,
+  shortPath,
+  toByteString,
+  type SizeUnit,
+} from "./snifferFormat";
 
 const PAGE_SIZE = 100;
 const MAX_VISUAL_TILES = 8;
 const terminal = new Set(["completed", "cancelled", "failed"]);
-
-type SizeUnit = "B" | "KB" | "MB" | "GB";
-const UNIT_MULTIPLIER: Record<SizeUnit, bigint> = {
-  B: 1n,
-  KB: 1024n,
-  MB: 1024n * 1024n,
-  GB: 1024n * 1024n * 1024n,
-};
-
-function toByteString(raw: string, unit: SizeUnit): string | undefined {
-  const digits = raw.replace(/\D/g, "");
-  if (!digits) return undefined;
-  return (BigInt(digits) * UNIT_MULTIPLIER[unit]).toString();
-}
-
-function formatBytes(value: string): string {
-  const bytes = BigInt(value);
-  if (bytes < 1024n) return `${bytes.toLocaleString()} B`;
-  const units = ["KB", "MB", "GB", "TB", "PB", "EB"];
-  let divisor = 1024n;
-  let unit = 0;
-  while (bytes >= divisor * 1024n && unit < units.length - 1) {
-    divisor *= 1024n;
-    unit += 1;
-  }
-  const tenths = (bytes * 10n) / divisor;
-  return tenths >= 100n
-    ? `${(tenths / 10n).toLocaleString()} ${units[unit]}`
-    : `${tenths / 10n}.${tenths % 10n} ${units[unit]}`;
-}
-
-const formatCount = (value: string | null) =>
-  BigInt(value ?? "0").toLocaleString();
-
-function formatPercent(value: string, total: string): string {
-  const denominator = BigInt(total);
-  if (denominator === 0n) return "—";
-  const tenths = (BigInt(value) * 1000n) / denominator;
-  return `${tenths / 10n}.${tenths % 10n}%`;
-}
-
-function errorDetail(error: unknown): SnifferError {
-  if (typeof error === "object" && error && "message" in error) {
-    return error as SnifferError;
-  }
-  return {
-    code: "failed",
-    operation: "query",
-    retryable: true,
-    message: String(error),
-  };
-}
-
-function shortPath(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.length > 4 ? `…/${parts.slice(-4).join("/")}` : path;
-}
-
-function localDateBoundary(value: string, nextDay = false): number | undefined {
-  if (!value) return undefined;
-  const date = new Date(`${value}T00:00:00`);
-  if (nextDay) date.setDate(date.getDate() + 1);
-  return date.getTime();
-}
 
 export interface FolderSnifferViewProps {
   externalTarget?: { path: string; nonce: number } | null;
@@ -948,147 +898,41 @@ export function FolderSnifferView({
             </div>
           </div>
 
-          <div className="sniffer-toolbar">
-            <select
-              aria-label="Result scope"
-              value={scope}
-              onChange={(event) =>
-                setScope(event.target.value as SnifferQuery["scope"])
-              }
-            >
-              <option value="children">Current folder</option>
-              <option value="subtreeFiles">Largest files in subtree</option>
-            </select>
-            <input
-              aria-label="Search names and paths"
-              type="search"
-              placeholder="Search names and paths"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-            <button
-              type="button"
-              aria-expanded={filtersOpen}
-              onClick={() => setFiltersOpen((open) => !open)}
-            >
-              Filters
-              {advancedFilterCount > 0 ? ` (${advancedFilterCount})` : ""}{" "}
-              {filtersOpen ? "▴" : "▾"}
-            </button>
-            {filtered && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearch("");
-                  setKind("all");
-                  setExtension("");
-                  setMinSize("");
-                  setMaxSize("");
-                  setModifiedFrom("");
-                  setModifiedTo("");
-                }}
-              >
-                Clear filters
-              </button>
-            )}
-          </div>
-
-          {filtersOpen && (
-            <div className="sniffer-filter-drawer">
-              <label className="sniffer-filter-field">
-                Item type
-                <select
-                  aria-label="Item kind"
-                  value={kind}
-                  onChange={(event) => setKind(event.target.value)}
-                >
-                  <option value="all">All items</option>
-                  <option value="directory">Folders</option>
-                  <option value="file">Files</option>
-                  <option value="link">Skipped links</option>
-                </select>
-              </label>
-              <label className="sniffer-filter-field">
-                Extension
-                <input
-                  aria-label="Extension"
-                  placeholder="e.g. mp4, png"
-                  value={extension}
-                  onChange={(event) => setExtension(event.target.value)}
-                />
-              </label>
-              <label className="sniffer-filter-field">
-                Minimum size
-                <div className="sniffer-size-input">
-                  <input
-                    aria-label="Minimum size"
-                    inputMode="numeric"
-                    placeholder="Any"
-                    value={minSize}
-                    onChange={(event) =>
-                      setMinSize(event.target.value.replace(/\D/g, ""))
-                    }
-                  />
-                  <select
-                    aria-label="Minimum size unit"
-                    value={minUnit}
-                    onChange={(event) =>
-                      setMinUnit(event.target.value as SizeUnit)
-                    }
-                  >
-                    <option value="B">B</option>
-                    <option value="KB">KB</option>
-                    <option value="MB">MB</option>
-                    <option value="GB">GB</option>
-                  </select>
-                </div>
-              </label>
-              <label className="sniffer-filter-field">
-                Maximum size
-                <div className="sniffer-size-input">
-                  <input
-                    aria-label="Maximum size"
-                    inputMode="numeric"
-                    placeholder="Any"
-                    value={maxSize}
-                    onChange={(event) =>
-                      setMaxSize(event.target.value.replace(/\D/g, ""))
-                    }
-                  />
-                  <select
-                    aria-label="Maximum size unit"
-                    value={maxUnit}
-                    onChange={(event) =>
-                      setMaxUnit(event.target.value as SizeUnit)
-                    }
-                  >
-                    <option value="B">B</option>
-                    <option value="KB">KB</option>
-                    <option value="MB">MB</option>
-                    <option value="GB">GB</option>
-                  </select>
-                </div>
-              </label>
-              <label className="sniffer-filter-field">
-                Modified on or after
-                <input
-                  aria-label="Modified on or after"
-                  type="date"
-                  value={modifiedFrom}
-                  onChange={(event) => setModifiedFrom(event.target.value)}
-                />
-              </label>
-              <label className="sniffer-filter-field">
-                Modified on or before
-                <input
-                  aria-label="Modified on or before"
-                  type="date"
-                  value={modifiedTo}
-                  onChange={(event) => setModifiedTo(event.target.value)}
-                />
-              </label>
-            </div>
-          )}
+          <SnifferFilterBar
+            scope={scope}
+            search={search}
+            filtersOpen={filtersOpen}
+            filtered={filtered}
+            advancedFilterCount={advancedFilterCount}
+            kind={kind}
+            extension={extension}
+            minSize={minSize}
+            minUnit={minUnit}
+            maxSize={maxSize}
+            maxUnit={maxUnit}
+            modifiedFrom={modifiedFrom}
+            modifiedTo={modifiedTo}
+            onScopeChange={setScope}
+            onSearchChange={setSearch}
+            onToggleFilters={() => setFiltersOpen((open) => !open)}
+            onClearFilters={() => {
+              setSearch("");
+              setKind("all");
+              setExtension("");
+              setMinSize("");
+              setMaxSize("");
+              setModifiedFrom("");
+              setModifiedTo("");
+            }}
+            onKindChange={setKind}
+            onExtensionChange={setExtension}
+            onMinSizeChange={setMinSize}
+            onMinUnitChange={setMinUnit}
+            onMaxSizeChange={setMaxSize}
+            onMaxUnitChange={setMaxUnit}
+            onModifiedFromChange={setModifiedFrom}
+            onModifiedToChange={setModifiedTo}
+          />
 
           {summary && (
             <>
@@ -1140,349 +984,117 @@ export function FolderSnifferView({
                 </button>
               )}
               {issuesOpen && issues && (
-                <section className="sniffer-issues" aria-label="Scan issues">
-                  <h3>Scan issues</h3>
-                  {issues.rows.map((issue) => (
-                    <article key={issue.id}>
-                      <strong>{issue.category}</strong>
-                      <span title={issue.path}>{issue.path}</span>
-                      <small>
-                        {issue.message}
-                        {issue.code ? ` (OS ${issue.code})` : ""}
-                      </small>
-                    </article>
-                  ))}
-                  {Number(issues.omittedDetails) > 0 && (
-                    <p>
-                      {issues.omittedDetails} issue details were omitted after
-                      the retention cap.
-                    </p>
-                  )}
-                  <nav className="preview-pagination" aria-label="Issue pages">
-                    <button
-                      type="button"
-                      disabled={issuePageIndex === 0}
-                      onClick={() => {
-                        const nextIndex = issuePageIndex - 1;
-                        setIssuePageIndex(nextIndex);
-                        void loadIssuePage(issueCursors[nextIndex]);
-                      }}
-                    >
-                      Previous issues
-                    </button>
-                    <span>Page {issuePageIndex + 1}</span>
-                    <button
-                      type="button"
-                      disabled={!issues.nextCursor}
-                      onClick={() => {
-                        if (!issues.nextCursor) return;
-                        const nextIndex = issuePageIndex + 1;
-                        setIssueCursors((items) => [
-                          ...items.slice(0, nextIndex),
-                          issues.nextCursor ?? undefined,
-                        ]);
-                        setIssuePageIndex(nextIndex);
-                        void loadIssuePage(issues.nextCursor);
-                      }}
-                    >
-                      Next issues
-                    </button>
-                  </nav>
-                </section>
+                <SnifferIssuesDrawer
+                  issues={issues}
+                  issuePageIndex={issuePageIndex}
+                  onPrevPage={() => {
+                    const nextIndex = issuePageIndex - 1;
+                    setIssuePageIndex(nextIndex);
+                    void loadIssuePage(issueCursors[nextIndex]);
+                  }}
+                  onNextPage={() => {
+                    if (!issues.nextCursor) return;
+                    const nextIndex = issuePageIndex + 1;
+                    setIssueCursors((items) => [
+                      ...items.slice(0, nextIndex),
+                      issues.nextCursor ?? undefined,
+                    ]);
+                    setIssuePageIndex(nextIndex);
+                    void loadIssuePage(issues.nextCursor);
+                  }}
+                />
               )}
-              <header className="sniffer-map-header">
-                <div>
-                  <h3>{filtered ? "Filtered results" : "Storage map"}</h3>
-                  <p>
-                    Top {MAX_VISUAL_TILES} largest items proportional to logical
-                    size (remaining grouped in Other). Displayed:{" "}
-                    {mapTotalFormatted}.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setMapHidden((hidden) => !hidden)}
-                >
-                  {mapHidden ? "Show map" : "Hide map"}
-                </button>
-              </header>
-              {!mapHidden && (
-                <div className="sniffer-map sniffer-map-indexed">
-                  {tileViews.map(({ tile, weight, formattedSize }) => (
-                    <button
-                      type="button"
-                      key={`${tile.kind}-${tile.nodeId ?? "other"}`}
-                      className={`sniffer-tile ${tile.kind === "other" ? "other" : "folder"}`}
-                      style={{ flex: `${weight} 1 0%` }}
-                      title={`${tile.name} — ${formattedSize}`}
-                      onClick={() => {
-                        if (!tile.nodeId) {
-                          setOtherOpen(true);
-                          document
-                            .querySelector<HTMLTableElement>(".sniffer-table")
-                            ?.focus();
-                          return;
-                        }
-                        void getSnifferNode(
-                          scan.id,
-                          scan.generationId,
-                          tile.nodeId,
-                        )
-                          .then((entry) => {
-                            if (entry.kind === "directory")
-                              void navigate(entry);
-                            else setSelected(entry);
-                          })
-                          .catch((nextError) =>
-                            setError(errorDetail(nextError)),
-                          );
-                      }}
-                    >
-                      <span className="sniffer-tile-name">{tile.name}</span>
-                      <span className="sniffer-tile-size">{formattedSize}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {otherOpen &&
-                summary.tiles.some((tile) => tile.kind === "other") && (
-                  <section
-                    className="sniffer-other"
-                    aria-label="Other indexed items"
-                  >
-                    <div>
-                      <strong>Other items</strong>
-                      <span>
-                        Browse the paged table below for items outside the top
-                        40.
-                      </span>
-                    </div>
-                    <button type="button" onClick={() => setOtherOpen(false)}>
-                      Close
-                    </button>
-                  </section>
+              <SnifferStorageMap
+                filtered={filtered}
+                maxVisualTiles={MAX_VISUAL_TILES}
+                mapTotalFormatted={mapTotalFormatted}
+                mapHidden={mapHidden}
+                otherOpen={otherOpen}
+                hasOtherTile={summary.tiles.some(
+                  (tile) => tile.kind === "other",
                 )}
+                tileViews={tileViews}
+                onToggleHidden={() => setMapHidden((hidden) => !hidden)}
+                onClickOther={() => {
+                  setOtherOpen(true);
+                  document
+                    .querySelector<HTMLTableElement>(".sniffer-table")
+                    ?.focus();
+                }}
+                onCloseOther={() => setOtherOpen(false)}
+                onSelectTileNode={(nodeId) => {
+                  void getSnifferNode(scan.id, scan.generationId, nodeId)
+                    .then((entry) => {
+                      if (entry.kind === "directory") void navigate(entry);
+                      else setSelected(entry);
+                    })
+                    .catch((nextError) => setError(errorDetail(nextError)));
+                }}
+              />
             </>
           )}
 
-          <div className="sniffer-table-meta">
-            <span>
-              {page
-                ? `${formatCount(page.matchCount)} matches · ${formatBytes(page.matchedBytes)} filtered`
-                : "Loading results…"}
-            </span>
-            {scan.status === "scanning" && (
-              <button
-                type="button"
-                onClick={() =>
-                  void loadResults(scan, directoryId, cursors[pageIndex])
-                }
-              >
-                Refresh provisional results
-              </button>
-            )}
-          </div>
-          <div className="sniffer-table-wrap">
-            <table className="sniffer-table" tabIndex={-1}>
-              <thead>
-                <tr>
-                  {[
-                    ["name", "Name"],
-                    ["size", "Logical size"],
-                    ["files", "Files"],
-                    ["modified", "Modified"],
-                  ].map(([key, label]) => (
-                    <th key={key}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (sortBy === key)
-                            setSortDirection((value) =>
-                              value === "asc" ? "desc" : "asc",
-                            );
-                          else setSortBy(key as SnifferQuery["sortBy"]);
-                        }}
-                      >
-                        {label}
-                        {sortBy === key
-                          ? sortDirection === "asc"
-                            ? " ↑"
-                            : " ↓"
-                          : ""}
-                      </button>
-                    </th>
-                  ))}
-                  <th>% of folder</th>
-                  <th>Path</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {page?.rows.map((entry) => {
-                  return (
-                    <tr
-                      key={entry.nodeId}
-                      tabIndex={0}
-                      aria-selected={selected?.nodeId === entry.nodeId}
-                      onClick={() => setSelected(entry)}
-                      onFocus={() => setSelected(entry)}
-                      onKeyDown={(event) => {
-                        if (event.key !== "Enter" && event.key !== " ") return;
-                        event.preventDefault();
-                        setSelected(entry);
-                        if (event.key === "Enter" && entry.kind === "directory")
-                          void navigate(entry);
-                      }}
-                      onDoubleClick={() =>
-                        entry.kind === "directory" && void navigate(entry)
-                      }
-                    >
-                      <td>
-                        {entry.kind === "directory"
-                          ? "📁 "
-                          : entry.kind === "file"
-                            ? "📄 "
-                            : "↗ "}
-                        {entry.name}
-                      </td>
-                      <td>{formatBytes(entry.logicalSize)}</td>
-                      <td>
-                        {entry.kind === "directory"
-                          ? formatCount(entry.files)
-                          : ""}
-                      </td>
-                      <td>
-                        {entry.modifiedAt
-                          ? new Date(entry.modifiedAt).toLocaleString()
-                          : "—"}
-                      </td>
-                      <td>
-                        {formatPercent(entry.logicalSize, page.directoryBytes)}
-                        {scan.status === "scanning" &&
-                        page.directoryBytes !== "0"
-                          ? "*"
-                          : ""}
-                      </td>
-                      <td title={entry.fullPath}>
-                        {scope === "subtreeFiles"
-                          ? entry.relativePath
-                          : entry.name}
-                      </td>
-                      <td>{entry.status}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          <nav className="preview-pagination" aria-label="Result pages">
-            <button
-              type="button"
-              disabled={pageIndex === 0 || loading}
-              onClick={() => setPageIndex((value) => value - 1)}
-            >
-              Previous
-            </button>
-            <span>Page {pageIndex + 1}</span>
-            <button
-              type="button"
-              disabled={!page?.nextCursor || loading}
-              onClick={() => {
-                if (!page?.nextCursor) return;
-                setCursors((items) => [
-                  ...items.slice(0, pageIndex + 1),
-                  page.nextCursor!,
-                ]);
-                setPageIndex((value) => value + 1);
-              }}
-            >
-              Next
-            </button>
-          </nav>
+          <SnifferEntriesTable
+            scan={scan}
+            page={page}
+            scope={scope}
+            sortBy={sortBy}
+            sortDirection={sortDirection}
+            selected={selected}
+            pageIndex={pageIndex}
+            loading={loading}
+            onRefreshProvisional={() =>
+              void loadResults(scan, directoryId, cursors[pageIndex])
+            }
+            onSort={(key) => {
+              if (sortBy === key)
+                setSortDirection((value) => (value === "asc" ? "desc" : "asc"));
+              else setSortBy(key);
+            }}
+            onSelect={setSelected}
+            onNavigate={(entry) => void navigate(entry)}
+            onPrevPage={() => setPageIndex((value) => value - 1)}
+            onNextPage={() => {
+              if (!page?.nextCursor) return;
+              setCursors((items) => [
+                ...items.slice(0, pageIndex + 1),
+                page.nextCursor!,
+              ]);
+              setPageIndex((value) => value + 1);
+            }}
+          />
 
           {selected && (
-            <aside
-              className="sniffer-details"
-              aria-label="Selected item details"
-            >
-              <h3>{selected.name}</h3>
-              <p title={formatDisplayPath(selected.fullPath)}>
-                {formatDisplayPath(selected.fullPath)}
-              </p>
-              <dl>
-                <dt>Logical size</dt>
-                <dd>{formatBytes(selected.logicalSize)}</dd>
-                <dt>Completeness</dt>
-                <dd>{selected.status}</dd>
-                <dt>Scan time</dt>
-                <dd>{new Date(scan.startedAt).toLocaleString()}</dd>
-              </dl>
-              <div className="sniffer-detail-actions">
-                {selected.kind === "directory" && (
-                  <button type="button" onClick={() => void navigate(selected)}>
-                    Open folder
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openSnifferItem(scan.id, selected.nodeId).catch((e) =>
-                      setError({ ...errorDetail(e), operation: "open" }),
-                    )
-                  }
-                >
-                  Open externally
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void revealItemInDir(selected.fullPath).catch((e) =>
-                      setError({ ...errorDetail(e), operation: "open" }),
-                    )
-                  }
-                >
-                  Show in Explorer
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void navigator.clipboard
-                      .writeText(selected.fullPath)
-                      .catch((e) =>
-                        setError({ ...errorDetail(e), operation: "copy" }),
-                      )
-                  }
-                >
-                  Copy path
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void showSnifferItemProperties(
-                      scan.id,
-                      selected.nodeId,
-                    ).catch((e) => setError(errorDetail(e)))
-                  }
-                >
-                  Properties
-                </button>
-                <button
-                  type="button"
-                  disabled={actionPending}
-                  onClick={() => void runAction("rename")}
-                >
-                  Rename…
-                </button>
-                <button
-                  type="button"
-                  className="btn-danger-soft sniffer-context-danger"
-                  disabled={actionPending}
-                  onClick={() => void runAction("recycle")}
-                >
-                  Move to Recycle Bin…
-                </button>
-              </div>
-            </aside>
+            <SnifferItemDetails
+              scan={scan}
+              selected={selected}
+              actionPending={actionPending}
+              onOpenFolder={() => void navigate(selected)}
+              onOpenExternally={() =>
+                void openSnifferItem(scan.id, selected.nodeId).catch((e) =>
+                  setError({ ...errorDetail(e), operation: "open" }),
+                )
+              }
+              onShowInExplorer={() =>
+                void revealItemInDir(selected.fullPath).catch((e) =>
+                  setError({ ...errorDetail(e), operation: "open" }),
+                )
+              }
+              onCopyPath={() =>
+                void navigator.clipboard
+                  .writeText(selected.fullPath)
+                  .catch((e) =>
+                    setError({ ...errorDetail(e), operation: "copy" }),
+                  )
+              }
+              onShowProperties={() =>
+                void showSnifferItemProperties(scan.id, selected.nodeId).catch(
+                  (e) => setError(errorDetail(e)),
+                )
+              }
+              onRename={() => void runAction("rename")}
+              onRecycle={() => void runAction("recycle")}
+            />
           )}
         </section>
       )}

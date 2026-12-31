@@ -1,4 +1,5 @@
 use super::*;
+use crate::hashing;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
@@ -276,7 +277,7 @@ fn synchronize_bootstraps_and_propagates_deletions_in_both_directions() {
     };
     fs::write(left.join("a"), b"content").unwrap();
     assert_eq!(run().files_copied, 1);
-    let keys = path_normalization::pair_root_keys(&left, &right).unwrap();
+    let keys = fs_identity::pair_root_keys(&left, &right).unwrap();
     let before = db.load_sync_baseline(&pair, &keys).unwrap().baseline.unwrap().revision;
     let cancelled = AtomicBool::new(false);
     let report = run_pair_impl(&db, &pair, RunOptions::default(), &cancelled, |event| {
@@ -307,7 +308,7 @@ fn prepared_for_test(
     right: Vec<FileEntry>,
 ) -> PreparedPlan {
     let root_keys =
-        path_normalization::pair_root_keys(Path::new(&pair.left_path), Path::new(&pair.right_path))
+        fs_identity::pair_root_keys(Path::new(&pair.left_path), Path::new(&pair.right_path))
             .unwrap();
     let baseline = db.load_sync_baseline(pair, &root_keys).unwrap();
     PreparedPlan {
@@ -396,7 +397,7 @@ fn reviewed_plan_rejects_new_scope_before_writing() {
     };
     db.lock().unwrap().save_pair(&pair).unwrap();
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (plan, l, r) = crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let (plan, l, r) = crate::planner::build_preview(&pair, None, &cancel).unwrap();
     let prepared = prepared_for_test(&db, &pair, plan, l, r);
     fs::write(left.join("new"), b"two").unwrap();
     let error = run_pair_impl(
@@ -414,7 +415,7 @@ fn reviewed_plan_rejects_new_scope_before_writing() {
 
 #[test]
 fn run_pair_impl_rechecks_names_when_plan_provided() {
-    use crate::commands::preview::build_preview;
+    use crate::planner::build_preview;
     use crate::scanner::with_scan_counting;
 
     let data_dir = TempDir::new().expect("tempdir");
@@ -673,7 +674,7 @@ fn cancel_mid_run_preserves_previous_snapshot_baseline() {
     assert_eq!(report.status, RunStatus::Cancelled);
     assert!(report.files_copied > 0 || report.files_deleted > 0);
 
-    let root_keys = crate::path_normalization::pair_root_keys(&left_dir, &right_dir).expect("keys");
+    let root_keys = crate::fs_identity::pair_root_keys(&left_dir, &right_dir).expect("keys");
     let baseline =
         db.lock().expect("lock").load_sync_baseline(&pair, &root_keys).expect("baseline");
     assert!(baseline.baseline.is_none(), "partial cancellation must not advance the baseline");
@@ -738,7 +739,7 @@ fn run_after_file_error(continue_on_error: bool, expected_status: RunStatus) {
     assert_eq!(items[0].path, "blocked.txt");
     assert_eq!(items[0].status, "failed");
     assert_eq!(db.get_run(&report.run_id).expect("history"), Some(report));
-    let root_keys = crate::path_normalization::pair_root_keys(&left_dir, &right_dir).unwrap();
+    let root_keys = crate::fs_identity::pair_root_keys(&left_dir, &right_dir).unwrap();
     assert!(db.load_sync_baseline(&pair, &root_keys).expect("baseline").baseline.is_none());
     assert!(db.last_synced_at_by_pair().expect("last synced").is_empty());
 }
@@ -952,8 +953,7 @@ fn echo_reconciles_folder_case_mismatch_without_recopying_unchanged_files() {
     db.lock().unwrap().save_pair(&pair).unwrap();
 
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (plan, left_pre, right_pre) =
-        crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let (plan, left_pre, right_pre) = crate::planner::build_preview(&pair, None, &cancel).unwrap();
     let prepared = prepared_for_test(&db, &pair, plan.clone(), left_pre, right_pre);
 
     if case_insensitive {
@@ -1247,8 +1247,7 @@ fn reviewed_echo_run_hashes_each_planned_file_once_during_execution() {
     db.lock().unwrap().save_pair(&pair).unwrap();
 
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (plan, left_pre, right_pre) =
-        crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let (plan, left_pre, right_pre) = crate::planner::build_preview(&pair, None, &cancel).unwrap();
     let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
 
     reset_hash_invocations();
@@ -1292,8 +1291,7 @@ fn prebuilt_fresh_run_skips_redundant_rescan_and_hashing() {
 
     let cancel = AtomicBool::new(false);
     let ((plan, left_pre, right_pre), build_scans) = with_scan_counting(|| {
-        crate::commands::preview::build_fresh_plan_observed(&pair, None, &cancel, &mut |_, _, _| {})
-            .unwrap()
+        crate::planner::build_fresh_plan_observed(&pair, None, &cancel, &mut |_, _, _| {}).unwrap()
     });
     assert_eq!(build_scans, 2);
     let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
@@ -1542,7 +1540,7 @@ fn fresh_synchronize_retains_baseline_when_post_scan_change_occurs() {
     )
     .unwrap();
     assert_eq!(init.status, RunStatus::Completed);
-    let keys = path_normalization::pair_root_keys(&left_dir, &right_dir).unwrap();
+    let keys = fs_identity::pair_root_keys(&left_dir, &right_dir).unwrap();
     let rev_before = db.load_sync_baseline(&pair, &keys).unwrap().baseline.unwrap().revision;
 
     fs::write(left_dir.join("live.txt"), b"v1").unwrap();
@@ -1592,13 +1590,8 @@ fn prebuilt_fresh_run_handles_post_scan_change_per_item_and_prefixes_path() {
     db.lock().unwrap().save_pair(&pair).unwrap();
 
     let cancel = AtomicBool::new(false);
-    let (plan, left_pre, right_pre) = crate::commands::preview::build_fresh_plan_observed(
-        &pair,
-        None,
-        &cancel,
-        &mut |_, _, _| {},
-    )
-    .unwrap();
+    let (plan, left_pre, right_pre) =
+        crate::planner::build_fresh_plan_observed(&pair, None, &cancel, &mut |_, _, _| {}).unwrap();
     let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
 
     fs::write(left_dir.join("a.txt"), b"alpha-changed-before-run").unwrap();
@@ -1645,8 +1638,7 @@ fn reviewed_run_aborts_globally_on_mid_run_source_change_even_when_continue_on_e
     db.lock().unwrap().save_pair(&pair).unwrap();
 
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
-    let (plan, left_pre, right_pre) =
-        crate::commands::preview::build_preview(&pair, None, &cancel).unwrap();
+    let (plan, left_pre, right_pre) = crate::planner::build_preview(&pair, None, &cancel).unwrap();
     let prepared = prepared_for_test(&db, &pair, plan, left_pre, right_pre);
 
     let err = run_pair_impl(

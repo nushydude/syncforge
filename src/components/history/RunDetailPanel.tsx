@@ -63,7 +63,7 @@ const selectRunDetailHistory = (s: HistoryStoreState) => ({
   pageCursor: s.pageCursor,
 });
 
-export function RunDetail() {
+export function RunDetailPanel() {
   const {
     detail,
     actionFilter,

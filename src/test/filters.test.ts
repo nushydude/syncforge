@@ -4,7 +4,7 @@ import {
   filtersToText,
   parseFilterLines,
   removeFilterPattern,
-} from "../lib/filters";
+} from "../lib/filterPatterns";
 
 describe("filter editor logic", () => {
   it("parses multiline filter input", () => {

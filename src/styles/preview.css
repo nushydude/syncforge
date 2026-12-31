@@ -1,0 +1,201 @@
+.preview-scan-progress {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: -0.25rem 0 1rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 0.5rem;
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+.preview-scan-progress p {
+  margin: 0.15rem 0 0;
+  color: #475569;
+  font-size: 0.8rem;
+}
+.preview-scan-progress > span {
+  color: #64748b;
+  font-size: 0.8rem;
+}
+/* The text grows so the elapsed time and the cancel button always sit right,
+   whether or not the elapsed counter is showing. */
+.preview-scan-text {
+  flex: 1;
+  min-width: 0;
+}
+.preview-scan-path {
+  margin: 0.15rem 0 0;
+  font-family: var(--sf-font-mono);
+  font-size: 0.75rem;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 32rem;
+}
+.preview-scan-spinner {
+  width: 1rem;
+  height: 1rem;
+  border: 2px solid #bfdbfe;
+  border-top-color: #2563eb;
+  border-radius: 50%;
+  animation: preview-spin 0.8s linear infinite;
+}
+@keyframes preview-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.preview-ready-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0 0 1rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid #bbf7d0;
+  border-radius: 0.5rem;
+  background: #f0fdf4;
+}
+.preview-ready-card p {
+  margin: 0.2rem 0 0;
+  color: #166534;
+  font-size: 0.85rem;
+}
+/* No action button, so the text should not sit against a wide empty gap. */
+.preview-ready-clean {
+  justify-content: flex-start;
+}
+.preview-back-button {
+  margin-bottom: 0.75rem;
+}
+.preview-results {
+  max-width: 60rem;
+  padding: 1rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.5rem;
+  background: #fff;
+}
+
+.preview-results-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+  margin-bottom: 1rem;
+}
+.preview-results-header h3 {
+  margin: 0.15rem 0;
+}
+.preview-eyebrow {
+  margin: 0;
+  color: #2563eb;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.preview-results-count {
+  color: #64748b;
+  font-size: 0.85rem;
+}
+.preview-results-table-wrap {
+  max-height: 30rem;
+  overflow: auto;
+}
+.preview-pagination {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 1rem;
+  margin-top: 1rem;
+  font-size: 0.85rem;
+}
+
+html[data-resolved-theme="dark"] .preview-scan-progress,
+html[data-resolved-theme="dark"] .preview-ready-card,
+html[data-resolved-theme="dark"] .preview-results {
+  background: #1e293b;
+  border-color: #475569;
+  color: #e2e8f0;
+}
+
+html[data-resolved-theme="dark"] .preview-scan-progress p,
+html[data-resolved-theme="dark"] .preview-ready-card p,
+html[data-resolved-theme="dark"] .preview-results-count,
+html[data-resolved-theme="dark"] .preview-eyebrow {
+  color: #cbd5e1;
+}
+
+.btn-icon {
+  padding: 0.125rem 0.375rem;
+  line-height: 1;
+}
+
+.error-boundary {
+  padding: 2rem;
+  text-align: center;
+}
+
+.preview-summary,
+.preview-empty {
+  margin: 0;
+  font-size: 0.875rem;
+  color: #64748b;
+}
+
+.preview-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 0.875rem;
+}
+
+.preview-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.preview-table th,
+.preview-table td {
+  padding: 0.5rem 0.625rem;
+  text-align: left;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.preview-table th {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #64748b;
+}
+
+.preview-path {
+  font-family: var(--sf-font-mono);
+  word-break: break-all;
+}
+
+.preview-detail {
+  color: #64748b;
+  font-size: 0.8rem;
+}
+
+.preview-table tr.tone-copy td:first-child {
+  color: #1d4ed8;
+}
+
+.preview-table tr.tone-delete td:first-child {
+  color: #b91c1c;
+}
+
+.preview-table tr.tone-conflict td:first-child {
+  color: #c2410c;
+}
+
+.preview-table tr.tone-rename td:first-child {
+  color: #0f766e;
+}
+
+.preview-table tr.tone-skip td:first-child {
+  color: #64748b;
+}

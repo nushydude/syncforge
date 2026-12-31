@@ -11,7 +11,7 @@ import {
   setPairFilter,
 } from "../../store/historyStore";
 import type { HistoryStoreState } from "../../store/historyStore";
-import { RunDetail } from "./RunDetail";
+import { RunDetailPanel } from "./RunDetailPanel";
 
 const selectHistoryList = (s: HistoryStoreState) => ({
   runs: s.runs,
@@ -160,7 +160,7 @@ export function HistoryView({ active = true, initialRunId }: HistoryViewProps) {
 
       <section className="history-main">
         {selectedRunId ? (
-          <RunDetail />
+          <RunDetailPanel />
         ) : (
           <div className="history-hint">
             <p>Select a run to view details and export a report.</p>
