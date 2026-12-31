@@ -1,4 +1,4 @@
-use crate::models::{ConflictPolicy, FileEntry, Filters, FolderPair, Snapshot, SyncMode};
+use crate::models::{ConflictPolicy, FileEntry, Filters, FolderPair, SyncMode};
 use crate::persistence::{new_pair_id, Database};
 use std::fs;
 use tempfile::TempDir;
@@ -279,21 +279,22 @@ fn preview_uses_snapshot_when_present() {
     })
     .expect("save");
 
-    db.save_snapshot(&Snapshot {
-        id: uuid::Uuid::new_v4().to_string(),
-        pair_id: id.clone(),
-        captured_at: 1,
-        entries: vec![FileEntry {
-            relative_path: "both.txt".into(),
-            size: 1,
-            modified_secs: 1,
-            modified_nanos: 0,
-            is_dir: false,
-            hash: None,
-            deleted: false,
-        }],
-    })
-    .expect("snapshot");
+    let legacy_entries = serde_json::to_string(&vec![FileEntry {
+        relative_path: "both.txt".into(),
+        size: 1,
+        modified_secs: 1,
+        modified_nanos: 0,
+        is_dir: false,
+        hash: None,
+        deleted: false,
+    }])
+    .unwrap();
+    let raw = rusqlite::Connection::open(data_dir.path().join("test.db")).expect("raw conn");
+    raw.execute(
+        "INSERT INTO snapshots (id, pair_id, captured_at, entries_json) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), id, 1_i64, legacy_entries],
+    )
+    .expect("legacy snapshot");
 
     let pair = db.get_pair(&id).expect("get").expect("pair");
     let plan = preview_with_db(&db, &pair).expect("preview");

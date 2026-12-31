@@ -1,4 +1,4 @@
-import type { RunItem, RunReport, RunStatus } from "../types";
+import type { RunReport, RunStatus } from "../types";
 
 export function runStatusLabel(status: RunStatus): string {
   switch (status) {
@@ -54,27 +54,6 @@ export function statsFromReport(report: RunReport): SyncStats {
     bytesTransferred: report.bytesTransferred,
     durationMs,
     errorCount: report.errors.length,
-  };
-}
-
-/** Sum bytes from per-item records (falls back to report totals when no items). */
-export function statsFromItems(report: RunReport, items: RunItem[]): SyncStats {
-  const base = statsFromReport(report);
-  if (items.length === 0) {
-    return base;
-  }
-
-  const completedItems = items.filter((item) => item.status === "completed");
-  const bytesFromItems = completedItems.reduce(
-    (sum, item) => sum + (item.bytes ?? 0),
-    0,
-  );
-
-  return {
-    ...base,
-    filesChanged: completedItems.length,
-    bytesTransferred:
-      bytesFromItems > 0 ? bytesFromItems : base.bytesTransferred,
   };
 }
 

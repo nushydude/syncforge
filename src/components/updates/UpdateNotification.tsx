@@ -4,12 +4,15 @@ import { useSettingsStore } from "../../hooks/useSettingsStore";
 import { getErrorMessage } from "../../lib/errorMessage";
 import { subscribeTauriEvent } from "../../lib/tauriEvents";
 import {
-  checkUpdateChannel,
   downloadAndInstallChannelUpdate,
   syncUpdateChannel,
   updateChannelLabel,
 } from "../../services/updateService";
 import type { UpdateChannel } from "../../types";
+import {
+  checkUpdateChannelMetadata,
+  type UpdateChannelMetadata,
+} from "./updateHelpers";
 
 interface TrayUpdateEvent {
   status: "available" | "upToDate" | "error";
@@ -17,12 +20,6 @@ interface TrayUpdateEvent {
   version?: string;
   body?: string;
   error?: string;
-}
-
-interface AvailableUpdate {
-  version: string;
-  body?: string;
-  channel: UpdateChannel;
 }
 
 type InstallStatus = "idle" | "downloading" | "installError";
@@ -36,7 +33,9 @@ export function UpdateNotification({
   initialCheckDelayMs?: number;
 } = {}) {
   const { updateChannel } = useSettingsStore();
-  const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateChannelMetadata | null>(
+    null,
+  );
   const [status, setStatus] = useState<InstallStatus>("idle");
   const [progress, setProgress] = useState(0);
   const [installError, setInstallError] = useState<string | null>(null);
@@ -48,21 +47,8 @@ export function UpdateNotification({
 
     async function refreshAvailableUpdate() {
       try {
-        const update = await checkUpdateChannel(updateChannel);
-        try {
-          if (isCancelled) return;
-          setUpdateInfo(
-            update
-              ? {
-                  version: update.version,
-                  body: update.body,
-                  channel: updateChannel,
-                }
-              : null,
-          );
-        } finally {
-          await update?.close();
-        }
+        const metadata = await checkUpdateChannelMetadata(updateChannel);
+        if (!isCancelled) setUpdateInfo(metadata);
       } catch {
         // Silent background check failure (e.g. offline or non-Tauri web preview).
       }

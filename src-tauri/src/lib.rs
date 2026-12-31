@@ -35,6 +35,13 @@ use window_state::capture_window_resize;
 
 const TRAY_ARG: &str = "--tray";
 
+pub(crate) fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn started_in_tray_from<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,

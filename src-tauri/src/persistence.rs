@@ -31,7 +31,7 @@ pub fn fail_next_run_item_batch() {
 
 use crate::duplicates::{self, DuplicateScanJob};
 use crate::models::{
-    ConflictPolicy, FileEntry, FolderPair, RunItem, RunReport, RunStatus, Snapshot, SyncBaseline,
+    ConflictPolicy, FileEntry, FolderPair, RunItem, RunReport, RunStatus, SyncBaseline,
     SyncBaselineView, SyncMode,
 };
 
@@ -47,9 +47,6 @@ pub enum PersistenceError {
 
 pub type Result<T> = std::result::Result<T, PersistenceError>;
 
-/// Maximum snapshot rows retained per folder pair (newest by `captured_at`).
-#[allow(dead_code)]
-const SNAPSHOT_RETAIN_COUNT: usize = 3;
 /// Maximum terminal run reports retained per folder pair.
 const RUN_RETAIN_PER_PAIR: i64 = 200;
 /// Soft global cap on retained `run_items` rows across historical runs.
@@ -94,15 +91,6 @@ pub trait DatabaseHandle {
         pair: &FolderPair,
         root_keys: &[String; 2],
     ) -> Result<SyncBaselineView>;
-    #[allow(dead_code)] // Retained for legacy baseline callers and tests.
-    fn save_sync_baseline(
-        &self,
-        pair: &FolderPair,
-        root_keys: &[String; 2],
-        expected_generation: &str,
-        expected_revision: Option<&str>,
-        entries: &[(FileEntry, FileEntry)],
-    ) -> Result<bool>;
     fn save_sync_baseline_and_run(
         &self,
         pair: &FolderPair,
@@ -112,10 +100,6 @@ pub trait DatabaseHandle {
         entries: &[(FileEntry, FileEntry)],
         report: &RunReport,
     ) -> Result<bool>;
-    #[allow(dead_code)] // Retained for legacy history consumers.
-    fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>>;
-    #[allow(dead_code)] // Retained for legacy snapshot tests.
-    fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()>;
     fn save_run(&self, report: &RunReport) -> Result<()>;
     fn insert_run_items(&self, items: &[RunItem]) -> Result<()>;
 }
@@ -619,7 +603,7 @@ impl Database {
         rows.collect::<std::result::Result<HashMap<_, _>, rusqlite::Error>>().map_err(Into::into)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn save_duplicate_scan(&self, job: &DuplicateScanJob) -> Result<()> {
         let result_json = job.result.as_ref().map(serde_json::to_string).transpose()?;
         self.save_duplicate_scan_json(job, result_json.as_deref()).map(|_| ())
@@ -739,10 +723,7 @@ impl Database {
         job_id: &str,
         result: &duplicates::DuplicateScanResult,
     ) -> Result<String> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         let revision = Self::write_duplicate_index(&tx, job_id, result)?;
         tx.commit()?;
         Ok(revision)
@@ -986,21 +967,6 @@ impl Database {
         Ok(changed == 1)
     }
 
-    #[allow(dead_code)]
-    fn save_snapshot_json(&self, snapshot: &Snapshot, entries_json: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (id, pair_id, captured_at, entries_json)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET pair_id = excluded.pair_id,
-                captured_at = excluded.captured_at, entries_json = excluded.entries_json",
-            params![snapshot.id, snapshot.pair_id, snapshot.captured_at, entries_json],
-        )?;
-        Self::prune_snapshots_for_pair(&tx, &snapshot.pair_id)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     fn save_run_in_tx(conn: &Connection, report: &RunReport, summary_json: &str) -> Result<bool> {
         conn.execute(
             "INSERT INTO runs (id, pair_id, started_at, finished_at, status, summary_json)
@@ -1066,10 +1032,7 @@ impl Database {
         let mode = sync_mode_to_str(pair.mode);
         let conflict_policy = conflict_policy_to_str(pair.conflict_policy);
 
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         let previous = self.get_pair(&pair.id)?;
         let scope_changed = previous.as_ref().is_none_or(|old| !same_sync_scope(old, pair));
         tx.execute(
@@ -1164,10 +1127,7 @@ impl Database {
         pair: &FolderPair,
         roots: &str,
     ) -> Result<Option<RawBaselineRow>> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
             tx.commit()?;
             return Ok(None);
@@ -1255,6 +1215,7 @@ impl Database {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn save_sync_baseline(
         &self,
         pair: &FolderPair,
@@ -1268,6 +1229,7 @@ impl Database {
         self.save_sync_baseline_json(pair, &roots, expected_generation, expected_revision, &json)
     }
 
+    #[cfg(test)]
     fn save_sync_baseline_json(
         &self,
         pair: &FolderPair,
@@ -1276,10 +1238,7 @@ impl Database {
         expected_revision: Option<&str>,
         json: &str,
     ) -> Result<bool> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
             tx.commit()?;
             return Ok(false);
@@ -1337,10 +1296,7 @@ impl Database {
         {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
             tx.commit()?;
             return Ok(false);
@@ -1381,75 +1337,6 @@ impl Database {
         rows.next()?.map(row_to_pair).transpose()
     }
 
-    #[allow(dead_code)]
-    pub fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        let entries_json = serde_json::to_string(&snapshot.entries)?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (id, pair_id, captured_at, entries_json)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                pair_id = excluded.pair_id,
-                captured_at = excluded.captured_at,
-                entries_json = excluded.entries_json",
-            params![snapshot.id, snapshot.pair_id, snapshot.captured_at, entries_json],
-        )?;
-        Self::prune_snapshots_for_pair(&tx, &snapshot.pair_id)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn prune_snapshots_for_pair(conn: &Connection, pair_id: &str) -> Result<()> {
-        let retain = SNAPSHOT_RETAIN_COUNT as i64;
-        conn.execute(
-            "DELETE FROM snapshots
-             WHERE pair_id = ?1
-               AND id NOT IN (
-                 SELECT id FROM snapshots
-                 WHERE pair_id = ?1
-                 ORDER BY captured_at DESC
-                 LIMIT ?2
-               )",
-            params![pair_id, retain],
-        )?;
-        Ok(())
-    }
-
-    pub fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, pair_id, captured_at, entries_json
-             FROM snapshots
-             WHERE pair_id = ?1
-             ORDER BY captured_at DESC
-             LIMIT 1",
-        )?;
-        let mut rows = stmt.query(params![pair_id])?;
-        if let Some(row) = rows.next()? {
-            let entries: Vec<FileEntry> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            return Ok(Some(Snapshot {
-                id: row.get(0)?,
-                pair_id: row.get(1)?,
-                captured_at: row.get(2)?,
-                entries,
-            }));
-        }
-        Ok(None)
-    }
-
-    #[allow(dead_code)] // Supports the retained legacy history facade.
-    fn latest_snapshot_json(&self, pair_id: &str) -> Result<Option<(String, String, i64, String)>> {
-        self.conn
-            .query_row(
-                "SELECT id, pair_id, captured_at, entries_json FROM snapshots
-                 WHERE pair_id = ?1 ORDER BY captured_at DESC LIMIT 1",
-                params![pair_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub fn save_run(&self, report: &RunReport) -> Result<()> {
         let summary_json = serde_json::to_string(report)?;
         self.save_run_json(report, &summary_json)
@@ -1473,7 +1360,7 @@ impl Database {
     }
 
     /// Convenience wrapper around [`Self::insert_run_items`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn insert_run_item(&self, item: &RunItem) -> Result<()> {
         self.insert_run_items(std::slice::from_ref(item))
     }
@@ -1512,7 +1399,7 @@ impl Database {
     }
 
     /// Past runs, newest first. When `pair_id` is set, only runs for that pair.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn list_runs(&self, pair_id: Option<&str>) -> Result<Vec<RunReport>> {
         self.list_run_json(pair_id)?
             .into_iter()
@@ -1520,12 +1407,7 @@ impl Database {
             .collect()
     }
 
-    fn list_run_json_filtered(
-        &self,
-        pair_id: Option<&str>,
-        hide_unchanged: bool,
-        count_all_hidden: bool,
-    ) -> Result<(Vec<RunReport>, u64)> {
+    fn list_run_json_filtered(&self, pair_id: Option<&str>) -> Result<Vec<RunReport>> {
         let mut stmt = match pair_id {
             Some(_) => self.conn.prepare(
                 "SELECT summary_json FROM runs WHERE pair_id = ?1 ORDER BY started_at DESC",
@@ -1533,21 +1415,17 @@ impl Database {
             None => self.conn.prepare("SELECT summary_json FROM runs ORDER BY started_at DESC")?,
         };
         let mut reports = Vec::new();
-        let mut hidden_unchanged = 0u64;
         let limit = HISTORY_RUNS_LIMIT as usize;
         let mut push_row = |json: String| -> Result<bool> {
             let report: RunReport = serde_json::from_str(&json)?;
             let is_unchanged = report.status == crate::models::RunStatus::Completed
                 && report.files_copied == 0
                 && report.files_deleted == 0;
-            if hide_unchanged && is_unchanged {
-                hidden_unchanged += 1;
+            if is_unchanged {
                 return Ok(false);
             }
-            if reports.len() < limit {
-                reports.push(report);
-            }
-            Ok((!hide_unchanged || !count_all_hidden) && reports.len() >= limit)
+            reports.push(report);
+            Ok(reports.len() >= limit)
         };
         match pair_id {
             Some(id) => {
@@ -1565,7 +1443,7 @@ impl Database {
                 }
             }
         }
-        Ok((reports, hidden_unchanged))
+        Ok(reports)
     }
 
     fn list_run_json(&self, pair_id: Option<&str>) -> Result<Vec<String>> {
@@ -1614,14 +1492,14 @@ impl Database {
             .map_err(Into::into)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
         self.get_run_json(run_id)?
             .map(|json| serde_json::from_str(&json).map_err(Into::into))
             .transpose()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn list_run_items(&self, run_id: &str) -> Result<Vec<RunItem>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, path, action, status, message, bytes
@@ -1767,14 +1645,6 @@ impl DatabaseManager {
     pub fn get_pair(&self, id: &str) -> Result<Option<FolderPair>> {
         self.read(|db| db.get_pair(id))
     }
-    #[allow(dead_code)] // Retained for legacy history consumers.
-    pub fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>> {
-        let raw = self.read(|db| db.latest_snapshot_json(pair_id))?;
-        raw.map(|(id, pair_id, captured_at, entries_json)| {
-            Ok(Snapshot { id, pair_id, captured_at, entries: serde_json::from_str(&entries_json)? })
-        })
-        .transpose()
-    }
     pub fn save_duplicate_scan(&self, job: &DuplicateScanJob) -> Result<()> {
         let result_json = job.result.as_ref().map(serde_json::to_string).transpose()?;
         self.write(|db| db.save_duplicate_scan_json(job, result_json.as_deref())).map(|_| ())
@@ -1854,21 +1724,8 @@ impl DatabaseManager {
         let json = self.read(|db| db.list_run_json(pair_id))?;
         json.into_iter().map(|value| serde_json::from_str(&value).map_err(Into::into)).collect()
     }
-    #[allow(dead_code)]
-    pub fn list_runs_filtered(
-        &self,
-        pair_id: Option<&str>,
-        hide_unchanged: bool,
-    ) -> Result<(Vec<RunReport>, u64)> {
-        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged, true))
-    }
-    pub fn list_runs_filtered_only(
-        &self,
-        pair_id: Option<&str>,
-        hide_unchanged: bool,
-    ) -> Result<Vec<RunReport>> {
-        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged, false))
-            .map(|(runs, _)| runs)
+    pub fn list_runs_hiding_unchanged(&self, pair_id: Option<&str>) -> Result<Vec<RunReport>> {
+        self.read(|db| db.list_run_json_filtered(pair_id))
     }
     pub fn get_run_detail_snapshot(
         &self,
@@ -1967,23 +1824,6 @@ impl DatabaseHandle for Database {
     ) -> Result<SyncBaselineView> {
         Database::load_sync_baseline(self, pair, root_keys)
     }
-    fn save_sync_baseline(
-        &self,
-        pair: &FolderPair,
-        root_keys: &[String; 2],
-        expected_generation: &str,
-        expected_revision: Option<&str>,
-        entries: &[(FileEntry, FileEntry)],
-    ) -> Result<bool> {
-        Database::save_sync_baseline(
-            self,
-            pair,
-            root_keys,
-            expected_generation,
-            expected_revision,
-            entries,
-        )
-    }
     fn save_sync_baseline_and_run(
         &self,
         pair: &FolderPair,
@@ -2002,12 +1842,6 @@ impl DatabaseHandle for Database {
             entries,
             report,
         )
-    }
-    fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>> {
-        Database::latest_snapshot(self, pair_id)
-    }
-    fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        Database::save_snapshot(self, snapshot)
     }
     fn save_run(&self, report: &RunReport) -> Result<()> {
         Database::save_run(self, report)
@@ -2036,20 +1870,6 @@ impl DatabaseHandle for DatabaseManager {
             None => Ok(SyncBaselineView { generation: None, baseline: None }),
         }
     }
-    fn save_sync_baseline(
-        &self,
-        pair: &FolderPair,
-        root_keys: &[String; 2],
-        expected_generation: &str,
-        expected_revision: Option<&str>,
-        entries: &[(FileEntry, FileEntry)],
-    ) -> Result<bool> {
-        let roots = serde_json::to_string(root_keys)?;
-        let json = serde_json::to_string(entries)?;
-        self.write(|db| {
-            db.save_sync_baseline_json(pair, &roots, expected_generation, expected_revision, &json)
-        })
-    }
     fn save_sync_baseline_and_run(
         &self,
         pair: &FolderPair,
@@ -2074,13 +1894,6 @@ impl DatabaseHandle for DatabaseManager {
             )
         })
     }
-    fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>> {
-        self.latest_snapshot(pair_id)
-    }
-    fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        let entries_json = serde_json::to_string(&snapshot.entries)?;
-        self.write(|db| db.save_snapshot_json(snapshot, &entries_json))
-    }
     fn save_run(&self, report: &RunReport) -> Result<()> {
         let summary_json = serde_json::to_string(report)?;
         self.write(|db| db.save_run_json(report, &summary_json))
@@ -2099,22 +1912,6 @@ impl DatabaseHandle for Mutex<Database> {
     ) -> Result<SyncBaselineView> {
         self.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.load_sync_baseline(pair, root_keys)
     }
-    fn save_sync_baseline(
-        &self,
-        pair: &FolderPair,
-        root_keys: &[String; 2],
-        expected_generation: &str,
-        expected_revision: Option<&str>,
-        entries: &[(FileEntry, FileEntry)],
-    ) -> Result<bool> {
-        self.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.save_sync_baseline(
-            pair,
-            root_keys,
-            expected_generation,
-            expected_revision,
-            entries,
-        )
-    }
     fn save_sync_baseline_and_run(
         &self,
         pair: &FolderPair,
@@ -2132,12 +1929,6 @@ impl DatabaseHandle for Mutex<Database> {
             entries,
             report,
         )
-    }
-    fn latest_snapshot(&self, pair_id: &str) -> Result<Option<Snapshot>> {
-        self.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.latest_snapshot(pair_id)
-    }
-    fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
-        self.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.save_snapshot(snapshot)
     }
     fn save_run(&self, report: &RunReport) -> Result<()> {
         self.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.save_run(report)

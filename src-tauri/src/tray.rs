@@ -263,7 +263,8 @@ fn collect_snapshot(app: &AppHandle, state: &AppState) -> TraySnapshot {
     let development = tauri::is_dev();
     let pairs = state.db.list_pairs().unwrap_or_default();
     let latest_run = state.db.latest_run().ok().flatten();
-    let sync_in_progress = state.sync_in_progress.lock().map(|g| g.clone()).unwrap_or_default();
+    let sync_in_progress: HashSet<String> =
+        state.active_runs.lock().map(|g| g.keys().cloned().collect()).unwrap_or_default();
     let update_status = state.tray_update_status.lock().map(|g| g.clone()).unwrap_or_default();
 
     build_snapshot(version, development, pairs, &sync_in_progress, latest_run, update_status)
@@ -512,9 +513,7 @@ pub fn refresh_tray(app: &AppHandle) {
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return;
     };
-    if let Ok(guard) = state.sync_in_progress.lock() {
-        let mut ids: Vec<String> = guard.iter().cloned().collect();
-        ids.sort();
+    if let Ok(ids) = state.active_run_ids() {
         let _ = crate::run_coordinator::emit_event(app, "sync://active-runs", &ids);
     }
     let state = Arc::clone(state.inner());

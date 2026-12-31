@@ -57,7 +57,7 @@ pub async fn save_pair(
     if pair.id.trim().is_empty() {
         pair.id = new_pair_id();
     }
-    let now = current_millis();
+    let now = crate::now_millis();
     if pair.created_at == 0 {
         pair.created_at = now;
     }
@@ -123,13 +123,6 @@ pub async fn delete_pair(
     })
     .await
     .map_err(|e| format!("delete_pair task failed: {e}"))?
-}
-
-fn current_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -48,13 +48,6 @@ pub(crate) fn admit_duplicate(
     coordinator.acquire_cancellable(WorkRequest::new(roots, false, HeavyJobKind::Duplicate), cancel)
 }
 
-fn current_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 fn save_job(state: &Arc<AppState>, job: &mut DuplicateScanJob) -> Result<(), String> {
     state.db.save_duplicate_scan(job).map_err(|error| error.to_string())?;
     if job.result.is_some() {
@@ -82,7 +75,7 @@ fn save_and_publish(
     if !force && last_progress.elapsed() < PROGRESS_INTERVAL {
         return Ok(());
     }
-    job.updated_at = current_millis();
+    job.updated_at = crate::now_millis();
     *last_progress = Instant::now();
     save_job(state, job)?;
     publish_job(app, job);
@@ -100,7 +93,7 @@ fn canonical_root(root: &str) -> Result<String, String> {
 }
 
 fn new_job(root: String, mode: DuplicateMatchMode) -> DuplicateScanJob {
-    let now = current_millis();
+    let now = crate::now_millis();
     DuplicateScanJob {
         attempt: 1,
         sequence: 0,
@@ -352,7 +345,7 @@ fn finish_job(
     job.result = result;
     job.error = error;
     job.current_path = None;
-    job.updated_at = current_millis();
+    job.updated_at = crate::now_millis();
     for _ in 0..3 {
         if let Ok(saved) = state.db.save_duplicate_terminal(job) {
             let _ = app.emit(PROGRESS_EVENT, saved);
@@ -430,7 +423,7 @@ pub async fn resume_duplicate_scan(
         return Err("That duplicate scan is already running.".into());
     }
     let root = canonical_root(&job.root)?;
-    let now = current_millis();
+    let now = crate::now_millis();
     job.root = root;
     job.attempt += 1;
     job.status = DuplicateScanStatus::Running;

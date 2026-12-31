@@ -2,6 +2,14 @@ use super::*;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+const TEMP_SUFFIX: &str = ".syncforge.tmp";
+
+fn temp_copy_path(dest: &Path) -> PathBuf {
+    let name =
+        dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    dest.with_file_name(format!("{name}{TEMP_SUFFIX}"))
+}
+
 #[test]
 fn cancelled_copy_verification_preserves_destination_and_cleans_stage() {
     let dir = TempDir::new().unwrap();
@@ -289,31 +297,6 @@ fn synchronize_bootstraps_and_propagates_deletions_in_both_directions() {
     fs::remove_file(right.join("b")).unwrap();
     assert_eq!(run().files_deleted, 1);
     assert!(!left.join("b").exists());
-}
-
-#[test]
-fn build_snapshot_entries_prefers_left_on_overlap() {
-    let left = vec![FileEntry {
-        relative_path: "a.txt".into(),
-        size: 2,
-        modified_secs: 2,
-        modified_nanos: 0,
-        is_dir: false,
-        hash: None,
-        deleted: false,
-    }];
-    let right = vec![FileEntry {
-        relative_path: "a.txt".into(),
-        size: 1,
-        modified_secs: 1,
-        modified_nanos: 0,
-        is_dir: false,
-        hash: None,
-        deleted: false,
-    }];
-    let merged = build_snapshot_entries(&left, &right);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].size, 2);
 }
 
 fn prepared_for_test(
@@ -755,7 +738,8 @@ fn run_after_file_error(continue_on_error: bool, expected_status: RunStatus) {
     assert_eq!(items[0].path, "blocked.txt");
     assert_eq!(items[0].status, "failed");
     assert_eq!(db.get_run(&report.run_id).expect("history"), Some(report));
-    assert!(db.latest_snapshot(&pair.id).expect("snapshot").is_none());
+    let root_keys = crate::path_normalization::pair_root_keys(&left_dir, &right_dir).unwrap();
+    assert!(db.load_sync_baseline(&pair, &root_keys).expect("baseline").baseline.is_none());
     assert!(db.last_synced_at_by_pair().expect("last synced").is_empty());
 }
 

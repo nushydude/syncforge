@@ -777,7 +777,7 @@ fn hash_entry<'a>(
     }
     .map(String::as_str)
     .unwrap_or(&entry.relative_path);
-    let path = join_relative(root, disk_rel);
+    let path = crate::engine::join_relative(root, disk_rel);
     let result = hashing::hash_file_with_progress(&path, |_, _| !ctx.options.cancelled())
         .map_err(|error| format!("{}: content hash failed: {error}", entry.relative_path));
     if let Err(error) = &result {
@@ -798,10 +798,6 @@ fn push_hash_warning(warnings: &mut Vec<String>, message: String) {
     }
 }
 
-fn join_relative(base: &std::path::Path, relative: &str) -> PathBuf {
-    crate::engine::join_relative(base, relative)
-}
-
 pub fn resolve_conflict_action(
     resolution: ConflictResolution,
     path: &str,
@@ -812,15 +808,9 @@ pub fn resolve_conflict_action(
         ConflictResolution::Left if left.deleted => {
             SyncAction::DeleteRight { path: path.to_string() }
         }
-        ConflictResolution::Left if right.deleted => {
-            SyncAction::CopyLeftToRight { path: path.to_string() }
-        }
         ConflictResolution::Left => SyncAction::CopyLeftToRight { path: path.to_string() },
         ConflictResolution::Right if right.deleted => {
             SyncAction::DeleteLeft { path: path.to_string() }
-        }
-        ConflictResolution::Right if left.deleted => {
-            SyncAction::CopyRightToLeft { path: path.to_string() }
         }
         ConflictResolution::Right => SyncAction::CopyRightToLeft { path: path.to_string() },
         ConflictResolution::KeepBoth => {

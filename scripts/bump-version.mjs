@@ -39,7 +39,7 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function readPackageVersions(rootDir) {
+export function readPackageVersions(rootDir) {
   const pkgPath = path.join(rootDir, "package.json");
   const cargoTomlPath = path.join(rootDir, "src-tauri", "Cargo.toml");
   const cargoLockPath = path.join(rootDir, "src-tauri", "Cargo.lock");

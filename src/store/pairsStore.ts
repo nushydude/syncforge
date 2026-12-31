@@ -1,11 +1,12 @@
-import { listen } from "@tauri-apps/api/event";
 import * as pairsApi from "../api/pairs";
 import * as previewApi from "../api/preview";
+import { getErrorMessage } from "../lib/errorMessage";
 import { validatePairForm } from "../lib/pairValidation";
 import {
   validateCronExpression,
   describeCronExpression,
 } from "../lib/scheduleParsing";
+import { createEventSubscription } from "../lib/tauriEvents";
 import type {
   ConflictPolicy,
   FolderPair,
@@ -355,7 +356,7 @@ export async function loadPairs(): Promise<void> {
           : null,
     };
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     state = {
       ...state,
       loading: false,
@@ -401,7 +402,7 @@ export function selectPair(id: string): void {
   };
   emit();
   refreshWatchWarning(state.editing);
-  void refreshScheduleDescription(state.editing);
+  refreshScheduleDescription(state.editing);
 }
 
 export function startNewPair(): void {
@@ -433,7 +434,7 @@ export function beginEdit(): void {
   };
   emit();
   refreshWatchWarning(state.editing);
-  void refreshScheduleDescription(state.editing);
+  refreshScheduleDescription(state.editing);
 }
 
 export function cancelEdit(): void {
@@ -461,41 +462,30 @@ export function markPreviewQueued(pairId: string): void {
   emit();
 }
 
-let scanProgressSubscription: Promise<void> | null = null;
-let unlistenScanProgress: (() => void) | null = null;
+const scanProgressSub = createEventSubscription<{
+  pairId: string;
+  side: string;
+  entries: number;
+  path: string;
+}>({
+  event: "preview://scan-progress",
+  rethrow: true,
+  onEvent: ({ pairId, side, entries, path }) => {
+    if (!state.previews[pairId]?.loading) {
+      return;
+    }
+    setPreview(pairId, {
+      scannedEntries: entries,
+      scanSide: side,
+      scanPath: path || null,
+    });
+    emit();
+  },
+});
 
 /** Subscribes to backend scan heartbeats so a long walk shows real progress. */
 export function ensureScanProgressListener(): Promise<void> {
-  if (scanProgressSubscription) {
-    return scanProgressSubscription;
-  }
-  scanProgressSubscription = (async () => {
-    try {
-      unlistenScanProgress = await listen<{
-        pairId: string;
-        side: string;
-        entries: number;
-        path: string;
-      }>("preview://scan-progress", (event) => {
-        const { pairId, side, entries, path } = event.payload;
-        if (!state.previews[pairId]?.loading) {
-          return;
-        }
-        setPreview(pairId, {
-          scannedEntries: entries,
-          scanSide: side,
-          scanPath: path || null,
-        });
-        emit();
-      });
-    } catch (e) {
-      unlistenScanProgress?.();
-      unlistenScanProgress = null;
-      scanProgressSubscription = null;
-      throw e;
-    }
-  })();
-  return scanProgressSubscription;
+  return scanProgressSub.ensure();
 }
 
 /**
@@ -537,7 +527,7 @@ export async function previewPairById(pair: FolderPair): Promise<void> {
     if (requestId !== previewRequestIds.get(pairId)) {
       return;
     }
-    const message = e instanceof Error ? e.message : String(e);
+    const message = getErrorMessage(e);
     // A cancelled scan is a user action, not a failure to report.
     setPreview(pairId, {
       loading: false,
@@ -591,7 +581,7 @@ export function updateEditing(patch: Partial<FolderPair>): void {
     refreshWatchWarning(editing);
   }
   if ("scheduleEnabled" in patch || "scheduleCron" in patch) {
-    void refreshScheduleDescription(editing);
+    refreshScheduleDescription(editing);
   }
 }
 
@@ -609,7 +599,7 @@ export async function pickFolderForSide(
   } catch (e) {
     state = {
       ...state,
-      error: e instanceof Error ? e.message : String(e),
+      error: getErrorMessage(e),
     };
     emit();
   }
@@ -690,7 +680,7 @@ export async function saveEditing(): Promise<boolean> {
     state = {
       ...state,
       saving: false,
-      error: e instanceof Error ? e.message : String(e),
+      error: getErrorMessage(e),
     };
     emit();
     return false;
@@ -731,7 +721,7 @@ export async function deleteSelected(): Promise<boolean> {
     state = {
       ...state,
       saving: false,
-      error: e instanceof Error ? e.message : String(e),
+      error: getErrorMessage(e),
     };
     emit();
     return false;
@@ -740,9 +730,7 @@ export async function deleteSelected(): Promise<boolean> {
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetPairsStoreForTests(): void {
-  unlistenScanProgress?.();
-  unlistenScanProgress = null;
-  scanProgressSubscription = null;
+  scanProgressSub.reset();
   previewRequestIds.clear();
   pairEditRevisions.clear();
   previewAccessOrder = [];

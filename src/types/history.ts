@@ -46,10 +46,3 @@ export type RunActionFilter =
   | "deleteRight"
   | "conflict"
   | "skip";
-
-export interface Snapshot {
-  id: string;
-  pairId: string;
-  capturedAt: number;
-  entries: import("./plan").FileEntry[];
-}

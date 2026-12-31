@@ -34,7 +34,7 @@ pub async fn set_schedule(
 
         pair.schedule_enabled = enabled;
         pair.schedule_cron = if enabled { cron } else { None };
-        pair.updated_at = current_millis();
+        pair.updated_at = crate::now_millis();
 
         let saved = state.db.save_pair(&pair).map_err(|e| {
             if matches!(e, PersistenceError::PairNotFound(_)) {
@@ -50,11 +50,4 @@ pub async fn set_schedule(
     })
     .await
     .map_err(|e| format!("set_schedule task failed: {e}"))?
-}
-
-fn current_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }

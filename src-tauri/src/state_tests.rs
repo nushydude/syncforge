@@ -131,7 +131,8 @@ fn automatic_queue_preserves_both_reasons_with_one_pair_entry() {
     assert!(enqueue_pending_watch_sync(&state, "pair-a"));
     assert!(enqueue_pending_schedule_sync(&state, "pair-a"));
     assert!(enqueue_pending_schedule_sync(&state, "pair-b"));
-    assert_eq!(state.pending_automatic_syncs.lock().unwrap().len(), 2);
+    assert_eq!(state.pending_watch_syncs.lock().unwrap().len(), 1);
+    assert_eq!(state.pending_schedule_syncs.lock().unwrap().len(), 2);
 }
 
 #[test]

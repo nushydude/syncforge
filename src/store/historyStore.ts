@@ -98,11 +98,7 @@ export async function loadHistory(
     state = {
       ...state,
       loading: false,
-      error: state.selectedRunId
-        ? state.error
-        : e instanceof Error
-          ? e.message
-          : String(e),
+      error: state.selectedRunId ? state.error : getErrorMessage(e),
     };
   }
   emit();

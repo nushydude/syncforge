@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -353,9 +353,6 @@ pub struct SnifferService {
     event_app: Mutex<Option<AppHandle>>,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
 fn sql_error(operation: &str, error: impl std::fmt::Display) -> SnifferError {
     SnifferError::new("internal", operation, true, error.to_string())
 }
@@ -452,7 +449,7 @@ fn validate_target(root: &Path, path: &Path, expected: &str) -> Result<(), Sniff
     for ancestor in path.ancestors() {
         let meta = fs::symlink_metadata(ancestor)
             .map_err(|e| SnifferError::new("staleTarget", "action", true, e.to_string()))?;
-        if is_link(ancestor, &meta) {
+        if crate::scanner::is_reparse_link(ancestor, &meta) {
             return Err(SnifferError::new(
                 "staleTarget",
                 "action",
@@ -472,10 +469,6 @@ fn validate_target(root: &Path, path: &Path, expected: &str) -> Result<(), Sniff
         ));
     }
     Ok(())
-}
-
-fn is_link(path: &Path, metadata: &fs::Metadata) -> bool {
-    crate::scanner::is_reparse_link(path, metadata)
 }
 
 impl SnifferService {
@@ -513,8 +506,8 @@ impl SnifferService {
         // Discard unpublished staged refreshes from interrupted sessions so restart never
         // restores a partial subtree stage over the previous published full-tree scan.
         conn.execute("DELETE FROM scans WHERE published = 0", [])?;
-        conn.execute("UPDATE scans SET status='failed',finished_at=?1,error='Scan interrupted when SyncForge stopped' WHERE status IN ('queued','scanning','cancelling')", [now_ms()])?;
-        conn.execute("DELETE FROM scans WHERE status NOT IN ('queued','scanning','cancelling') AND last_accessed<?1", [now_ms() - RETENTION_MS])?;
+        conn.execute("UPDATE scans SET status='failed',finished_at=?1,error='Scan interrupted when SyncForge stopped' WHERE status IN ('queued','scanning','cancelling')", [crate::now_millis()])?;
+        conn.execute("DELETE FROM scans WHERE status NOT IN ('queued','scanning','cancelling') AND last_accessed<?1", [crate::now_millis() - RETENTION_MS])?;
         conn.execute("DELETE FROM scans WHERE id IN (SELECT id FROM scans WHERE status NOT IN ('queued','scanning','cancelling') ORDER BY last_accessed DESC LIMIT -1 OFFSET 8)", [])?;
         conn.execute("DELETE FROM issues WHERE scan_id NOT IN (SELECT id FROM scans)", [])?;
         conn.execute(
@@ -640,7 +633,7 @@ impl SnifferService {
         }
         let id = Uuid::new_v4().to_string();
         let generation_id = Uuid::new_v4().to_string();
-        let now = now_ms();
+        let now = crate::now_millis();
         let snapshot = ScanSnapshot {
             id: id.clone(),
             generation_id: generation_id.clone(),
@@ -779,7 +772,7 @@ impl SnifferService {
         let displayed = self.displayed.lock().map_err(|e| sql_error("retention", e))?.clone();
         let mut protected = {
             let mut actions = self.actions.lock().map_err(|e| sql_error("retention", e))?;
-            actions.retain(|_, action| action.review.expires_at >= now_ms());
+            actions.retain(|_, action| action.review.expires_at >= crate::now_millis());
             actions.values().map(|action| action.scan_id.clone()).collect::<Vec<_>>()
         };
         protected.extend(
@@ -816,7 +809,7 @@ impl SnifferService {
                 {
                     continue;
                 }
-                if count > maximum || accessed < now_ms() - RETENTION_MS {
+                if count > maximum || accessed < crate::now_millis() - RETENTION_MS {
                     db.execute("DELETE FROM issues WHERE scan_id=?1", [&id])
                         .map_err(|e| sql_error("retention", e))?;
                     db.execute("DELETE FROM pending_directories WHERE scan_id=?1", [&id])
@@ -1146,7 +1139,7 @@ impl SnifferService {
             }
             // A queued directory may have been replaced since indexing it.
             let entries = fs::symlink_metadata(&dir).and_then(|metadata| {
-                if is_link(&dir, &metadata) {
+                if crate::scanner::is_reparse_link(&dir, &metadata) {
                     Err(std::io::Error::other(
                         "Directory became a link or reparse point and was not followed",
                     ))
@@ -1380,7 +1373,7 @@ impl SnifferService {
                 return Ok(());
             }
         };
-        if is_link(path, &meta) {
+        if crate::scanner::is_reparse_link(path, &meta) {
             Self::insert_node_in_batch(
                 db, scan_id, parent, parent_key, depth, path, "link", 0, &meta, "excluded",
                 counters,
@@ -1604,41 +1597,14 @@ impl SnifferService {
         &self,
         scan_id: &str,
         node: Option<i64>,
-        category: &str,
+        category: &'static str,
         path: &Path,
         error: &std::io::Error,
     ) -> Result<(), SnifferError> {
-        let mut jobs = self.jobs.lock().map_err(|e| sql_error("scan", e))?;
-        let job = jobs.get_mut(scan_id).ok_or_else(|| sql_error("scan", "missing job"))?;
-        job.snapshot.issue_count = job
-            .snapshot
-            .issue_count
-            .parse::<u64>()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| {
-                SnifferError::new("resourceLimit", "scan", false, "Issue counter overflowed.")
-            })?
-            .to_string();
-        if category != "skippedLink" {
-            job.snapshot.coverage_complete = false;
-        }
-        let count = job.snapshot.issue_count.parse::<i64>().unwrap_or(0);
-        drop(jobs);
-        if category != "skippedLink" {
-            self.db
-                .lock()
-                .map_err(|e| sql_error("scan", e))?
-                .execute(
-                    "UPDATE nodes SET state='unreadable',own_incomplete=1 WHERE scan_id=?1 AND id=?2",
-                    params![scan_id, node],
-                )
-                .map_err(|e| sql_error("scan", e))?;
-        }
-        if count <= ISSUE_DETAIL_LIMIT {
-            self.db.lock().map_err(|e|sql_error("scan",e))?.execute("INSERT INTO issues(scan_id,node_id,category,path_display,code,message)VALUES(?1,?2,?3,?4,?5,?6)",params![scan_id,node,category,display(path),error.raw_os_error().map(|v|v.to_string()),error.to_string()]).map_err(|e|sql_error("scan",e))?;
-        }
-        Ok(())
+        self.record_batch_issues(
+            scan_id,
+            &[BatchIssue::from_io(node, category, path.to_path_buf(), error)],
+        )
     }
 
     fn update_job_quiet(&self, id: &str, f: impl FnOnce(&mut ScanSnapshot)) {
@@ -1695,7 +1661,7 @@ impl SnifferService {
                 } else {
                     j.snapshot.status = status
                 }
-                j.snapshot.finished_at = Some(now_ms());
+                j.snapshot.finished_at = Some(crate::now_millis());
                 if j.snapshot.status != ScanStatus::Completed {
                     j.snapshot.coverage_complete = false;
                 }
@@ -1725,7 +1691,7 @@ impl SnifferService {
     }
 
     fn persist_snapshot_conn(db: &Connection, s: &ScanSnapshot) -> Result<(), SnifferError> {
-        db.execute("UPDATE scans SET root_node_id=?2,status=?3,revision=?4,files=?5,folders=?6,bytes=?7,issues=?8,coverage=?9,stale=?10,current_directory=?11,finished_at=?12,error=?13,last_accessed=?14 WHERE id=?1",params![s.id,s.root_node_id.as_deref().and_then(|v|v.parse::<i64>().ok()),status_text(&s.status),s.revision as i64,s.files_visited.parse::<i64>().unwrap_or(i64::MAX),s.folders_visited.parse::<i64>().unwrap_or(i64::MAX),s.logical_bytes.parse::<i64>().unwrap_or(i64::MAX),s.issue_count.parse::<i64>().unwrap_or(i64::MAX),s.coverage_complete,s.stale,s.current_directory,s.finished_at,s.error.as_ref().map(|e|e.message.clone()),now_ms()]).map_err(|e|sql_error("scan",e))?;
+        db.execute("UPDATE scans SET root_node_id=?2,status=?3,revision=?4,files=?5,folders=?6,bytes=?7,issues=?8,coverage=?9,stale=?10,current_directory=?11,finished_at=?12,error=?13,last_accessed=?14 WHERE id=?1",params![s.id,s.root_node_id.as_deref().and_then(|v|v.parse::<i64>().ok()),status_text(&s.status),s.revision as i64,s.files_visited.parse::<i64>().unwrap_or(i64::MAX),s.folders_visited.parse::<i64>().unwrap_or(i64::MAX),s.logical_bytes.parse::<i64>().unwrap_or(i64::MAX),s.issue_count.parse::<i64>().unwrap_or(i64::MAX),s.coverage_complete,s.stale,s.current_directory,s.finished_at,s.error.as_ref().map(|e|e.message.clone()),crate::now_millis()]).map_err(|e|sql_error("scan",e))?;
         Ok(())
     }
 
@@ -1812,8 +1778,11 @@ impl SnifferService {
             .parse::<i64>()
             .map_err(|_| SnifferError::new("notFound", "query", false, "Invalid directory."))?;
         let db = self.db.lock().map_err(|e| sql_error("query", e))?;
-        db.execute("UPDATE scans SET last_accessed=?2 WHERE id=?1", params![q.scan_id, now_ms()])
-            .map_err(|e| sql_error("query", e))?;
+        db.execute(
+            "UPDATE scans SET last_accessed=?2 WHERE id=?1",
+            params![q.scan_id, crate::now_millis()],
+        )
+        .map_err(|e| sql_error("query", e))?;
         let dir_key: String = db
             .query_row(
                 "SELECT path_key FROM nodes WHERE scan_id=?1 AND id=?2 AND kind='directory'",
@@ -2187,7 +2156,7 @@ impl SnifferService {
         } else {
             None
         };
-        let expires = now_ms() + ACTION_TTL_MS;
+        let expires = crate::now_millis() + ACTION_TTL_MS;
         let token = Uuid::new_v4().to_string();
         let review = ActionReview {
             token: token.clone(),
@@ -2198,7 +2167,7 @@ impl SnifferService {
             expires_at: expires,
         };
         let mut actions = self.actions.lock().map_err(|e| sql_error("action", e))?;
-        actions.retain(|_, action| action.review.expires_at >= now_ms());
+        actions.retain(|_, action| action.review.expires_at >= crate::now_millis());
         actions.insert(
             token,
             PreparedAction {
@@ -2230,7 +2199,7 @@ impl SnifferService {
                     )
                 },
             )?;
-        if now_ms() > action.review.expires_at {
+        if crate::now_millis() > action.review.expires_at {
             return Err(SnifferError::new("expired", "action", false, "Action review expired."));
         }
         self.validate_generation(&action.scan_id, &action.generation_id)?;
@@ -2244,7 +2213,7 @@ impl SnifferService {
             .map_err(|e| sql_error("action", e))?;
         let _publication = self.publication.lock().map_err(|e| sql_error("action", e))?;
         self.validate_generation(&action.scan_id, &action.generation_id)?;
-        if now_ms() > action.review.expires_at {
+        if crate::now_millis() > action.review.expires_at {
             return Err(SnifferError::new(
                 "expired",
                 "action",
@@ -2475,7 +2444,7 @@ fn safe_rename(
         let handle = open_identity(ancestor, true, false)
             .map_err(|e| SnifferError::new("staleTarget", "rename", true, e.to_string()))?;
         let meta = handle.metadata().map_err(|e| sql_error("rename", e))?;
-        if is_link(ancestor, &meta) {
+        if crate::scanner::is_reparse_link(ancestor, &meta) {
             return Err(SnifferError::new(
                 "staleTarget",
                 "rename",

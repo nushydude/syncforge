@@ -14,19 +14,12 @@ use crate::path_normalization;
 use crate::persistence::DatabaseHandle;
 use crate::scanner::{
     apply_renames_to_path, assert_destructive_scan_allowed, reconcile_name_mapping_cancellable,
-    rename_pairs_for_side, scan_directory_observed, CaseRenameSide, ScanIntegrity,
+    scan_directory_observed, CaseRenameSide, ScanIntegrity,
 };
 use crate::state::{
     canonical_job_roots, AppState, HeavyJobKind, HeavyJobPermit, WorkCoordinator, WorkRequest,
     PREVIEW_PAGE_MAX,
 };
-
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 pub(crate) fn config_fingerprint(pair: &FolderPair) -> String {
     let encoded = serde_json::to_vec(pair).unwrap_or_default();
@@ -42,7 +35,7 @@ fn preview_summary(
     let mut action_counts = std::collections::HashMap::new();
     let mut conflict_count = 0;
     for action in &plan.actions {
-        let kind = crate::engine::action_kind(action).to_string();
+        let kind = action.kind().to_string();
         *action_counts.entry(kind).or_insert(0) += 1;
         if matches!(action, SyncAction::Conflict { .. }) {
             conflict_count += 1;
@@ -273,14 +266,12 @@ fn build_preview_inner(
         return Err("Preview requires attention: a content hash could not be read safely. Fix access and preview again.".into());
     }
     if populate_action_hashes {
-        let left_renames = rename_pairs_for_side(&plan.actions, true);
-        let right_renames = rename_pairs_for_side(&plan.actions, false);
         let mut preview_hash_files = 0;
         populate_preview_hashes_for_actions(
             &mut left_scan.entries,
             Path::new(&left_path),
             &plan.actions,
-            &left_renames,
+            &left_renames_planned,
             &mut preview_hash_files,
             cancel,
             pair.continue_on_error.then_some(&mut plan.preview_file_errors),
@@ -291,7 +282,7 @@ fn build_preview_inner(
             &mut right_scan.entries,
             Path::new(&right_path),
             &plan.actions,
-            &right_renames,
+            &right_renames_planned,
             &mut preview_hash_files,
             cancel,
             pair.continue_on_error.then_some(&mut plan.preview_file_errors),
@@ -450,7 +441,7 @@ pub async fn preview_pair(
         };
         let (plan, left_preconditions, right_preconditions) =
             build_preview_observed(&pair, baseline.baseline.as_ref(), &cancel, &mut reporter)?;
-        let created_at = now_millis();
+        let created_at = crate::now_millis();
         let fingerprint = config_fingerprint(&pair);
         let mut summary = preview_summary(&plan, String::new(), fingerprint.clone(), created_at);
         let mut previews = app_state.preview_plans.lock().map_err(|e| e.to_string())?;
@@ -527,7 +518,7 @@ pub fn get_preview_actions(
         &fingerprint,
         cursor.unwrap_or(0),
         limit,
-        now_millis(),
+        crate::now_millis(),
     )
 }
 
@@ -546,7 +537,7 @@ pub fn get_preview_conflicts(
         &fingerprint,
         cursor.unwrap_or(0),
         limit.unwrap_or(PREVIEW_PAGE_MAX),
-        now_millis(),
+        crate::now_millis(),
     )
 }
 
