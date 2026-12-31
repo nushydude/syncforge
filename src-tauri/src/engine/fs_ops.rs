@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::fs_identity;
 use crate::hashing;
 use crate::models::SyncAction;
+#[cfg(windows)]
 use crate::path_normalization;
 
 const COPY_BUFFER_BYTES: usize = 256 * 1024;

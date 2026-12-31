@@ -393,7 +393,6 @@ pub(super) fn safe_rename(
     Ok(())
 }
 
-#[derive(Default)]
 #[cfg(not(windows))]
 pub(super) fn safe_rename(
     _root: &Path,

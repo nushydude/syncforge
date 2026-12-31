@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) use reviewed::{handoff_reviewed_with, recycle_reviewed_with};
 #[cfg(test)]
 pub use scan::find_duplicates;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use scan::physical_file_identity;
 pub(crate) use scan::{find_duplicates_with_progress, CandidateFile};
 

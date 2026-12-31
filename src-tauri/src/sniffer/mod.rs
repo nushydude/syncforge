@@ -18,8 +18,10 @@ use uuid::Uuid;
 use crate::run_coordinator::retry_pending_syncs;
 use crate::state::AppState;
 
+#[cfg(all(test, windows))]
+use actions::safe_rename;
 #[cfg(test)]
-use actions::{fingerprint, safe_rename, validate_name};
+use actions::{fingerprint, validate_name};
 use db::{
     bytes_path, configure_sniffer_connection, display, path_bytes, row_snapshot, sql_error,
     SnifferDb,

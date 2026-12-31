@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
