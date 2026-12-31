@@ -63,6 +63,60 @@ fn windows_handle_file_id(file: &File) -> Option<(u64, [u8; 16])> {
     None
 }
 
+#[cfg(windows)]
+fn file_attribute_tag(
+    file: &File,
+) -> Option<windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } != 0;
+    ok.then_some(tag_info)
+}
+
+#[cfg(windows)]
+fn reopen_cloud_placeholder(path: &Path, probe: File, tag_supported: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+    let expected_id = windows_handle_file_id(&probe);
+    drop(probe);
+    let hydrated = File::open(path)?;
+    if tag_supported {
+        if let Some(tag_info) = file_attribute_tag(&hydrated) {
+            if tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && tag_info.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0
+            {
+                return Err(io::Error::other("refusing to open reparse point link"));
+            }
+        }
+    }
+    let meta = hydrated.metadata()?;
+    if meta.file_type().is_symlink()
+        || (!tag_supported && crate::scanner::is_reparse_link(path, &meta))
+        || !meta.is_file()
+    {
+        return Err(io::Error::other("not a regular file"));
+    }
+    if let Some(expected) = expected_id {
+        if windows_handle_file_id(&hydrated) != Some(expected) {
+            return Err(io::Error::other(
+                "file identity changed while reopening cloud placeholder",
+            ));
+        }
+    }
+    Ok(hydrated)
+}
+
 /// Opens a regular file without following symbolic links or Windows name-surrogate reparse points.
 /// Non-surrogate Windows cloud placeholders (OneDrive / Google Drive) are re-opened normally
 /// without `FILE_FLAG_OPEN_REPARSE_POINT` after handle-level verification so `ReadFile` hydrates
@@ -71,10 +125,8 @@ pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
         };
         const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
@@ -83,53 +135,12 @@ pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
 
-        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
-        let got_tag = unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileAttributeTagInfo,
-                (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            )
-        } != 0;
-
-        if got_tag {
+        if let Some(tag_info) = file_attribute_tag(&file) {
             if tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 if tag_info.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
                     return Err(io::Error::other("refusing to open reparse point link"));
                 }
-                // Non-surrogate reparse point (e.g. cloud placeholder): re-open without
-                // FILE_FLAG_OPEN_REPARSE_POINT so ReadFile streams/hydrates file content,
-                // then confirm the handle still refers to the same non-surrogate file.
-                let expected_id = windows_handle_file_id(&file);
-                drop(file);
-                let hydrated = File::open(path)?;
-                let mut check_tag = FILE_ATTRIBUTE_TAG_INFO::default();
-                if unsafe {
-                    GetFileInformationByHandleEx(
-                        hydrated.as_raw_handle(),
-                        FileAttributeTagInfo,
-                        (&mut check_tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-                        std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-                    )
-                } != 0
-                    && check_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                    && check_tag.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0
-                {
-                    return Err(io::Error::other("refusing to open reparse point link"));
-                }
-                if let Some(expected) = expected_id {
-                    if windows_handle_file_id(&hydrated) != Some(expected) {
-                        return Err(io::Error::other(
-                            "file identity changed while reopening cloud placeholder",
-                        ));
-                    }
-                }
-                let meta = hydrated.metadata()?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(io::Error::other("not a regular file"));
-                }
-                return Ok(hydrated);
+                return reopen_cloud_placeholder(path, file, true);
             }
             let meta = file.metadata()?;
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -147,24 +158,7 @@ pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
             if crate::scanner::is_reparse_link(path, &meta) {
                 return Err(io::Error::other("refusing to open reparse point link"));
             }
-            let expected_id = windows_handle_file_id(&file);
-            drop(file);
-            let hydrated = File::open(path)?;
-            let hydrated_meta = hydrated.metadata()?;
-            if hydrated_meta.file_type().is_symlink()
-                || crate::scanner::is_reparse_link(path, &hydrated_meta)
-                || !hydrated_meta.is_file()
-            {
-                return Err(io::Error::other("not a regular file"));
-            }
-            if let Some(expected) = expected_id {
-                if windows_handle_file_id(&hydrated) != Some(expected) {
-                    return Err(io::Error::other(
-                        "file identity changed while reopening cloud placeholder",
-                    ));
-                }
-            }
-            return Ok(hydrated);
+            return reopen_cloud_placeholder(path, file, false);
         }
         if !meta.is_file() {
             return Err(io::Error::other("not a regular file"));
@@ -269,6 +263,19 @@ pub fn hash_file_with_progress(
     })
 }
 
+fn hash_window(file: &mut File, hasher: &mut blake3::Hasher, buffer: &mut [u8]) -> io::Result<()> {
+    let mut remaining = buffer.len();
+    while remaining > 0 {
+        let read = file.read(&mut buffer[..remaining])?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read;
+    }
+    Ok(())
+}
+
 /// Fast partial BLAKE3 digest (first 16 KiB + last 16 KiB) used to prune
 /// same-size duplicate candidates before committing to a full-file hash.
 pub fn hash_file_partial(
@@ -297,28 +304,12 @@ pub fn hash_file_partial(
         return Ok(hasher.finalize().to_hex().to_string());
     }
 
-    let mut remaining = PARTIAL_HASH_WINDOW as usize;
-    while remaining > 0 {
-        let read = file.read(&mut buffer[..remaining])?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        remaining -= read;
-    }
+    hash_window(&mut file, &mut hasher, &mut buffer)?;
     if !on_progress() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     file.seek(SeekFrom::Start(size - PARTIAL_HASH_WINDOW))?;
-    let mut tail_remaining = PARTIAL_HASH_WINDOW as usize;
-    while tail_remaining > 0 {
-        let read = file.read(&mut buffer[..tail_remaining])?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        tail_remaining -= read;
-    }
+    hash_window(&mut file, &mut hasher, &mut buffer)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 

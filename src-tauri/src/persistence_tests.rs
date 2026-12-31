@@ -1358,7 +1358,7 @@ fn prune_excess_run_items_preserves_running_and_newest_run_and_summaries() {
         db.insert_run_items(&items).expect("insert items");
     }
 
-    assert!(Database::prune_excess_run_items_in_tx(&db.conn, 6).expect("prune"));
+    assert!(Database::prune_excess_run_items(&db.conn, 6, None).expect("prune"));
     // Oldest + middle items pruned, newest + active preserved, and all 4 summary rows retained.
     assert_eq!(db.list_run_items("oldest").unwrap().len(), 0);
     assert_eq!(db.list_run_items("middle").unwrap().len(), 0);

@@ -351,16 +351,7 @@ fn populate_preview_hashes_for_actions(
             std::borrow::Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
         };
         let under_deleted_directory = !deleted_directories.is_empty()
-            && projected
-                .split('/')
-                .scan(String::new(), |prefix, part| {
-                    if !prefix.is_empty() {
-                        prefix.push('/');
-                    }
-                    prefix.push_str(part);
-                    Some(deleted_directories.contains(prefix.as_str()))
-                })
-                .any(|is_match| is_match);
+            && crate::scanner::has_ancestor_in(&deleted_directories, projected.as_ref());
         let is_selected = paths.contains(projected.as_ref()) || under_deleted_directory;
         if !is_selected || entry.is_dir || entry.size == 0 || entry.hash.is_some() {
             continue;

@@ -60,26 +60,6 @@ fn configure_sniffer_connection(conn: &Connection) -> Result<(), rusqlite::Error
     )
 }
 
-fn reclaim_sniffer_pages(conn: &Connection, max_pages: usize) {
-    if !conn.is_autocommit() {
-        return;
-    }
-    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
-    if freelist > 0 && max_pages > 0 {
-        if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
-            if let Ok(mut rows) = stmt.query([]) {
-                for _ in 0..max_pages {
-                    match rows.next() {
-                        Ok(Some(_)) => {}
-                        _ => break,
-                    }
-                }
-            }
-        }
-    }
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
-}
-
 impl SnifferDb {
     fn new(path: PathBuf, conn: Option<Connection>) -> Self {
         Self { path, conn: Mutex::new(conn) }
@@ -450,20 +430,8 @@ fn open_identity(
         .open(path)
 }
 #[cfg(windows)]
-fn handle_identity(file: &fs::File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
-}
-#[cfg(windows)]
 fn file_identity(path: &Path) -> std::io::Result<String> {
-    handle_identity(&open_identity(path, false, false)?)
+    crate::path_normalization::windows_handle_identity(&open_identity(path, false, false)?)
 }
 #[cfg(unix)]
 fn file_identity(path: &Path) -> std::io::Result<String> {
@@ -506,35 +474,8 @@ fn validate_target(root: &Path, path: &Path, expected: &str) -> Result<(), Sniff
     Ok(())
 }
 
-#[cfg(windows)]
-fn reparse_tag(path: &Path) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    unsafe { FindClose(handle) };
-    Some(data.dwReserved0)
-}
 fn is_link(path: &Path, metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-            && reparse_tag(path).map(|tag| tag & 0x2000_0000 != 0).unwrap_or(metadata.is_dir())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        false
-    }
+    crate::scanner::is_reparse_link(path, metadata)
 }
 
 impl SnifferService {
@@ -588,7 +529,7 @@ impl SnifferService {
                 let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
             }
         }
-        reclaim_sniffer_pages(&conn, 16_384);
+        crate::persistence::Database::reclaim_sqlite_pages(&conn, 16_384, true);
         let has_scans: bool =
             conn.query_row("SELECT EXISTS(SELECT 1 FROM scans)", [], |row| row.get(0))?;
         let db = SnifferDb::new(db_path.clone(), Some(conn));
@@ -889,7 +830,7 @@ impl SnifferService {
             let freelist: i64 =
                 db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
             if !removed.is_empty() || freelist > 0 {
-                reclaim_sniffer_pages(&db, 16_384);
+                crate::persistence::Database::reclaim_sqlite_pages(&db, 16_384, true);
             }
             self.has_scans.store(count > 0, Ordering::Release);
             removed
@@ -1314,16 +1255,40 @@ impl SnifferService {
             if self.index_bytes() > INDEX_BUDGET_BYTES {
                 return Err(SnifferError::new("resourceLimit", "scan", false, "Folder Sniffer's index budget was reached. Committed partial results were retained."));
             }
-            for child in batch.drain(..) {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                match child {
-                    Ok(path) => self.index_child(scan, parent, depth, &path)?,
-                    Err(error) => {
-                        self.add_issue(scan, Some(parent), "unreadableDirectory", dir, &error)?
+            let mut batch_counters = BatchCounters::default();
+            let mut batch_issues: Vec<BatchIssue> = Vec::new();
+            {
+                let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
+                let parent_key: String = db
+                    .query_row("SELECT path_key FROM nodes WHERE id=?1", [parent], |r| r.get(0))
+                    .map_err(|e| sql_error("scan", e))?;
+                for child in batch.drain(..) {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match child {
+                        Ok(path) => Self::index_child_in_batch(
+                            &db,
+                            scan,
+                            parent,
+                            &parent_key,
+                            depth,
+                            &path,
+                            &mut batch_counters,
+                            &mut batch_issues,
+                        )?,
+                        Err(error) => batch_issues.push(BatchIssue::from_io(
+                            Some(parent),
+                            "unreadableDirectory",
+                            dir.to_path_buf(),
+                            &error,
+                        )),
                     }
                 }
+            }
+            self.apply_batch_counters(scan, batch_counters)?;
+            if !batch_issues.is_empty() {
+                self.record_batch_issues(scan, &batch_issues)?;
             }
             self.aggregate_ancestors(scan, parent)?;
             if cancel.load(Ordering::Acquire) {
@@ -1392,29 +1357,41 @@ impl SnifferService {
         main.saturating_add(wal)
     }
 
-    fn index_child(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn index_child_in_batch(
+        db: &Connection,
         scan_id: &str,
         parent: i64,
+        parent_key: &str,
         depth: i64,
         path: &Path,
+        counters: &mut BatchCounters,
+        issues: &mut Vec<BatchIssue>,
     ) -> Result<(), SnifferError> {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) => {
-                self.add_issue(scan_id, Some(parent), "unreadableMetadata", path, &e)?;
+                issues.push(BatchIssue::from_io(
+                    Some(parent),
+                    "unreadableMetadata",
+                    path.to_path_buf(),
+                    &e,
+                ));
                 return Ok(());
             }
         };
         if is_link(path, &meta) {
-            self.insert_node(scan_id, parent, depth, path, "link", 0, &meta, "excluded")?;
-            self.add_issue(
-                scan_id,
-                Some(parent),
-                "skippedLink",
-                path,
-                &std::io::Error::other("Filesystem link was not followed"),
+            Self::insert_node_in_batch(
+                db, scan_id, parent, parent_key, depth, path, "link", 0, &meta, "excluded",
+                counters,
             )?;
+            issues.push(BatchIssue {
+                node: Some(parent),
+                category: "skippedLink",
+                path: path.to_path_buf(),
+                code: None,
+                message: "Filesystem link was not followed".into(),
+            });
             return Ok(());
         }
         let kind = if meta.is_dir() {
@@ -1425,48 +1402,52 @@ impl SnifferService {
             "unsupported"
         };
         let size = if meta.is_file() { meta.len() } else { 0 };
-        let node = self.insert_node(
+        let node = Self::insert_node_in_batch(
+            db,
             scan_id,
             parent,
+            parent_key,
             depth,
             path,
             kind,
             size,
             &meta,
             if kind == "unsupported" { "excluded" } else { "complete" },
+            counters,
         )?;
         if kind == "directory" {
-            self.db
-                .lock()
-                .map_err(|e| sql_error("scan", e))?
-                .execute(
-                    "INSERT INTO pending_directories VALUES(?1,?2,?3,?4)",
-                    params![scan_id, node, path_bytes(path), depth],
-                )
+            let mut pending_stmt = db
+                .prepare_cached("INSERT INTO pending_directories VALUES(?1,?2,?3,?4)")
+                .map_err(|e| sql_error("scan", e))?;
+            pending_stmt
+                .execute(params![scan_id, node, path_bytes(path), depth])
                 .map_err(|e| sql_error("scan", e))?;
         }
         if kind == "unsupported" {
-            self.add_issue(
-                scan_id,
-                Some(node),
-                "unsupportedType",
-                path,
-                &std::io::Error::other("Unsupported filesystem entry"),
-            )?;
+            issues.push(BatchIssue {
+                node: Some(node),
+                category: "unsupportedType",
+                path: path.to_path_buf(),
+                code: None,
+                message: "Unsupported filesystem entry".into(),
+            });
         }
         Ok(())
     }
+
     #[allow(clippy::too_many_arguments)]
-    fn insert_node(
-        &self,
+    fn insert_node_in_batch(
+        db: &Connection,
         scan_id: &str,
         parent: i64,
+        parent_key: &str,
         depth: i64,
         path: &Path,
         kind: &str,
         size: u64,
         meta: &fs::Metadata,
         state: &str,
+        counters: &mut BatchCounters,
     ) -> Result<i64, SnifferError> {
         let indexed_size = i64::try_from(size).map_err(|_| {
             SnifferError::new(
@@ -1482,36 +1463,72 @@ impl SnifferService {
         } else {
             None
         };
-        let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
-        let parent_key: String = db
-            .query_row("SELECT path_key FROM nodes WHERE id=?1", [parent], |r| r.get(0))
+        let mut insert_stmt = db
+            .prepare_cached(
+                "INSERT INTO nodes(scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,modified_at,state,fingerprint,extension) VALUES(?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,?12,?13)",
+            )
             .map_err(|e| sql_error("scan", e))?;
-        db.execute("INSERT INTO nodes(scan_id,parent_id,name_display,path_display,path_native,path_key,depth,kind,size,files,modified_at,state,fingerprint,extension) VALUES(?1,?2,?3,?4,?5,'',?6,?7,?8,?9,?10,?11,?12,?13)",params![scan_id,parent,name,display(path),path_bytes(path),depth,kind,indexed_size,if kind=="file"{1}else{0},modified_ms(meta),if kind == "directory" { "scanning" } else { state },fingerprint(path, meta),ext]).map_err(|e|sql_error("scan",e))?;
+        insert_stmt
+            .execute(params![
+                scan_id,
+                parent,
+                name,
+                display(path),
+                path_bytes(path),
+                depth,
+                kind,
+                indexed_size,
+                if kind == "file" { 1 } else { 0 },
+                modified_ms(meta),
+                if kind == "directory" { "scanning" } else { state },
+                fingerprint(path, meta),
+                ext
+            ])
+            .map_err(|e| sql_error("scan", e))?;
         let id = db.last_insert_rowid();
-        db.execute(
-            "UPDATE nodes SET path_key=?2 WHERE id=?1",
-            params![id, format!("{}{}/", parent_key, id)],
-        )
-        .map_err(|e| sql_error("scan", e))?;
-        drop(db);
-        self.update_counters(scan_id, kind, size)?;
+        let mut key_stmt = db
+            .prepare_cached("UPDATE nodes SET path_key=?2 WHERE id=?1")
+            .map_err(|e| sql_error("scan", e))?;
+        key_stmt
+            .execute(params![id, format!("{}{}/", parent_key, id)])
+            .map_err(|e| sql_error("scan", e))?;
+        if kind == "file" {
+            counters.files = counters.files.checked_add(1).ok_or_else(|| {
+                SnifferError::new("resourceLimit", "scan", false, "File counter overflowed.")
+            })?;
+            counters.bytes = counters.bytes.checked_add(size).ok_or_else(|| {
+                SnifferError::new("resourceLimit", "scan", false, "Logical byte total overflowed.")
+            })?;
+        } else if kind == "directory" {
+            counters.folders = counters.folders.checked_add(1).ok_or_else(|| {
+                SnifferError::new("resourceLimit", "scan", false, "Folder counter overflowed.")
+            })?;
+        }
         Ok(id)
     }
-    fn update_counters(&self, scan_id: &str, kind: &str, size: u64) -> Result<(), SnifferError> {
+
+    fn apply_batch_counters(
+        &self,
+        scan_id: &str,
+        counters: BatchCounters,
+    ) -> Result<(), SnifferError> {
+        if counters.files == 0 && counters.folders == 0 && counters.bytes == 0 {
+            return Ok(());
+        }
         let mut jobs = self.jobs.lock().map_err(|e| sql_error("scan", e))?;
         let snapshot =
             &mut jobs.get_mut(scan_id).ok_or_else(|| sql_error("scan", "missing job"))?.snapshot;
-        if kind == "file" {
+        if counters.files > 0 {
             let files = snapshot.files_visited.parse::<u64>().unwrap_or(0);
             let bytes = snapshot.logical_bytes.parse::<u64>().unwrap_or(0);
             snapshot.files_visited = files
-                .checked_add(1)
+                .checked_add(counters.files)
                 .ok_or_else(|| {
                     SnifferError::new("resourceLimit", "scan", false, "File counter overflowed.")
                 })?
                 .to_string();
             snapshot.logical_bytes = bytes
-                .checked_add(size)
+                .checked_add(counters.bytes)
                 .ok_or_else(|| {
                     SnifferError::new(
                         "resourceLimit",
@@ -1521,14 +1538,65 @@ impl SnifferService {
                     )
                 })?
                 .to_string();
-        } else if kind == "directory" {
+        }
+        if counters.folders > 0 {
             let folders = snapshot.folders_visited.parse::<u64>().unwrap_or(0);
             snapshot.folders_visited = folders
-                .checked_add(1)
+                .checked_add(counters.folders)
                 .ok_or_else(|| {
                     SnifferError::new("resourceLimit", "scan", false, "Folder counter overflowed.")
                 })?
                 .to_string();
+        }
+        Ok(())
+    }
+
+    fn record_batch_issues(
+        &self,
+        scan_id: &str,
+        issues: &[BatchIssue],
+    ) -> Result<(), SnifferError> {
+        let mut issue_counts = Vec::with_capacity(issues.len());
+        {
+            let mut jobs = self.jobs.lock().map_err(|e| sql_error("scan", e))?;
+            let job = jobs.get_mut(scan_id).ok_or_else(|| sql_error("scan", "missing job"))?;
+            let mut count = job.snapshot.issue_count.parse::<u64>().unwrap_or(0);
+            for issue in issues {
+                count = count.checked_add(1).ok_or_else(|| {
+                    SnifferError::new("resourceLimit", "scan", false, "Issue counter overflowed.")
+                })?;
+                if issue.category != "skippedLink" {
+                    job.snapshot.coverage_complete = false;
+                }
+                issue_counts.push(count as i64);
+            }
+            job.snapshot.issue_count = count.to_string();
+        }
+        let db = self.db.lock().map_err(|e| sql_error("scan", e))?;
+        for (issue, count) in issues.iter().zip(issue_counts) {
+            if issue.category != "skippedLink" {
+                db.prepare_cached(
+                    "UPDATE nodes SET state='unreadable',own_incomplete=1 WHERE scan_id=?1 AND id=?2",
+                )
+                .map_err(|e| sql_error("scan", e))?
+                .execute(params![scan_id, issue.node])
+                .map_err(|e| sql_error("scan", e))?;
+            }
+            if count <= ISSUE_DETAIL_LIMIT {
+                db.prepare_cached(
+                    "INSERT INTO issues(scan_id,node_id,category,path_display,code,message)VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(|e| sql_error("scan", e))?
+                .execute(params![
+                    scan_id,
+                    issue.node,
+                    issue.category,
+                    display(&issue.path),
+                    issue.code,
+                    issue.message
+                ])
+                .map_err(|e| sql_error("scan", e))?;
+            }
         }
         Ok(())
     }
@@ -1725,17 +1793,17 @@ impl SnifferService {
         let snapshot = self.validate_generation(&q.scan_id, &q.generation_id)?;
         let limit = q.limit.clamp(1, PAGE_MAX) as usize;
         let signature = serde_json::to_string(&(
-            q.directory_id.clone(),
-            q.scope.clone(),
-            q.sort_by.clone(),
-            q.sort_direction.clone(),
-            q.search.clone(),
-            q.extension.clone(),
-            q.min_size.clone(),
-            q.max_size.clone(),
+            &q.directory_id,
+            &q.scope,
+            &q.sort_by,
+            &q.sort_direction,
+            &q.search,
+            &q.extension,
+            &q.min_size,
+            &q.max_size,
             q.modified_from,
             q.modified_to,
-            q.item_kind.clone(),
+            &q.item_kind,
         ))
         .unwrap_or_default();
         let offset = decode_cursor(q.cursor.as_deref(), &q.scan_id, snapshot.revision, &signature)?;
@@ -1822,24 +1890,7 @@ impl SnifferService {
         let mut statement = db.prepare(&sql).map_err(|e| sql_error("query", e))?;
         let page = statement
             .query_map(params_from_iter(page_values.iter()), |row| {
-                let path: String = row.get(3)?;
-                Ok(EntryRow {
-                    node_id: row.get::<_, i64>(0)?.to_string(),
-                    parent_id: row.get::<_, Option<i64>>(1)?.map(|value| value.to_string()),
-                    name: row.get(2)?,
-                    relative_path: path
-                        .strip_prefix(&snapshot.root)
-                        .unwrap_or(&path)
-                        .trim_start_matches(['\\', '/'])
-                        .to_string(),
-                    full_path: path,
-                    kind: row.get(4)?,
-                    logical_size: row.get::<_, i64>(5)?.max(0).to_string(),
-                    files: Some(row.get::<_, i64>(6)?.max(0).to_string()),
-                    folders: Some(row.get::<_, i64>(7)?.max(0).to_string()),
-                    modified_at: row.get(8)?,
-                    status: row.get(9)?,
-                })
+                row_to_entry(row, Some(&snapshot.root))
             })
             .map_err(|e| sql_error("query", e))?
             .collect::<Result<Vec<_>, _>>()
@@ -1886,7 +1937,12 @@ impl SnifferService {
             .parse::<i64>()
             .map_err(|_| SnifferError::new("notFound", "node", false, "Invalid node."))?;
         let db = self.db.lock().map_err(|e| sql_error("node", e))?;
-        db.query_row("SELECT id,parent_id,name_display,path_display,kind,size,files,folders,modified_at,state FROM nodes WHERE scan_id=?1 AND id=?2",params![scan_id,id],|r|Ok(EntryRow{node_id:r.get::<_,i64>(0)?.to_string(),parent_id:r.get::<_,Option<i64>>(1)?.map(|v|v.to_string()),name:r.get(2)?,full_path:r.get(3)?,relative_path:String::new(),kind:r.get(4)?,logical_size:r.get::<_,i64>(5)?.max(0).to_string(),files:Some(r.get::<_,i64>(6)?.max(0).to_string()),folders:Some(r.get::<_,i64>(7)?.max(0).to_string()),modified_at:r.get(8)?,status:r.get(9)?})).map_err(|_|SnifferError::new("notFound","node",false,"Node was not found."))
+        db.query_row(
+            "SELECT id,parent_id,name_display,path_display,kind,size,files,folders,modified_at,state FROM nodes WHERE scan_id=?1 AND id=?2",
+            params![scan_id, id],
+            |row| row_to_entry(row, None),
+        )
+        .map_err(|_| SnifferError::new("notFound", "node", false, "Node was not found."))
     }
     pub fn summary(
         &self,
@@ -2402,11 +2458,6 @@ fn safe_rename(
     dest: &Path,
     expected: &str,
 ) -> Result<(), SnifferError> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
-    };
     if source.parent() != dest.parent() {
         return Err(SnifferError::new(
             "unsupported",
@@ -2437,28 +2488,7 @@ fn safe_rename(
     let target = open_identity(source, true, true)
         .map_err(|e| SnifferError::new("staleTarget", "rename", true, e.to_string()))?;
     validate_target(root, source, expected)?;
-    // Win32 path conversion requires a trailing NUL even though FileNameLength
-    // excludes it. Keep the buffer terminator allocated, including aligned paths.
-    let d: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-    let length = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + d.len() * 2;
-    let mut storage = vec![0usize; length.div_ceil(std::mem::size_of::<usize>())];
-    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info).Anonymous.ReplaceIfExists = false;
-        (*info).RootDirectory = std::ptr::null_mut();
-        (*info).FileNameLength = ((d.len() - 1) * 2) as u32;
-        std::ptr::copy_nonoverlapping(d.as_ptr(), (*info).FileName.as_mut_ptr(), d.len());
-    }
-    if unsafe {
-        SetFileInformationByHandle(
-            target.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            length as u32,
-        )
-    } == 0
-    {
-        let e = std::io::Error::last_os_error();
+    if let Err(e) = crate::path_normalization::rename_handle_no_replace(&target, dest) {
         return Err(SnifferError::new(
             if e.kind() == std::io::ErrorKind::AlreadyExists { "nameCollision" } else { "failed" },
             "rename",
@@ -2467,6 +2497,61 @@ fn safe_rename(
         ));
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct BatchCounters {
+    files: u64,
+    folders: u64,
+    bytes: u64,
+}
+
+struct BatchIssue {
+    node: Option<i64>,
+    category: &'static str,
+    path: PathBuf,
+    code: Option<String>,
+    message: String,
+}
+
+impl BatchIssue {
+    fn from_io(
+        node: Option<i64>,
+        category: &'static str,
+        path: PathBuf,
+        error: &std::io::Error,
+    ) -> Self {
+        Self {
+            node,
+            category,
+            path,
+            code: error.raw_os_error().map(|v| v.to_string()),
+            message: error.to_string(),
+        }
+    }
+}
+
+fn row_to_entry(row: &rusqlite::Row<'_>, root_prefix: Option<&str>) -> rusqlite::Result<EntryRow> {
+    let path: String = row.get(3)?;
+    let relative_path = match root_prefix {
+        Some(root) => {
+            path.strip_prefix(root).unwrap_or(&path).trim_start_matches(['\\', '/']).to_string()
+        }
+        None => String::new(),
+    };
+    Ok(EntryRow {
+        node_id: row.get::<_, i64>(0)?.to_string(),
+        parent_id: row.get::<_, Option<i64>>(1)?.map(|value| value.to_string()),
+        name: row.get(2)?,
+        relative_path,
+        full_path: path,
+        kind: row.get(4)?,
+        logical_size: row.get::<_, i64>(5)?.max(0).to_string(),
+        files: Some(row.get::<_, i64>(6)?.max(0).to_string()),
+        folders: Some(row.get::<_, i64>(7)?.max(0).to_string()),
+        modified_at: row.get(8)?,
+        status: row.get(9)?,
+    })
 }
 #[cfg(not(windows))]
 fn safe_rename(

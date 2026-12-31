@@ -227,6 +227,25 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn move_file_ex(temp: &Path, dest: &Path, flags: u32) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dest_wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+    let moved = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+            temp_wide.as_ptr(),
+            dest_wide.as_ptr(),
+            flags,
+        )
+    };
+    if moved != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Commit a verified sibling stage without truncating the current destination.
 /// When `allow_replace` is false (target was absent before staging), publication fails
 /// atomically if another writer created `dest` concurrently.
@@ -238,17 +257,11 @@ pub(crate) fn commit_temp_file_with_replace(
     if !allow_replace {
         #[cfg(windows)]
         {
-            use std::os::windows::ffi::OsStrExt;
-            let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let dest_wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-            let moved = unsafe {
-                windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                    temp_wide.as_ptr(),
-                    dest_wide.as_ptr(),
-                    windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            return if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+            return move_file_ex(
+                temp,
+                dest,
+                windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -290,22 +303,12 @@ pub(crate) fn commit_temp_file_with_replace(
     }
     #[cfg(windows)]
     renamed.or_else(|_| {
-        use std::os::windows::ffi::OsStrExt;
-        let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dest_wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-        let replaced = unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                temp_wide.as_ptr(),
-                dest_wide.as_ptr(),
-                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                    | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if replaced != 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        move_file_ex(
+            temp,
+            dest,
+            windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+        )
     })
 }
 
@@ -512,41 +515,14 @@ pub fn rename_case_only(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
-        };
         let rename_result = {
             let handle = OpenOptions::new()
                 .access_mode(0x10000 | 0x80)
                 .share_mode(7)
                 .custom_flags(0x0200_0000 | 0x0020_0000)
                 .open(from)?;
-            let d: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-            let length = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + d.len() * 2;
-            let mut storage = vec![0usize; length.div_ceil(std::mem::size_of::<usize>())];
-            let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            unsafe {
-                (*info).Anonymous.ReplaceIfExists = false;
-                (*info).RootDirectory = std::ptr::null_mut();
-                (*info).FileNameLength = ((d.len() - 1) * 2) as u32;
-                std::ptr::copy_nonoverlapping(d.as_ptr(), (*info).FileName.as_mut_ptr(), d.len());
-            }
-            if unsafe {
-                SetFileInformationByHandle(
-                    handle.as_raw_handle() as _,
-                    FileRenameInfo,
-                    info.cast(),
-                    length as u32,
-                )
-            } != 0
-            {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
+            path_normalization::rename_handle_no_replace(&handle, to)
         };
         match rename_result {
             Ok(()) => Ok(()),
@@ -586,9 +562,7 @@ pub fn rename_case_only(from: &Path, to: &Path) -> io::Result<()> {
 ///
 /// Cancelled, failed, partially applied, and explicitly skipped runs retain the
 /// previous baseline so the next run can reconcile unresolved paths safely.
-#[allow(clippy::too_many_arguments)]
 fn save_post_run_snapshot(
-    _db: &dyn DatabaseHandle,
     pair: &FolderPair,
     left_root: &Path,
     right_root: &Path,
@@ -627,9 +601,7 @@ fn save_post_run_snapshot(
         return Err("Post-run folders did not converge; baseline retained".into());
     }
     let mut entries = Vec::with_capacity(left_after.entries.len());
-    for (l_ref, r_ref) in left_after.entries.iter().zip(right_after.entries.iter()) {
-        let mut l = l_ref.clone();
-        let mut r = r_ref.clone();
+    for (mut l, mut r) in left_after.entries.into_iter().zip(right_after.entries) {
         if cancel.load(Ordering::Relaxed) {
             return Err("post-run verification cancelled".into());
         }
@@ -668,12 +640,7 @@ fn save_post_run_snapshot(
                     "Post-run verification failed: {label} became a link during verification"
                 ));
             }
-            let (secs, nanos) = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-                .unwrap_or((0, 0));
+            let (secs, nanos) = crate::scanner::metadata_modified(&meta);
             if meta.is_dir() != expected.is_dir
                 || (!expected.is_dir
                     && (meta.len() != expected.size
@@ -709,21 +676,12 @@ fn build_snapshot_entries(left: &[FileEntry], right: &[FileEntry]) -> Vec<FileEn
     map.into_values().collect()
 }
 
-fn with_db<T, F>(db: &dyn DatabaseHandle, f: F) -> Result<T, String>
-where
-    F: FnOnce(&dyn DatabaseHandle) -> Result<T, String>,
-{
-    f(db)
-}
-
 fn flush_run_items(db: &dyn DatabaseHandle, items: &mut Vec<RunItem>) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());
     }
-    with_db(db, |db| {
-        db.insert_run_items(items).map_err(|e| {
-            format!("history persistence failed while flushing {} run items: {e}", items.len())
-        })
+    db.insert_run_items(items).map_err(|e| {
+        format!("history persistence failed while flushing {} run items: {e}", items.len())
     })?;
     items.clear();
     Ok(())
@@ -760,7 +718,7 @@ where
         errors: vec![],
     };
 
-    with_db(db, |db| db.save_run(&report).map_err(|e| e.to_string()))?;
+    db.save_run(&report).map_err(|e| e.to_string())?;
 
     let mut counted_emit = |progress: ProgressEvent<'_>| {
         #[cfg(test)]
@@ -1398,7 +1356,7 @@ where
     if can_advance_snapshot {
         progress("scanning", total, total, None, Some("Capturing snapshot"));
         let snapshot_result =
-            save_post_run_snapshot(db, pair, left_root, right_root, &root_keys, cancel);
+            save_post_run_snapshot(pair, left_root, right_root, &root_keys, cancel);
         if cancel.load(Ordering::Relaxed) {
             return finish_cancelled(
                 db,
@@ -1457,7 +1415,7 @@ where
             return Err("Post-run baseline changed; baseline retained".into());
         }
     } else {
-        with_db(db, |db| db.save_run(&terminal).map_err(|e| e.to_string()))?;
+        db.save_run(&terminal).map_err(|e| e.to_string())?;
     }
     *report = terminal;
     let final_path = last_executed_path.map(str::to_owned);
@@ -1583,17 +1541,6 @@ impl ValidationBudget<'_> {
     }
 }
 
-fn has_ancestor_in(prefixes: &HashSet<&str>, path: &str) -> bool {
-    let mut current = path;
-    while let Some((parent, _)) = current.rsplit_once('/') {
-        if prefixes.contains(parent) {
-            return true;
-        }
-        current = parent;
-    }
-    false
-}
-
 impl<'a> PreconditionIndex<'a> {
     #[cfg(test)]
     fn new(preconditions: &'a PlanPreconditions) -> Self {
@@ -1712,8 +1659,8 @@ impl<'a> PreconditionIndex<'a> {
                     Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
                 };
                 let in_action = action_paths.contains(projected.as_ref());
-                let under_delete =
-                    !delete_paths.is_empty() && has_ancestor_in(delete_paths, projected.as_ref());
+                let under_delete = !delete_paths.is_empty()
+                    && crate::scanner::has_ancestor_in(delete_paths, projected.as_ref());
                 if entry.is_dir && delete_paths.contains(projected.as_ref()) {
                     need_ordered = true;
                 }
@@ -1853,6 +1800,21 @@ fn validate_action_precondition(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_side_precondition(
+    root: &Path,
+    expected: Option<&FileEntry>,
+    renames: &[(String, String)],
+    phase: PreconditionPhase,
+    explicit_disk: Option<&str>,
+    path: &str,
+    label: &str,
+    budget: &mut ValidationBudget<'_>,
+) -> Result<(), PreconditionError> {
+    let disk = disk_path_for_validation(path, expected, renames, phase, explicit_disk);
+    validate_precondition_at_disk_path(root, expected, &disk, path, label, budget)
+}
+
 fn validate_action_precondition_in_phase(
     action: &SyncAction,
     left_root: &Path,
@@ -1864,117 +1826,98 @@ fn validate_action_precondition_in_phase(
     budget.check_cancel()?;
     let path = action_path(action);
     match action {
-        SyncAction::CopyLeftToRight { .. } => {
-            let left_expected = index.left.get(path).copied();
-            let left_disk =
-                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
-                left_root,
-                left_expected,
-                &left_disk,
-                path,
-                "source",
-                budget,
-            )?;
-            let right_expected = index.right.get(path).copied();
-            let right_disk =
-                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
-                right_root,
-                right_expected,
-                &right_disk,
-                path,
-                "target",
-                budget,
-            )?;
-        }
-        SyncAction::CopyRightToLeft { .. } => {
-            let right_expected = index.right.get(path).copied();
-            let right_disk =
-                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
-                right_root,
-                right_expected,
-                &right_disk,
-                path,
-                "source",
-                budget,
-            )?;
-            let left_expected = index.left.get(path).copied();
-            let left_disk =
-                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
-                left_root,
-                left_expected,
-                &left_disk,
-                path,
-                "target",
-                budget,
-            )?;
-        }
-        SyncAction::DeleteLeft { .. } => {
-            let expected = index.left.get(path).copied();
-            let left_disk =
-                disk_path_for_validation(path, expected, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
-                left_root,
-                expected,
-                &left_disk,
-                path,
-                "delete target",
-                budget,
-            )?;
-            let opposite = index.right.get(path).copied();
-            let right_disk =
-                disk_path_for_validation(path, opposite, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
-                right_root,
-                opposite,
-                &right_disk,
-                path,
-                "opposite side",
-                budget,
-            )?;
-            if expected.is_some_and(|entry| entry.is_dir) {
-                validate_subtree(
+        SyncAction::CopyLeftToRight { .. } | SyncAction::CopyRightToLeft { .. } => {
+            let left_src = matches!(action, SyncAction::CopyLeftToRight { .. });
+            let (src_root, src_map, src_renames, dst_root, dst_map, dst_renames) = if left_src {
+                (
                     left_root,
-                    &index.left_ordered,
+                    &index.left,
                     &index.left_renames,
-                    phase,
-                    path,
-                    "delete target",
-                    budget,
-                )?;
-            }
+                    right_root,
+                    &index.right,
+                    &index.right_renames,
+                )
+            } else {
+                (
+                    right_root,
+                    &index.right,
+                    &index.right_renames,
+                    left_root,
+                    &index.left,
+                    &index.left_renames,
+                )
+            };
+            validate_side_precondition(
+                src_root,
+                src_map.get(path).copied(),
+                src_renames,
+                phase,
+                None,
+                path,
+                "source",
+                budget,
+            )?;
+            validate_side_precondition(
+                dst_root,
+                dst_map.get(path).copied(),
+                dst_renames,
+                phase,
+                None,
+                path,
+                "target",
+                budget,
+            )?;
         }
-        SyncAction::DeleteRight { .. } => {
-            let expected = index.right.get(path).copied();
-            let right_disk =
-                disk_path_for_validation(path, expected, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
-                right_root,
+        SyncAction::DeleteLeft { .. } | SyncAction::DeleteRight { .. } => {
+            let delete_left = matches!(action, SyncAction::DeleteLeft { .. });
+            let (del_root, del_map, del_ordered, del_renames, opp_root, opp_map, opp_renames) =
+                if delete_left {
+                    (
+                        left_root,
+                        &index.left,
+                        &index.left_ordered,
+                        &index.left_renames,
+                        right_root,
+                        &index.right,
+                        &index.right_renames,
+                    )
+                } else {
+                    (
+                        right_root,
+                        &index.right,
+                        &index.right_ordered,
+                        &index.right_renames,
+                        left_root,
+                        &index.left,
+                        &index.left_renames,
+                    )
+                };
+            let expected = del_map.get(path).copied();
+            validate_side_precondition(
+                del_root,
                 expected,
-                &right_disk,
+                del_renames,
+                phase,
+                None,
                 path,
                 "delete target",
                 budget,
             )?;
-            let opposite = index.left.get(path).copied();
-            let left_disk =
-                disk_path_for_validation(path, opposite, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
-                left_root,
-                opposite,
-                &left_disk,
+            validate_side_precondition(
+                opp_root,
+                opp_map.get(path).copied(),
+                opp_renames,
+                phase,
+                None,
                 path,
                 "opposite side",
                 budget,
             )?;
             if expected.is_some_and(|entry| entry.is_dir) {
                 validate_subtree(
-                    right_root,
-                    &index.right_ordered,
-                    &index.right_renames,
+                    del_root,
+                    del_ordered,
+                    del_renames,
                     phase,
                     path,
                     "delete target",
@@ -1982,84 +1925,57 @@ fn validate_action_precondition_in_phase(
                 )?;
             }
         }
-        SyncAction::CreateDirLeft { .. } => {
-            let left_disk = disk_path_for_validation(path, None, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
-                left_root,
+        SyncAction::CreateDirLeft { .. } | SyncAction::CreateDirRight { .. } => {
+            let (root, renames) = if matches!(action, SyncAction::CreateDirLeft { .. }) {
+                (left_root, &index.left_renames)
+            } else {
+                (right_root, &index.right_renames)
+            };
+            validate_side_precondition(
+                root,
                 None,
-                &left_disk,
+                renames,
+                phase,
+                None,
                 path,
                 "directory target",
                 budget,
             )?;
         }
-        SyncAction::CreateDirRight { .. } => {
-            let right_disk =
-                disk_path_for_validation(path, None, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
-                right_root,
-                None,
-                &right_disk,
-                path,
-                "directory target",
-                budget,
-            )?;
-        }
-        SyncAction::RenameLeft { from, path } => {
-            let expected = index.left.get(path.as_str()).copied();
-            let left_disk = disk_path_for_validation(
-                path,
-                expected,
-                &index.left_renames,
+        SyncAction::RenameLeft { from, path } | SyncAction::RenameRight { from, path } => {
+            let (root, map, renames) = if matches!(action, SyncAction::RenameLeft { .. }) {
+                (left_root, &index.left, &index.left_renames)
+            } else {
+                (right_root, &index.right, &index.right_renames)
+            };
+            validate_side_precondition(
+                root,
+                map.get(path.as_str()).copied(),
+                renames,
                 phase,
                 Some(from.as_str()),
-            );
-            validate_precondition_at_disk_path(
-                left_root,
-                expected,
-                &left_disk,
-                path,
-                "rename source",
-                budget,
-            )?;
-        }
-        SyncAction::RenameRight { from, path } => {
-            let expected = index.right.get(path.as_str()).copied();
-            let right_disk = disk_path_for_validation(
-                path,
-                expected,
-                &index.right_renames,
-                phase,
-                Some(from.as_str()),
-            );
-            validate_precondition_at_disk_path(
-                right_root,
-                expected,
-                &right_disk,
                 path,
                 "rename source",
                 budget,
             )?;
         }
         SyncAction::Conflict { .. } => {
-            let left_expected = index.left.get(path).copied();
-            let left_disk =
-                disk_path_for_validation(path, left_expected, &index.left_renames, phase, None);
-            validate_precondition_at_disk_path(
+            validate_side_precondition(
                 left_root,
-                left_expected,
-                &left_disk,
+                index.left.get(path).copied(),
+                &index.left_renames,
+                phase,
+                None,
                 path,
                 "conflict source",
                 budget,
             )?;
-            let right_expected = index.right.get(path).copied();
-            let right_disk =
-                disk_path_for_validation(path, right_expected, &index.right_renames, phase, None);
-            validate_precondition_at_disk_path(
+            validate_side_precondition(
                 right_root,
-                right_expected,
-                &right_disk,
+                index.right.get(path).copied(),
+                &index.right_renames,
+                phase,
+                None,
                 path,
                 "conflict source",
                 budget,
@@ -2265,27 +2181,33 @@ fn execute_action(
     cancel: &AtomicBool,
 ) -> Result<ActionStats, String> {
     match action {
-        SyncAction::CreateDirLeft { path } => {
-            create_directory(&join_relative(left_root, path)).map_err(|e| e.to_string())?;
+        SyncAction::CreateDirLeft { path } | SyncAction::CreateDirRight { path } => {
+            let root = if matches!(action, SyncAction::CreateDirLeft { .. }) {
+                left_root
+            } else {
+                right_root
+            };
+            create_directory(&join_relative(root, path)).map_err(|e| e.to_string())?;
             Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
         }
-        SyncAction::CreateDirRight { path } => {
-            create_directory(&join_relative(right_root, path)).map_err(|e| e.to_string())?;
-            Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
-        }
-        SyncAction::RenameLeft { from, path } => {
-            rename_case_only(&join_relative(left_root, from), &join_relative(left_root, path))
+        SyncAction::RenameLeft { from, path } | SyncAction::RenameRight { from, path } => {
+            let root = if matches!(action, SyncAction::RenameLeft { .. }) {
+                left_root
+            } else {
+                right_root
+            };
+            rename_case_only(&join_relative(root, from), &join_relative(root, path))
                 .map_err(|e| e.to_string())?;
             Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
         }
-        SyncAction::RenameRight { from, path } => {
-            rename_case_only(&join_relative(right_root, from), &join_relative(right_root, path))
-                .map_err(|e| e.to_string())?;
-            Ok(ActionStats { copied: 0, deleted: 0, bytes: 0 })
-        }
-        SyncAction::CopyLeftToRight { path } => {
-            let src = join_relative(left_root, path);
-            let dest = join_relative(right_root, path);
+        SyncAction::CopyLeftToRight { path } | SyncAction::CopyRightToLeft { path } => {
+            let (src_root, dst_root) = if matches!(action, SyncAction::CopyLeftToRight { .. }) {
+                (left_root, right_root)
+            } else {
+                (right_root, left_root)
+            };
+            let src = join_relative(src_root, path);
+            let dest = join_relative(dst_root, path);
             let bytes =
                 safe_copy_file_cancellable(&src, &dest, verify_hashes, cancel).map_err(|e| {
                     if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) {
@@ -2296,27 +2218,13 @@ fn execute_action(
                 })?;
             Ok(ActionStats { copied: 1, deleted: 0, bytes })
         }
-        SyncAction::CopyRightToLeft { path } => {
-            let src = join_relative(right_root, path);
-            let dest = join_relative(left_root, path);
-            let bytes =
-                safe_copy_file_cancellable(&src, &dest, verify_hashes, cancel).map_err(|e| {
-                    if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) {
-                        "copy verification cancelled".into()
-                    } else {
-                        e.to_string()
-                    }
-                })?;
-            Ok(ActionStats { copied: 1, deleted: 0, bytes })
-        }
-        SyncAction::DeleteLeft { path } => {
-            delete_path(&join_relative(left_root, path), use_recycle_bin)
-                .map_err(|e| e.to_string())?;
-            Ok(ActionStats { copied: 0, deleted: 1, bytes: 0 })
-        }
-        SyncAction::DeleteRight { path } => {
-            delete_path(&join_relative(right_root, path), use_recycle_bin)
-                .map_err(|e| e.to_string())?;
+        SyncAction::DeleteLeft { path } | SyncAction::DeleteRight { path } => {
+            let root = if matches!(action, SyncAction::DeleteLeft { .. }) {
+                left_root
+            } else {
+                right_root
+            };
+            delete_path(&join_relative(root, path), use_recycle_bin).map_err(|e| e.to_string())?;
             Ok(ActionStats { copied: 0, deleted: 1, bytes: 0 })
         }
         SyncAction::Conflict { path, .. } => {
@@ -2345,7 +2253,7 @@ where
     }
     report.status = RunStatus::Failed;
     report.finished_at = Some(now_millis());
-    with_db(db, |db| db.save_run(report).map_err(|e| e.to_string()))?;
+    db.save_run(report).map_err(|e| e.to_string())?;
     emit(ProgressEvent::Owned(SyncProgress {
         run_id: report.run_id.clone(),
         pair_id: report.pair_id.clone(),
@@ -2376,7 +2284,7 @@ where
 {
     report.status = RunStatus::Cancelled;
     report.finished_at = Some(now_millis());
-    with_db(db, |db| db.save_run(report).map_err(|e| e.to_string()))?;
+    db.save_run(report).map_err(|e| e.to_string())?;
     emit(ProgressEvent::Owned(SyncProgress {
         run_id: report.run_id.clone(),
         pair_id: report.pair_id.clone(),

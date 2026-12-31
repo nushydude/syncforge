@@ -74,41 +74,37 @@ fn compare_key(path: &str) -> String {
     }
 }
 
-/// Returns true when `path` is equal to `root` or strictly inside `root`.
-///
-/// Both arguments are normalized the same way as sync paths, including
-/// `\\?\` vs conventional Windows paths and UNC extended prefixes.
-pub fn path_is_within_root(path: &str, root: &str) -> bool {
-    let path_key = compare_key(path);
-    let root_key = compare_key(root);
+fn key_is_within_root(path_key: &str, root_key: &str) -> bool {
     if path_key == root_key {
         return true;
     }
 
     #[cfg(windows)]
-    {
-        let mut root_prefix = root_key;
-        if !root_prefix.ends_with('\\') {
-            root_prefix.push('\\');
-        }
-        path_key.starts_with(&root_prefix)
-    }
-
+    const SEP: char = '\\';
     #[cfg(not(windows))]
-    {
-        let root_prefix = if root_key.ends_with('/') { root_key } else { format!("{root_key}/") };
-        path_key.starts_with(&root_prefix)
+    const SEP: char = '/';
+
+    if root_key.ends_with(SEP) {
+        path_key.starts_with(root_key)
+    } else {
+        path_key.starts_with(root_key) && path_key[root_key.len()..].starts_with(SEP)
     }
+}
+
+/// Returns true when `path` is equal to `root` or strictly inside `root`.
+///
+/// Both arguments are normalized the same way as sync paths, including
+/// `\\?\` vs conventional Windows paths and UNC extended prefixes.
+#[cfg(test)]
+pub fn path_is_within_root(path: &str, root: &str) -> bool {
+    key_is_within_root(&compare_key(path), &compare_key(root))
 }
 
 /// Returns true when one folder root is the same as or nested inside the other.
 pub fn pair_roots_nested(left: &str, right: &str) -> bool {
     let left_key = compare_key(left);
     let right_key = compare_key(right);
-    if left_key == right_key {
-        return true;
-    }
-    path_is_within_root(left, right) || path_is_within_root(right, left)
+    key_is_within_root(&left_key, &right_key) || key_is_within_root(&right_key, &left_key)
 }
 
 /// Compares two paths after normalization (case-insensitive on Windows).
@@ -163,22 +159,63 @@ pub(crate) fn root_identity(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn root_identity(path: &std::path::Path) -> std::io::Result<String> {
-    use std::os::windows::fs::OpenOptionsExt;
+pub(crate) fn windows_handle_identity(file: &std::fs::File) -> std::io::Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0x80)
-        .share_mode(7)
-        .custom_flags(0x0200_0000)
-        .open(path)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+#[cfg(windows)]
+pub(crate) fn rename_handle_no_replace(
+    handle: &std::fs::File,
+    dest: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+    // Win32 path conversion requires a trailing NUL even though FileNameLength excludes it.
+    let d: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+    let length = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + d.len() * 2;
+    let mut storage = vec![0usize; length.div_ceil(std::mem::size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = ((d.len() - 1) * 2) as u32;
+        std::ptr::copy_nonoverlapping(d.as_ptr(), (*info).FileName.as_mut_ptr(), d.len());
+    }
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle() as _,
+            FileRenameInfo,
+            info.cast(),
+            length as u32,
+        )
+    } != 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn root_identity(path: &std::path::Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .share_mode(7)
+        .custom_flags(0x0200_0000)
+        .open(path)?;
+    windows_handle_identity(&file)
 }
 
 #[cfg(unix)]
@@ -194,10 +231,6 @@ pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<String> {
 #[cfg(windows)]
 pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::other("path is a symbolic link"));
@@ -207,11 +240,7 @@ pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<String> {
         .share_mode(7)
         .custom_flags(0x0200_0000 | 0x0020_0000)
         .open(path)?;
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    windows_handle_identity(&file)
 }
 
 /// Returns `Ok(true)` when both paths exist, are not symlinks, and identify the same filesystem entry.
@@ -253,6 +282,12 @@ pub(crate) fn actual_disk_relative_path(
 }
 
 #[cfg(windows)]
+fn has_drive_prefix(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+#[cfg(windows)]
 fn has_dot_or_dotdot_segment(path: &str) -> bool {
     path.split('\\').any(|seg| matches!(seg, "." | ".."))
 }
@@ -276,11 +311,7 @@ pub fn to_long_path(path: &str) -> String {
             let rest = normalized.trim_start_matches('\\');
             return format!(r"\\?\UNC\{rest}");
         }
-        let has_drive_prefix = {
-            let b = normalized.as_bytes();
-            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
-        };
-        if has_drive_prefix
+        if has_drive_prefix(&normalized)
             && !has_dot_or_dotdot_segment(&normalized)
             && (normalized.len() >= 248 || has_trailing_dot_or_space_segment(&normalized))
         {
@@ -315,11 +346,7 @@ fn normalize_windows_path(path: &str) -> String {
         return path;
     }
 
-    let has_drive_prefix = {
-        let b = path.as_bytes();
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
-    };
-    if path.len() >= MAX_PATH && has_drive_prefix && !has_dot_or_dotdot_segment(&path) {
+    if path.len() >= MAX_PATH && has_drive_prefix(&path) && !has_dot_or_dotdot_segment(&path) {
         return format!(r"\\?\{}", path);
     }
 

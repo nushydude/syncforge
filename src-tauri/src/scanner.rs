@@ -542,10 +542,10 @@ fn project_entries<'a>(
     (Cow::Owned(projected), disk_paths)
 }
 
-fn has_absent_ancestor(absent_dirs: &HashSet<&str>, path: &str) -> bool {
+pub(crate) fn has_ancestor_in(dirs: &HashSet<&str>, path: &str) -> bool {
     let mut current = path;
     while let Some((parent, _)) = current.rsplit_once('/') {
-        if absent_dirs.contains(parent) {
+        if dirs.contains(parent) {
             return true;
         }
         current = parent;
@@ -574,19 +574,23 @@ fn verify_no_unscanned_collisions(
         {
             continue;
         }
-        if track_absent && has_absent_ancestor(&absent_dirs, &entry.relative_path) {
+        if track_absent && has_ancestor_in(&absent_dirs, &entry.relative_path) {
             if entry.is_dir {
                 absent_dirs.insert(entry.relative_path.as_str());
             }
             continue;
         }
-        let inverted = invert_renames_on_path(&entry.relative_path, other_renames);
-        let probes: [&str; 2] = if inverted != entry.relative_path {
-            [&inverted, &entry.relative_path]
+        let inverted = if other_renames.is_empty() {
+            Cow::Borrowed(entry.relative_path.as_str())
+        } else {
+            Cow::Owned(invert_renames_on_path(&entry.relative_path, other_renames))
+        };
+        let probes: [&str; 2] = if inverted.as_ref() != entry.relative_path {
+            [inverted.as_ref(), &entry.relative_path]
         } else {
             [&entry.relative_path, &entry.relative_path]
         };
-        let count = if inverted != entry.relative_path { 2 } else { 1 };
+        let count = if inverted.as_ref() != entry.relative_path { 2 } else { 1 };
         for probe in &probes[..count] {
             let path = join_relative(other_root, probe);
             match std::fs::symlink_metadata(&path) {
@@ -1263,16 +1267,23 @@ pub fn matches_filters(
     include: Option<&GlobSet>,
     exclude: Option<&GlobSet>,
 ) -> bool {
-    let path = relative_path.replace('\\', "/");
+    if include.is_none() && exclude.is_none() {
+        return true;
+    }
+    let path: Cow<'_, str> = if relative_path.contains('\\') {
+        Cow::Owned(relative_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(relative_path)
+    };
 
     if let Some(include) = include {
-        if !include.is_match(&path) {
+        if !include.is_match(path.as_ref()) {
             return false;
         }
     }
 
     if let Some(exclude) = exclude {
-        if exclude.is_match(&path) {
+        if exclude.is_match(path.as_ref()) {
             return false;
         }
     }
@@ -1306,8 +1317,15 @@ fn normalize_pattern(pattern: &str) -> String {
     }
 }
 
-fn to_relative_string(relative: &Path) -> String {
-    relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+pub(crate) fn to_relative_string(relative: &Path) -> String {
+    let mut out = String::with_capacity(relative.as_os_str().len());
+    for component in relative.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&component.as_os_str().to_string_lossy());
+    }
+    out
 }
 
 #[cfg(test)]

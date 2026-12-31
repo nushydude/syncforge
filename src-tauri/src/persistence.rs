@@ -162,10 +162,20 @@ impl Database {
         Ok(conn)
     }
 
+    fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(Into::into)
+    }
+
+    const PAIR_COLUMNS: &'static str =
+        "id, name, left_path, right_path, mode, filters_json, conflict_policy,
+        enabled, watch_enabled, schedule_enabled, schedule_cron, created_at, updated_at,
+        continue_on_error";
+
     /// Reclaim free pages outside any open transaction, then checkpoint WAL.
     /// Routine post-run paths pass `truncate = false` (`PASSIVE`) so they never block
     /// on concurrent export readers; idle/startup reclamation passes `truncate = true` (`TRUNCATE`).
-    fn reclaim_sqlite_pages(conn: &Connection, max_pages: usize, truncate: bool) {
+    pub(crate) fn reclaim_sqlite_pages(conn: &Connection, max_pages: usize, truncate: bool) {
         if !conn.is_autocommit() {
             return;
         }
@@ -189,6 +199,103 @@ impl Database {
             "PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;"
         };
         let _ = conn.execute_batch(checkpoint);
+    }
+
+    fn delete_stale_duplicate_index(
+        conn: &Connection,
+        job_id: &str,
+        keep_revision: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, keep_revision],
+        )?;
+        conn.execute(
+            "DELETE FROM duplicate_group_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, keep_revision],
+        )?;
+        conn.execute(
+            "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, keep_revision],
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+        let exists: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+        }
+        Ok(())
+    }
+
+    fn prune_excess_run_items(
+        conn: &Connection,
+        max_items: i64,
+        checkpoint_every: Option<usize>,
+    ) -> Result<bool> {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM run_items", [], |r| r.get(0))?;
+        if total <= max_items {
+            return Ok(false);
+        }
+        // Protect every running run and the newest terminal run per pair.
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare(
+            "SELECT r.id, COUNT(i.id) AS item_count
+             FROM runs r
+             JOIN run_items i ON i.run_id = r.id
+             WHERE r.status <> 'running'
+               AND r.id NOT IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (PARTITION BY pair_id ORDER BY started_at DESC) AS rn
+                       FROM runs
+                       WHERE status <> 'running'
+                   ) WHERE rn = 1
+               )
+             GROUP BY r.id
+             ORDER BY r.started_at ASC",
+        )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut remaining = total;
+        let mut pruned = false;
+        let mut runs_pruned = 0usize;
+        let mut del_stmt = conn.prepare_cached("DELETE FROM run_items WHERE run_id = ?1")?;
+        for (run_id, count) in candidates {
+            if remaining <= max_items {
+                break;
+            }
+            let removed = del_stmt.execute(params![run_id])?;
+            if removed > 0 {
+                pruned = true;
+                runs_pruned += 1;
+                remaining = remaining.saturating_sub(count);
+                if let Some(interval) = checkpoint_every {
+                    if runs_pruned.is_multiple_of(interval) {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    }
+                }
+            }
+        }
+        Ok(pruned)
+    }
+
+    fn row_to_run_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunItem> {
+        let bytes: Option<i64> = row.get(6)?;
+        Ok(RunItem {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            path: row.get(2)?,
+            action: row.get(3)?,
+            status: row.get(4)?,
+            message: row.get(5)?,
+            bytes: bytes.map(|b| b as u64),
+        })
     }
 
     fn migrate(&self, path: &Path) -> Result<()> {
@@ -290,9 +397,7 @@ impl Database {
                 generation TEXT NOT NULL, root_keys_json TEXT, revision TEXT, entries_json TEXT
             );",
             )?;
-            self.migrate_watch_enabled()?;
-            self.migrate_schedule_fields()?;
-            self.migrate_continue_on_error()?;
+            self.migrate_pair_columns()?;
             self.migrate_duplicate_scans()?;
         }
 
@@ -316,51 +421,6 @@ impl Database {
             }
         }
         Ok(())
-    }
-
-    fn prune_excess_run_items_chunked(&self, max_items: i64) -> Result<bool> {
-        let total: i64 = self.conn.query_row("SELECT COUNT(*) FROM run_items", [], |r| r.get(0))?;
-        if total <= max_items {
-            return Ok(false);
-        }
-        let candidates: Vec<(String, i64)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT r.id, COUNT(i.id) AS item_count
-                 FROM runs r
-                 JOIN run_items i ON i.run_id = r.id
-                 WHERE r.status <> 'running'
-                   AND r.id NOT IN (
-                       SELECT id FROM (
-                           SELECT id, ROW_NUMBER() OVER (PARTITION BY pair_id ORDER BY started_at DESC) AS rn
-                           FROM runs
-                           WHERE status <> 'running'
-                       ) WHERE rn = 1
-                   )
-                 GROUP BY r.id
-                 ORDER BY r.started_at ASC",
-            )?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let mut remaining = total;
-        let mut pruned = false;
-        let mut runs_pruned = 0usize;
-        let mut del_stmt = self.conn.prepare_cached("DELETE FROM run_items WHERE run_id = ?1")?;
-        for (run_id, count) in candidates {
-            if remaining <= max_items {
-                break;
-            }
-            let removed = del_stmt.execute(params![run_id])?;
-            if removed > 0 {
-                pruned = true;
-                runs_pruned += 1;
-                remaining = remaining.saturating_sub(count);
-                if runs_pruned.is_multiple_of(10) {
-                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                }
-            }
-        }
-        Ok(pruned)
     }
 
     fn migrate_v2_storage_hygiene(&self, path: &Path) -> Result<()> {
@@ -409,29 +469,12 @@ impl Database {
             list
         };
         for (job_id, revision) in &active_revisions {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            tx.execute(
-                "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
-                params![job_id, revision],
-            )?;
-            tx.execute(
-                "DELETE FROM duplicate_group_index WHERE job_id = ?1 AND revision <> ?2",
-                params![job_id, revision],
-            )?;
-            tx.execute(
-                "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
-                params![job_id, revision],
-            )?;
+            let tx = self.immediate_tx()?;
+            Self::delete_stale_duplicate_index(&tx, job_id, revision)?;
             tx.commit()?;
         }
         {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+            let tx = self.immediate_tx()?;
             tx.execute(
                 "UPDATE duplicate_scans SET result_json = NULL WHERE summary_json IS NOT NULL AND result_json IS NOT NULL",
                 [],
@@ -439,7 +482,7 @@ impl Database {
             Self::prune_duplicate_scans(&tx)?;
             tx.commit()?;
         }
-        self.prune_excess_run_items_chunked(RUN_ITEMS_RETAIN_MAX)?;
+        Self::prune_excess_run_items(&self.conn, RUN_ITEMS_RETAIN_MAX, Some(10))?;
 
         // Convert small/medium pre-0.16.2 databases from auto_vacuum=NONE to INCREMENTAL
         // *before* advancing user_version=2 so transient VACUUM failures (e.g. low disk)
@@ -467,79 +510,17 @@ impl Database {
         Ok(())
     }
 
-    fn migrate_watch_enabled(&self) -> Result<()> {
-        let has_column: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('pairs') WHERE name = 'watch_enabled'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false);
-
-        if !has_column {
-            self.conn.execute(
-                "ALTER TABLE pairs ADD COLUMN watch_enabled INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
+    fn migrate_pair_columns(&self) -> Result<()> {
+        let tx = self.immediate_tx()?;
+        for (column, definition) in [
+            ("watch_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("schedule_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("schedule_cron", "TEXT"),
+            ("continue_on_error", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            Self::ensure_column(&tx, "pairs", column, definition)?;
         }
-
-        Ok(())
-    }
-
-    fn migrate_schedule_fields(&self) -> Result<()> {
-        let has_enabled: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('pairs') WHERE name = 'schedule_enabled'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false);
-
-        if !has_enabled {
-            self.conn.execute(
-                "ALTER TABLE pairs ADD COLUMN schedule_enabled INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-
-        let has_cron: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('pairs') WHERE name = 'schedule_cron'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false);
-
-        if !has_cron {
-            self.conn.execute("ALTER TABLE pairs ADD COLUMN schedule_cron TEXT", [])?;
-        }
-
-        Ok(())
-    }
-
-    fn migrate_continue_on_error(&self) -> Result<()> {
-        let transaction = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let has_column: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairs') WHERE name = 'continue_on_error')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_column {
-            transaction.execute(
-                "ALTER TABLE pairs ADD COLUMN continue_on_error INTEGER NOT NULL DEFAULT 1",
-                [],
-            )?;
-        }
-        transaction.commit()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -588,22 +569,9 @@ impl Database {
             ("sequence", "INTEGER NOT NULL DEFAULT 0"),
             ("summary_json", "TEXT"),
         ] {
-            let exists: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('duplicate_scans') WHERE name=?1)",
-                [column],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                self.conn.execute(
-                    &format!("ALTER TABLE duplicate_scans ADD COLUMN {column} {definition}"),
-                    [],
-                )?;
-            }
+            Self::ensure_column(&self.conn, "duplicate_scans", column, definition)?;
         }
-        let has_item_id: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('duplicate_member_index') WHERE name='item_id')", [], |r| r.get(0))?;
-        if !has_item_id {
-            self.conn.execute("ALTER TABLE duplicate_member_index ADD COLUMN item_id TEXT", [])?;
-        }
+        Self::ensure_column(&self.conn, "duplicate_member_index", "item_id", "TEXT")?;
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS duplicate_member_id ON duplicate_member_index(job_id,revision,item_id) WHERE item_id IS NOT NULL", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_duplicate_scans_sequence ON duplicate_scans(sequence DESC)", [])?;
         self.conn.execute_batch(
@@ -627,67 +595,16 @@ impl Database {
     }
 
     pub fn list_pairs(&self) -> Result<Vec<FolderPair>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, left_path, right_path, mode, filters_json, conflict_policy,
-                    enabled, watch_enabled, schedule_enabled, schedule_cron, created_at, updated_at,
-                    continue_on_error
-             FROM pairs
-             ORDER BY name COLLATE NOCASE",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, i64>(12)?,
-                row.get::<_, i64>(13)?,
-            ))
-        })?;
-
-        rows.map(|row| {
-            let (
-                id,
-                name,
-                left_path,
-                right_path,
-                mode,
-                filters_json,
-                conflict_policy,
-                enabled,
-                watch_enabled,
-                schedule_enabled,
-                schedule_cron,
-                created_at,
-                updated_at,
-                continue_on_error,
-            ) = row?;
-            row_to_pair(
-                id,
-                name,
-                left_path,
-                right_path,
-                mode,
-                filters_json,
-                conflict_policy,
-                enabled,
-                watch_enabled,
-                schedule_enabled,
-                schedule_cron,
-                created_at,
-                updated_at,
-                continue_on_error,
-            )
-        })
-        .collect()
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM pairs ORDER BY name COLLATE NOCASE",
+            Self::PAIR_COLUMNS
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut pairs = Vec::new();
+        while let Some(row) = rows.next()? {
+            pairs.push(row_to_pair(row)?);
+        }
+        Ok(pairs)
     }
 
     pub fn last_synced_at_by_pair(&self) -> Result<HashMap<String, i64>> {
@@ -877,18 +794,7 @@ impl Database {
                 params![job_id, revision],
             )?;
         }
-        tx.execute(
-            "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
-            params![job_id, revision],
-        )?;
-        tx.execute(
-            "DELETE FROM duplicate_group_index WHERE job_id = ?1 AND revision <> ?2",
-            params![job_id, revision],
-        )?;
-        tx.execute(
-            "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
-            params![job_id, revision],
-        )?;
+        Self::delete_stale_duplicate_index(tx, job_id, &revision)?;
         let summary = duplicates::DuplicateResultSummary::from_result(job_id, result);
         tx.execute(
             "UPDATE duplicate_scans SET summary_json=?1, result_json=NULL WHERE id=?2",
@@ -1123,61 +1029,14 @@ impl Database {
                    )",
                 params![report.pair_id, RUN_RETAIN_PER_PAIR],
             )?;
-            let trimmed_items = Self::prune_excess_run_items_in_tx(conn, RUN_ITEMS_RETAIN_MAX)?;
+            let trimmed_items = Self::prune_excess_run_items(conn, RUN_ITEMS_RETAIN_MAX, None)?;
             return Ok(deleted > 0 || trimmed_items);
         }
         Ok(false)
     }
 
-    /// Prunes `run_items` from the oldest non-running runs when total rows exceed
-    /// `max_items`, always keeping `run_items` for running runs and each pair's newest
-    /// terminal run, and always keeping the `runs` summary rows intact.
-    fn prune_excess_run_items_in_tx(conn: &Connection, max_items: i64) -> Result<bool> {
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM run_items", [], |r| r.get(0))?;
-        if total <= max_items {
-            return Ok(false);
-        }
-        // Protect every running run and the newest terminal run per pair.
-        let candidates: Vec<(String, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT r.id, COUNT(i.id) AS item_count
-                 FROM runs r
-                 JOIN run_items i ON i.run_id = r.id
-                 WHERE r.status <> 'running'
-                   AND r.id NOT IN (
-                       SELECT id FROM (
-                           SELECT id, ROW_NUMBER() OVER (PARTITION BY pair_id ORDER BY started_at DESC) AS rn
-                           FROM runs
-                           WHERE status <> 'running'
-                       ) WHERE rn = 1
-                   )
-                 GROUP BY r.id
-                 ORDER BY r.started_at ASC",
-            )?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        let mut remaining = total;
-        let mut pruned = false;
-        let mut del_stmt = conn.prepare_cached("DELETE FROM run_items WHERE run_id = ?1")?;
-        for (run_id, count) in candidates {
-            if remaining <= max_items {
-                break;
-            }
-            let removed = del_stmt.execute(params![run_id])?;
-            if removed > 0 {
-                pruned = true;
-                remaining = remaining.saturating_sub(count);
-            }
-        }
-        Ok(pruned)
-    }
-
     fn save_run_json(&self, report: &RunReport, summary_json: &str) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.immediate_tx()?;
         let pruned = Self::save_run_in_tx(&tx, report, summary_json)?;
         tx.commit()?;
         if pruned && self.conn.is_autocommit() {
@@ -1515,33 +1374,11 @@ impl Database {
     }
 
     pub fn get_pair(&self, id: &str) -> Result<Option<FolderPair>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, left_path, right_path, mode, filters_json, conflict_policy,
-                    enabled, watch_enabled, schedule_enabled, schedule_cron, created_at, updated_at,
-                    continue_on_error
-             FROM pairs WHERE id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {} FROM pairs WHERE id = ?1", Self::PAIR_COLUMNS))?;
         let mut rows = stmt.query(params![id])?;
-        if let Some(row) = rows.next()? {
-            let pair = row_to_pair(
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-                row.get(11)?,
-                row.get(12)?,
-                row.get(13)?,
-            )?;
-            return Ok(Some(pair));
-        }
-        Ok(None)
+        rows.next()?.map(row_to_pair).transpose()
     }
 
     #[allow(dead_code)]
@@ -1677,33 +1514,10 @@ impl Database {
     /// Past runs, newest first. When `pair_id` is set, only runs for that pair.
     #[allow(dead_code)]
     pub fn list_runs(&self, pair_id: Option<&str>) -> Result<Vec<RunReport>> {
-        let mut reports = Vec::new();
-        match pair_id {
-            Some(id) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT summary_json FROM runs
-                     WHERE pair_id = ?1
-                     ORDER BY started_at DESC
-                     LIMIT ?2",
-                )?;
-                let rows =
-                    stmt.query_map(params![id, HISTORY_RUNS_LIMIT], |row| row.get::<_, String>(0))?;
-                for json in rows {
-                    reports.push(serde_json::from_str(&json?)?);
-                }
-            }
-            None => {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT summary_json FROM runs ORDER BY started_at DESC LIMIT ?1")?;
-                let rows =
-                    stmt.query_map(params![HISTORY_RUNS_LIMIT], |row| row.get::<_, String>(0))?;
-                for json in rows {
-                    reports.push(serde_json::from_str(&json?)?);
-                }
-            }
-        }
-        Ok(reports)
+        self.list_run_json(pair_id)?
+            .into_iter()
+            .map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .collect()
     }
 
     fn list_run_json_filtered(
@@ -1802,13 +1616,9 @@ impl Database {
 
     #[allow(dead_code)]
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
-        let mut stmt = self.conn.prepare("SELECT summary_json FROM runs WHERE id = ?1")?;
-        let mut rows = stmt.query(params![run_id])?;
-        if let Some(row) = rows.next()? {
-            let json: String = row.get(0)?;
-            return Ok(Some(serde_json::from_str(&json)?));
-        }
-        Ok(None)
+        self.get_run_json(run_id)?
+            .map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
     }
 
     #[allow(dead_code)]
@@ -1822,16 +1632,7 @@ impl Database {
         let mut items = Vec::new();
         let mut rows = stmt.query(params![run_id])?;
         while let Some(row) = rows.next()? {
-            let bytes: Option<i64> = row.get(6)?;
-            items.push(RunItem {
-                id: row.get(0)?,
-                run_id: row.get(1)?,
-                path: row.get(2)?,
-                action: row.get(3)?,
-                status: row.get(4)?,
-                message: row.get(5)?,
-                bytes: bytes.map(|b| b as u64),
-            });
+            items.push(Self::row_to_run_item(row)?);
         }
         Ok(items)
     }
@@ -1876,16 +1677,7 @@ impl Database {
             stmt.query(params![run_id, query_limit, cursor])?
         };
         while let Some(row) = rows.next()? {
-            let bytes: Option<i64> = row.get(6)?;
-            items.push(RunItem {
-                id: row.get(0)?,
-                run_id: row.get(1)?,
-                path: row.get(2)?,
-                action: row.get(3)?,
-                status: row.get(4)?,
-                message: row.get(5)?,
-                bytes: bytes.map(|b| b as u64),
-            });
+            items.push(Self::row_to_run_item(row)?);
         }
         let has_more = items.len() > limit;
         items.truncate(limit);
@@ -2148,16 +1940,7 @@ impl DatabaseManager {
                 .map_err(|e| e.to_string())?;
             let mut rows = stmt.query(params![expected.run_id]).map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let bytes: Option<i64> = row.get(6).map_err(|e| e.to_string())?;
-                let item = RunItem {
-                    id: row.get(0).map_err(|e| e.to_string())?,
-                    run_id: row.get(1).map_err(|e| e.to_string())?,
-                    path: row.get(2).map_err(|e| e.to_string())?,
-                    action: row.get(3).map_err(|e| e.to_string())?,
-                    status: row.get(4).map_err(|e| e.to_string())?,
-                    message: row.get(5).map_err(|e| e.to_string())?,
-                    bytes: bytes.map(|b| b as u64),
-                };
+                let item = Database::row_to_run_item(row).map_err(|e| e.to_string())?;
                 visit(item)?;
             }
             Ok(())
@@ -2368,38 +2151,25 @@ pub fn new_pair_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row_to_pair(
-    id: String,
-    name: String,
-    left_path: String,
-    right_path: String,
-    mode: String,
-    filters_json: String,
-    conflict_policy: String,
-    enabled: i64,
-    watch_enabled: i64,
-    schedule_enabled: i64,
-    schedule_cron: Option<String>,
-    created_at: i64,
-    updated_at: i64,
-    continue_on_error: i64,
-) -> Result<FolderPair> {
+fn row_to_pair(row: &rusqlite::Row<'_>) -> Result<FolderPair> {
+    let mode: String = row.get(4)?;
+    let filters_json: String = row.get(5)?;
+    let conflict_policy: String = row.get(6)?;
     Ok(FolderPair {
-        id,
-        name,
-        left_path,
-        right_path,
+        id: row.get(0)?,
+        name: row.get(1)?,
+        left_path: row.get(2)?,
+        right_path: row.get(3)?,
         mode: str_to_sync_mode(&mode)?,
         filters: serde_json::from_str(&filters_json)?,
         conflict_policy: str_to_conflict_policy(&conflict_policy)?,
-        enabled: enabled != 0,
-        continue_on_error: continue_on_error != 0,
-        watch_enabled: watch_enabled != 0,
-        schedule_enabled: schedule_enabled != 0,
-        schedule_cron,
-        created_at,
-        updated_at,
+        enabled: row.get::<_, i64>(7)? != 0,
+        watch_enabled: row.get::<_, i64>(8)? != 0,
+        schedule_enabled: row.get::<_, i64>(9)? != 0,
+        schedule_cron: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        continue_on_error: row.get::<_, i64>(13)? != 0,
     })
 }
 

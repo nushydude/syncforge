@@ -190,38 +190,43 @@ fn watch_action_path(action: &SyncAction) -> &str {
     action.path()
 }
 
+fn index_entries_for_actions<'a>(
+    entries: &'a [crate::models::FileEntry],
+    renames: &[(String, String)],
+    action_paths: &std::collections::HashSet<&str>,
+) -> std::collections::HashMap<std::borrow::Cow<'a, str>, &'a crate::models::FileEntry> {
+    let mut map = std::collections::HashMap::with_capacity(action_paths.len());
+    if action_paths.is_empty() {
+        return map;
+    }
+    for entry in entries {
+        let proj = if renames.is_empty() {
+            std::borrow::Cow::Borrowed(entry.relative_path.as_str())
+        } else {
+            std::borrow::Cow::Owned(crate::scanner::apply_renames_to_path(
+                &entry.relative_path,
+                renames,
+            ))
+        };
+        if action_paths.contains(proj.as_ref()) {
+            map.insert(proj, entry);
+        }
+    }
+    map
+}
+
 fn watch_action_evidence(
     pair: &crate::models::FolderPair,
     prepared: &crate::engine::PreparedPlan,
 ) -> Vec<(String, String, String)> {
+    let action_paths: std::collections::HashSet<&str> =
+        prepared.plan.actions.iter().map(watch_action_path).collect();
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
-    let left_entries: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .left
-        .iter()
-        .map(|entry| {
-            let proj = if left_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
-    let right_entries: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .right
-        .iter()
-        .map(|entry| {
-            let proj = if right_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
+    let left_entries =
+        index_entries_for_actions(&prepared.preconditions.left, &left_renames, &action_paths);
+    let right_entries =
+        index_entries_for_actions(&prepared.preconditions.right, &right_renames, &action_paths);
     prepared
         .plan
         .actions
@@ -268,34 +273,27 @@ fn remove_equivalent_watch_copies(
     roots: Option<(&std::path::Path, &std::path::Path)>,
     cancel: &AtomicBool,
 ) {
+    let copy_paths: std::collections::HashSet<&str> = prepared
+        .plan
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::CopyLeftToRight { path } | SyncAction::CopyRightToLeft { path }
+                if !prepared.plan.preview_file_errors.contains_key(path) =>
+            {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if copy_paths.is_empty() {
+        return;
+    }
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
-    let left: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .left
-        .iter()
-        .map(|entry| {
-            let proj = if left_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
-    let right: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .right
-        .iter()
-        .map(|entry| {
-            let proj = if right_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
+    let left = index_entries_for_actions(&prepared.preconditions.left, &left_renames, &copy_paths);
+    let right =
+        index_entries_for_actions(&prepared.preconditions.right, &right_renames, &copy_paths);
     prepared.plan.actions.retain(|action| {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return true;
@@ -606,6 +604,69 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
     }));
 }
 
+fn execute_background_sync(
+    db: &dyn DatabaseHandle,
+    app_emit: &AppHandle,
+    pair: &crate::models::FolderPair,
+    cancel: &AtomicBool,
+    conflict_skip_message: &str,
+    notify_on_unchanged_success: bool,
+) -> Result<(), String> {
+    let prepared = build_background_prepared_plan(db, app_emit, pair, cancel)?;
+    if pair.conflict_policy == ConflictPolicy::Ask && plan_has_conflicts(&prepared.plan.actions) {
+        notify_sync_error(app_emit, &pair.name, conflict_skip_message);
+        return Ok(());
+    }
+    let options = RunOptions {
+        verify_hashes: false,
+        use_recycle_bin: true,
+        conflict_resolutions: Default::default(),
+        prepared: Some(prepared),
+        prebuilt_fresh: true,
+        ..Default::default()
+    };
+    let mut progress_sink = ProgressCoalescer::system(|progress| {
+        let _ = emit_event(app_emit, "sync://progress", &progress);
+    });
+    let result = run_pair_impl(db, pair, options, cancel, |progress| {
+        progress_sink.push_event(progress);
+    });
+    progress_sink.flush();
+    let report = result?;
+    let has_changes = report.files_copied > 0 || report.files_deleted > 0;
+    let should_notify = matches!(report.status, RunStatus::CompletedWithErrors | RunStatus::Failed)
+        || (report.status == RunStatus::Completed && (notify_on_unchanged_success || has_changes));
+    if should_notify {
+        notify_sync_report(app_emit, &pair.name, &report);
+    }
+    Ok(())
+}
+
+fn finish_background_sync(
+    app_emit: &AppHandle,
+    state: &Arc<AppState>,
+    pair_id: &str,
+    cancel: &Arc<AtomicBool>,
+    run_result: Result<(), String>,
+) {
+    release_sync_slot(app_emit.clone(), state, pair_id, cancel);
+    if let Err(e) = run_result {
+        let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || e == "cancelled"
+            || e == "scan cancelled";
+        if !was_cancelled {
+            let pair_name = state
+                .db
+                .get_pair(pair_id)
+                .ok()
+                .flatten()
+                .map(|p| p.name)
+                .unwrap_or_else(|| pair_id.to_string());
+            notify_sync_error(app_emit, &pair_name, &e);
+        }
+    }
+}
+
 pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: String) {
     let cancel = match acquire_or_enqueue(&state, &pair_id, AutomaticReason::Schedule) {
         Ok(Some(slot)) => slot,
@@ -650,69 +711,21 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
 
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
-    let pair_id_for_release = pair_id.clone();
     refresh_tray(&app);
 
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-        let run_result = (|| -> Result<(), String> {
+        let run_result = {
             let _permit = permit;
-            let pair_name = pair.name.clone();
-            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
-
-            if pair.conflict_policy == ConflictPolicy::Ask
-                && plan_has_conflicts(&prepared.plan.actions)
-            {
-                notify_sync_error(
-                    &app_emit,
-                    &pair_name,
-                    "Scheduled sync skipped: conflicts require manual resolution.",
-                );
-                return Ok(());
-            }
-
-            let options = RunOptions {
-                verify_hashes: false,
-                use_recycle_bin: true,
-                conflict_resolutions: Default::default(),
-                prepared: Some(prepared),
-                prebuilt_fresh: true,
-                ..Default::default()
-            };
-
-            let mut progress_sink = ProgressCoalescer::system(|progress| {
-                let _ = emit_event(&app_emit, "sync://progress", &progress);
-            });
-            let result = run_pair_impl(db.as_ref(), &pair, options, &cancel, |progress| {
-                progress_sink.push_event(progress);
-            });
-            progress_sink.flush();
-            let report = result?;
-
-            let has_changes = report.files_copied > 0 || report.files_deleted > 0;
-            if matches!(report.status, RunStatus::CompletedWithErrors | RunStatus::Failed)
-                || (report.status == RunStatus::Completed && has_changes)
-            {
-                notify_sync_report(&app_emit, &pair_name, &report);
-            }
-            Ok(())
-        })();
-
-        release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
-
-        if let Err(e) = run_result {
-            let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
-                || e == "cancelled"
-                || e == "scan cancelled";
-            if !was_cancelled {
-                let pair_name = db
-                    .get_pair(&pair_id_for_release)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.name)
-                    .unwrap_or_else(|| pair_id_for_release.clone());
-                notify_sync_error(&app_emit, &pair_name, &e);
-            }
-        }
+            execute_background_sync(
+                db.as_ref(),
+                &app_emit,
+                &pair,
+                &cancel,
+                "Scheduled sync skipped: conflicts require manual resolution.",
+                false,
+            )
+        };
+        finish_background_sync(&app_emit, &state, &pair_id, &cancel, run_result);
     }));
 }
 
@@ -732,7 +745,6 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
 
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
-    let pair_id_for_release = pair_id.clone();
     let work_coordinator = Arc::clone(&state.work_coordinator);
     let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
 
@@ -748,64 +760,16 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
             if !current.enabled {
                 return Ok(());
             }
-            let pair = current;
-            let pair_name = pair.name.clone();
-            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
-
-            if pair.conflict_policy == ConflictPolicy::Ask
-                && plan_has_conflicts(&prepared.plan.actions)
-            {
-                notify_sync_error(
-                    &app_emit,
-                    &pair_name,
-                    "Tray sync skipped: conflicts require manual resolution.",
-                );
-                return Ok(());
-            }
-
-            let options = RunOptions {
-                verify_hashes: false,
-                use_recycle_bin: true,
-                conflict_resolutions: Default::default(),
-                prepared: Some(prepared),
-                prebuilt_fresh: true,
-                ..Default::default()
-            };
-
-            let mut progress_sink = ProgressCoalescer::system(|progress| {
-                let _ = emit_event(&app_emit, "sync://progress", &progress);
-            });
-            let result = run_pair_impl(db.as_ref(), &pair, options, &cancel, |progress| {
-                progress_sink.push_event(progress);
-            });
-            progress_sink.flush();
-            let report = result?;
-
-            if matches!(
-                report.status,
-                RunStatus::Completed | RunStatus::CompletedWithErrors | RunStatus::Failed
-            ) {
-                notify_sync_report(&app_emit, &pair_name, &report);
-            }
-            Ok(())
+            execute_background_sync(
+                db.as_ref(),
+                &app_emit,
+                &current,
+                &cancel,
+                "Tray sync skipped: conflicts require manual resolution.",
+                true,
+            )
         })();
-
-        release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
-
-        if let Err(e) = run_result {
-            let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
-                || e == "cancelled"
-                || e == "scan cancelled";
-            if !was_cancelled {
-                let pair_name = db
-                    .get_pair(&pair_id_for_release)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.name)
-                    .unwrap_or_else(|| pair_id_for_release.clone());
-                notify_sync_error(&app_emit, &pair_name, &e);
-            }
-        }
+        finish_background_sync(&app_emit, &state, &pair_id, &cancel, run_result);
     }));
 }
 

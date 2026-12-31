@@ -492,16 +492,14 @@ fn collect_files(
                 let bucket = slot.get_mut();
                 match bucket {
                     CandidateBucket::Single(_, _) => {
-                        let old = std::mem::replace(bucket, CandidateBucket::Multiple(Vec::new()));
-                        if let CandidateBucket::Single(first_rel, first_size) = old {
-                            if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                                vec.push(make_candidate(first_rel, first_size));
-                            }
-                        }
                         let second = make_candidate(rel_path, size);
                         on_file(&second, u64::from(scanned_files));
-                        if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                            vec.push(second);
+                        let old = std::mem::replace(bucket, CandidateBucket::Multiple(Vec::new()));
+                        if let CandidateBucket::Single(first_rel, first_size) = old {
+                            *bucket = CandidateBucket::Multiple(vec![
+                                make_candidate(first_rel, first_size),
+                                second,
+                            ]);
                         }
                     }
                     CandidateBucket::Multiple(vec) => {
@@ -858,13 +856,18 @@ pub(crate) fn find_duplicates_with_progress(
 
 /// Validate the reviewed item and (for exact matches) a still-matching keeper,
 /// holding no-follow handles until the non-mutating handoff has been requested.
-pub(crate) fn handoff_reviewed_with<F, P>(
+#[allow(clippy::too_many_arguments)]
+fn run_reviewed_with<F, P>(
     root_path: &Path,
     root_identity: &str,
     mode: DuplicateMatchMode,
     file: &DuplicateFile,
+    keeper_item_id: Option<&str>,
+    release_target_locks_before_act: bool,
+    stale_verb: &str,
+    action_err_prefix: &str,
     mut page_keepers: P,
-    mut reveal: F,
+    mut act: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Path) -> Result<(), String>,
@@ -872,17 +875,17 @@ where
 {
     let stale = |reason: String| {
         format!(
-            "This file or its matching keeper changed. Scan again before opening it. ({reason})"
+            "This file or its matching keeper changed. Scan again before {stale_verb}. ({reason})"
         )
     };
     validate_relative_path(&file.relative_path).map_err(stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
     let path = candidate_abs_path(&root, &file.relative_path);
-    let _locks = lock_ancestors(&root, &path).map_err(stale)?;
+    let locks = lock_ancestors(&root, &path).map_err(stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
     }
-    let _target = lock_file(&path).map_err(stale)?;
+    let target = lock_file(&path).map_err(stale)?;
     validate_file(&root, &path, file).map_err(stale)?;
     if mode == DuplicateMatchMode::Hash {
         let hash =
@@ -894,7 +897,15 @@ where
         loop {
             let page = page_keepers(cursor).map_err(stale)?;
             for keeper in page.files {
-                if keeper.id == file.id || validate_relative_path(&keeper.relative_path).is_err() {
+                if keeper.id == file.id {
+                    continue;
+                }
+                if let Some(required_id) = keeper_item_id {
+                    if keeper.id.as_deref() != Some(required_id) {
+                        continue;
+                    }
+                }
+                if validate_relative_path(&keeper.relative_path).is_err() {
                     continue;
                 }
                 let candidate = candidate_abs_path(&root, &keeper.relative_path);
@@ -906,8 +917,13 @@ where
                         && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
                     {
                         validate_file(&root, &path, file).map_err(stale)?;
-                        return reveal(&path)
-                            .map_err(|e| format!("Could not send the Explorer request: {e}"));
+                        if release_target_locks_before_act {
+                            // Release handles on the target before invoking the OS Recycle Bin
+                            // operation, while keeping the verified Keeper handle locked.
+                            drop(target);
+                            drop(locks);
+                        }
+                        return act(&path).map_err(|e| format!("{action_err_prefix}: {e}"));
                     }
                 }
             }
@@ -918,8 +934,34 @@ where
         }
         Err(stale("no reviewed matching keeper remains".into()))
     } else {
-        reveal(&path).map_err(|e| format!("Could not send the Explorer request: {e}"))
+        act(&path).map_err(|e| format!("{action_err_prefix}: {e}"))
     }
+}
+
+pub(crate) fn handoff_reviewed_with<F, P>(
+    root_path: &Path,
+    root_identity: &str,
+    mode: DuplicateMatchMode,
+    file: &DuplicateFile,
+    page_keepers: P,
+    reveal: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+    P: FnMut(usize) -> Result<DuplicateMembersPage, String>,
+{
+    run_reviewed_with(
+        root_path,
+        root_identity,
+        mode,
+        file,
+        None,
+        false,
+        "opening it",
+        "Could not send the Explorer request",
+        page_keepers,
+        reveal,
+    )
 }
 
 /// Validate an exact-content duplicate and its live keeper, then move the target to the Recycle Bin.
@@ -930,8 +972,8 @@ pub(crate) fn recycle_reviewed_with<F, P>(
     mode: DuplicateMatchMode,
     file: &DuplicateFile,
     keeper_item_id: Option<&str>,
-    mut page_keepers: P,
-    mut recycle: F,
+    page_keepers: P,
+    recycle: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Path) -> Result<(), String>,
@@ -948,61 +990,18 @@ where
             return Err("The protected Keeper copy cannot be moved to the Recycle Bin.".into());
         }
     }
-    let stale = |reason: String| {
-        format!("This file or its matching keeper changed. Scan again before recycling. ({reason})")
-    };
-    validate_relative_path(&file.relative_path).map_err(stale)?;
-    let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = candidate_abs_path(&root, &file.relative_path);
-    let locks = lock_ancestors(&root, &path).map_err(stale)?;
-    if identity(&root).ok().as_deref() != Some(root_identity) {
-        return Err(stale("folder identity changed".into()));
-    }
-    let target = lock_file(&path).map_err(stale)?;
-    validate_file(&root, &path, file).map_err(stale)?;
-    let hash = file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
-    if hashing::hash_file(&path).map_err(|e| stale(e.to_string()))? != hash {
-        return Err(stale("file contents changed".into()));
-    }
-    let mut cursor = 0;
-    loop {
-        let page = page_keepers(cursor).map_err(stale)?;
-        for keeper in page.files {
-            if keeper.id == file.id {
-                continue;
-            }
-            if let Some(required_id) = keeper_item_id {
-                if keeper.id.as_deref() != Some(required_id) {
-                    continue;
-                }
-            }
-            if validate_relative_path(&keeper.relative_path).is_err() {
-                continue;
-            }
-            let candidate = candidate_abs_path(&root, &keeper.relative_path);
-            if let (Ok(_keeper_locks), Ok(_keeper)) =
-                (lock_ancestors(&root, &candidate), lock_file(&candidate))
-            {
-                if validate_file(&root, &candidate, &keeper).is_ok()
-                    && keeper.hash.as_deref() == Some(hash)
-                    && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
-                {
-                    validate_file(&root, &path, file).map_err(stale)?;
-                    // Release handles on the target before invoking the OS Recycle Bin operation,
-                    // while keeping the verified Keeper handle locked during removal.
-                    drop(target);
-                    drop(locks);
-                    return recycle(&path)
-                        .map_err(|e| format!("Could not move file to Recycle Bin: {e}"));
-                }
-            }
-        }
-        match page.next_cursor {
-            Some(next) if next > cursor => cursor = next,
-            _ => break,
-        }
-    }
-    Err(stale("no reviewed matching keeper remains".into()))
+    run_reviewed_with(
+        root_path,
+        root_identity,
+        mode,
+        file,
+        keeper_item_id,
+        true,
+        "recycling",
+        "Could not move file to Recycle Bin",
+        page_keepers,
+        recycle,
+    )
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
