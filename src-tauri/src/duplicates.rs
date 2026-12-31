@@ -570,10 +570,14 @@ fn physical_file_identity(fp: &str) -> Option<&str> {
 fn deduplicate_hardlinks<'a>(
     root: &Path,
     candidates: Vec<&'a CandidateFile>,
+    cancel: &AtomicBool,
 ) -> Vec<(&'a CandidateFile, Option<String>)> {
     let mut seen_inodes = std::collections::HashSet::new();
     let mut unique = Vec::with_capacity(candidates.len());
     for file in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let fp = file
             .fingerprint
             .clone()
@@ -656,12 +660,34 @@ fn build_groups(
             continue;
         }
 
-        let unique = deduplicate_hardlinks(root, bucket);
+        let unique = deduplicate_hardlinks(root, bucket, cancel);
         if unique.len() < 2 {
             continue;
         }
 
         if mode == DuplicateMatchMode::Hash {
+            // Short-circuit 0-byte files: all empty files share the empty BLAKE3 digest.
+            if unique[0].0.size == 0 {
+                let empty_hash = blake3::hash(&[]).to_hex().to_string();
+                let mut empty_group = Vec::with_capacity(unique.len());
+                for (file, fp) in unique {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    hashed_files += 1;
+                    on_hash_progress(file, 0, 0, true);
+                    empty_group.push((file, fp));
+                }
+                if empty_group.len() >= 2 {
+                    groups.push(make_group(
+                        root,
+                        empty_hash.clone(),
+                        empty_group,
+                        Some(empty_hash),
+                    ));
+                }
+                continue;
+            }
             let needs_partial = unique[0].0.size > PARTIAL_HASH_THRESHOLD;
             let partial_buckets: Vec<Vec<(&CandidateFile, Option<String>)>> = if needs_partial {
                 let mut by_partial: HashMap<String, Vec<(&CandidateFile, Option<String>)>> =
@@ -670,6 +696,7 @@ fn build_groups(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
+                    on_hash_progress(file, 0, file.size, false);
                     let abs_path = candidate_abs_path(root, &file.relative_path);
                     match hashing::hash_file_partial(&abs_path, file.size, || {
                         !cancel.load(Ordering::Relaxed)
@@ -678,7 +705,17 @@ fn build_groups(
                         Err(error) => warning(warnings, &abs_path, error),
                     }
                 }
-                by_partial.into_values().filter(|v| v.len() >= 2).collect()
+                let mut survivors = Vec::new();
+                for bucket in by_partial.into_values() {
+                    if bucket.len() >= 2 {
+                        survivors.push(bucket);
+                    } else if let Some((pruned_file, _)) = bucket.first() {
+                        // Advance UI progress for candidates pruned by partial hash so large
+                        // same-size unique sets do not stall at 0%.
+                        on_hash_progress(pruned_file, pruned_file.size, pruned_file.size, true);
+                    }
+                }
+                survivors
             } else {
                 vec![unique]
             };
@@ -822,8 +859,9 @@ where
             "This file or its matching keeper changed. Scan again before opening it. ({reason})"
         )
     };
+    validate_relative_path(&file.relative_path).map_err(&stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = root.join(&file.relative_path);
+    let path = candidate_abs_path(&root, &file.relative_path);
     let _locks = lock_ancestors(&root, &path).map_err(&stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
@@ -840,10 +878,10 @@ where
         loop {
             let page = page_keepers(cursor).map_err(&stale)?;
             for keeper in page.files {
-                if keeper.id == file.id {
+                if keeper.id == file.id || validate_relative_path(&keeper.relative_path).is_err() {
                     continue;
                 }
-                let candidate = root.join(&keeper.relative_path);
+                let candidate = candidate_abs_path(&root, &keeper.relative_path);
                 if let (Ok(_keeper_locks), Ok(_keeper)) =
                     (lock_ancestors(&root, &candidate), lock_file(&candidate))
                 {
@@ -897,8 +935,9 @@ where
     let stale = |reason: String| {
         format!("This file or its matching keeper changed. Scan again before recycling. ({reason})")
     };
+    validate_relative_path(&file.relative_path).map_err(&stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = root.join(&file.relative_path);
+    let path = candidate_abs_path(&root, &file.relative_path);
     let locks = lock_ancestors(&root, &path).map_err(&stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
@@ -921,7 +960,10 @@ where
                     continue;
                 }
             }
-            let candidate = root.join(&keeper.relative_path);
+            if validate_relative_path(&keeper.relative_path).is_err() {
+                continue;
+            }
+            let candidate = candidate_abs_path(&root, &keeper.relative_path);
             if let (Ok(_keeper_locks), Ok(_keeper)) =
                 (lock_ancestors(&root, &candidate), lock_file(&candidate))
             {

@@ -688,10 +688,10 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
             progress_sink.flush();
             let report = result?;
 
-            if matches!(
-                report.status,
-                RunStatus::Completed | RunStatus::CompletedWithErrors | RunStatus::Failed
-            ) {
+            let has_changes = report.files_copied > 0 || report.files_deleted > 0;
+            if matches!(report.status, RunStatus::CompletedWithErrors | RunStatus::Failed)
+                || (report.status == RunStatus::Completed && has_changes)
+            {
                 notify_sync_report(&app_emit, &pair_name, &report);
             }
             Ok(())
@@ -700,13 +700,18 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
         release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
 
         if let Err(e) = run_result {
-            let pair_name = db
-                .get_pair(&pair_id_for_release)
-                .ok()
-                .flatten()
-                .map(|p| p.name)
-                .unwrap_or_else(|| pair_id_for_release.clone());
-            notify_sync_error(&app_emit, &pair_name, &e);
+            let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || e == "cancelled"
+                || e == "scan cancelled";
+            if !was_cancelled {
+                let pair_name = db
+                    .get_pair(&pair_id_for_release)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| pair_id_for_release.clone());
+                notify_sync_error(&app_emit, &pair_name, &e);
+            }
         }
     }));
 }
@@ -735,6 +740,15 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
         let run_result = (|| -> Result<(), String> {
             let _permit =
                 crate::commands::run::admit_manual_run(&work_coordinator, roots, &cancel)?;
+            // Re-fetch live pair config after admission wait so deleted/disabled/edited
+            // pairs are never executed against stale settings.
+            let Some(current) = db.get_pair(&pair.id).map_err(|e| e.to_string())? else {
+                return Ok(());
+            };
+            if !current.enabled {
+                return Ok(());
+            }
+            let pair = current;
             let pair_name = pair.name.clone();
             let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
@@ -779,13 +793,18 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
         release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
 
         if let Err(e) = run_result {
-            let pair_name = db
-                .get_pair(&pair_id_for_release)
-                .ok()
-                .flatten()
-                .map(|p| p.name)
-                .unwrap_or_else(|| pair_id_for_release.clone());
-            notify_sync_error(&app_emit, &pair_name, &e);
+            let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
+                || e == "cancelled"
+                || e == "scan cancelled";
+            if !was_cancelled {
+                let pair_name = db
+                    .get_pair(&pair_id_for_release)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| pair_id_for_release.clone());
+                notify_sync_error(&app_emit, &pair_name, &e);
+            }
         }
     }));
 }

@@ -402,15 +402,33 @@ impl WorkCoordinator {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<HeavyJobPermit, String> {
         let mut slots = self.heavy_jobs.lock().map_err(|e| e.to_string())?;
-        slots.manual_waiters += 1;
+        // Only reserve capacity priority against background jobs when capacity itself is exhausted;
+        // a manual waiter blocked solely on root overlap should not starve unrelated background pairs.
+        let mut counted_waiter = false;
         while !can_admit(&slots, &request) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                slots.manual_waiters -= 1;
+                if counted_waiter {
+                    slots.manual_waiters -= 1;
+                    if slots.manual_waiters == 0 {
+                        self.wake.notify_all();
+                        self.released.notify_waiters();
+                    }
+                }
                 return Err("cancelled".into());
+            }
+            if slots.available == 0 && !counted_waiter {
+                slots.manual_waiters += 1;
+                counted_waiter = true;
             }
             slots = self.wake.wait(slots).map_err(|e| e.to_string())?;
         }
-        slots.manual_waiters -= 1;
+        if counted_waiter {
+            slots.manual_waiters -= 1;
+            if slots.manual_waiters == 0 {
+                self.wake.notify_all();
+                self.released.notify_waiters();
+            }
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -487,8 +505,10 @@ fn can_admit(slots: &WorkState, request: &WorkRequest) -> bool {
                 .any(|active| request.roots.iter().any(|root| paths_overlap(active, root))))
 }
 
-fn paths_overlap(left: &PathBuf, right: &PathBuf) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
+fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let left_s = left.to_string_lossy();
+    let right_s = right.to_string_lossy();
+    crate::path_normalization::pair_roots_nested(&left_s, &right_s)
 }
 
 impl Drop for HeavyJobPermit {
@@ -533,6 +553,8 @@ pub struct AppState {
     pub tray_update_status: Mutex<TrayUpdateStatus>,
     pub ui_keep_alive: AtomicBool,
     pub pending_open_updates: AtomicBool,
+    pub tray_refresh_gen: std::sync::atomic::AtomicU64,
+    pub update_check_gen: std::sync::atomic::AtomicU64,
     /// Cancellation flags for active duplicate analysis jobs.
     pub duplicate_scan_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Roots with an active legacy duplicate operation; rejecting repeats bounds queued work.
@@ -582,6 +604,8 @@ impl AppState {
             tray_update_status: Mutex::new(TrayUpdateStatus::Unknown),
             ui_keep_alive: AtomicBool::new(false),
             pending_open_updates: AtomicBool::new(false),
+            tray_refresh_gen: std::sync::atomic::AtomicU64::new(0),
+            update_check_gen: std::sync::atomic::AtomicU64::new(0),
             duplicate_scan_cancels: Mutex::new(HashMap::new()),
             active_duplicate_jobs: Mutex::new(HashSet::new()),
             sniffer,

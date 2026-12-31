@@ -474,6 +474,7 @@ fn path_exists_or_symlink(path: &Path, display_rel: &str) -> Result<bool, String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_rename_side(
     mode: SyncMode,
     conflict_policy: ConflictPolicy,

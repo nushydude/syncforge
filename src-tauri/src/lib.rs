@@ -214,6 +214,7 @@ pub fn run() {
             commands::sniffer::prepare_sniffer_action,
             commands::sniffer::execute_sniffer_action,
             commands::sniffer::show_sniffer_item_properties,
+            commands::sniffer::open_sniffer_item,
             update_channels::check_update_channel,
             update_channels::set_update_channel,
             update_channels::get_tray_update_status,

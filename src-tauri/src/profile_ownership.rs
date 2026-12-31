@@ -65,11 +65,21 @@ fn acquire(data_dir: &Path) -> Result<File, AdmissionFailure> {
             return Err(io_failure("guard identity", io::ErrorKind::InvalidData.into()));
         }
     }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(AdmissionFailure::Busy),
-        Err(TryLockError::Error(e)) => Err(io_failure("guard lock", e)),
+    // Briefly retry on WouldBlock so a relaunched instance (e.g. after auto-update)
+    // does not lose the race while the exiting parent process releases its handle.
+    const RETRY_ATTEMPTS: usize = 24;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    for attempt in 0..=RETRY_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if attempt < RETRY_ATTEMPTS => {
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(TryLockError::WouldBlock) => return Err(AdmissionFailure::Busy),
+            Err(TryLockError::Error(e)) => return Err(io_failure("guard lock", e)),
+        }
     }
+    Err(AdmissionFailure::Busy)
 }
 
 fn admit<T>(data_dir: &Path, bootstrap: impl FnOnce(File) -> T) -> Result<T, AdmissionFailure> {

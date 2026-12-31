@@ -41,7 +41,7 @@ fn save_update_channel(data_dir: &Path, channel: UpdateChannel) {
         return;
     };
     let path = data_dir.join(UPDATE_CHANNEL_FILENAME);
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_file_name(format!(".update-channel-{}.tmp", uuid::Uuid::new_v4()));
     if std::fs::write(&tmp, &payload).is_ok() {
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -205,6 +205,7 @@ pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'
         })
         .unwrap_or(false);
     if changed {
+        state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         save_update_channel(&state.data_dir, channel);
         set_tray_update_status(&app, &state, TrayUpdateStatus::Unknown);
     }
@@ -256,16 +257,19 @@ pub async fn check_update_channel(
     if changed {
         save_update_channel(&state.data_dir, channel);
     }
+    let check_gen = state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let app = webview.app_handle().clone();
     set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
 
     match check_update_for_app(&app, channel).await {
         Ok(Some(update)) => {
-            set_tray_update_status(
-                &app,
-                &state,
-                TrayUpdateStatus::Available { version: update.version.clone(), channel },
-            );
+            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
+                set_tray_update_status(
+                    &app,
+                    &state,
+                    TrayUpdateStatus::Available { version: update.version.clone(), channel },
+                );
+            }
             Ok(Some(ChannelUpdateMetadata {
                 current_version: update.current_version.clone(),
                 version: update.version.clone(),
@@ -276,11 +280,15 @@ pub async fn check_update_channel(
             }))
         }
         Ok(None) => {
-            set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
+            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
+                set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
+            }
             Ok(None)
         }
         Err(error) => {
-            set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
+            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
+                set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
+            }
             Err(error)
         }
     }
@@ -288,16 +296,18 @@ pub async fn check_update_channel(
 
 pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
     let channel = state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+    let check_gen = state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
 
     std::mem::drop(tauri::async_runtime::spawn(async move {
-        let window_hidden = app
-            .get_webview_window("main")
-            .and_then(|w| w.is_visible().ok())
-            .is_some_and(|visible| !visible);
+        let window_hidden =
+            !app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
 
         match check_update_for_app(&app, channel).await {
             Ok(Some(update)) => {
+                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+                    return;
+                }
                 let version = update.version.clone();
                 let body = update.body.clone();
                 set_tray_update_status(
@@ -323,6 +333,9 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
                     .show();
             }
             Ok(None) => {
+                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+                    return;
+                }
                 set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
                 let _ = app.emit(
                     "tray://update-status",
@@ -344,6 +357,9 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
                 }
             }
             Err(error) => {
+                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+                    return;
+                }
                 set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
                 let _ = app.emit(
                     "tray://update-status",

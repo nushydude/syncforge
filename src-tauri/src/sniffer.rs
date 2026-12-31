@@ -560,6 +560,18 @@ impl SnifferService {
         if !columns.iter().any(|column| column == "own_incomplete") {
             conn.execute_batch("ALTER TABLE nodes ADD COLUMN own_incomplete INTEGER NOT NULL DEFAULT 0; UPDATE nodes SET own_incomplete=1 WHERE EXISTS(SELECT 1 FROM issues WHERE issues.node_id=nodes.id AND issues.category<>'skippedLink');")?;
         }
+        let scan_columns = conn
+            .prepare("PRAGMA table_info(scans)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !scan_columns.iter().any(|column| column == "published") {
+            conn.execute_batch(
+                "ALTER TABLE scans ADD COLUMN published INTEGER NOT NULL DEFAULT 1;",
+            )?;
+        }
+        // Discard unpublished staged refreshes from interrupted sessions so restart never
+        // restores a partial subtree stage over the previous published full-tree scan.
+        conn.execute("DELETE FROM scans WHERE published = 0", [])?;
         conn.execute("UPDATE scans SET status='failed',finished_at=?1,error='Scan interrupted when SyncForge stopped' WHERE status IN ('queued','scanning','cancelling')", [now_ms()])?;
         conn.execute("DELETE FROM scans WHERE status NOT IN ('queued','scanning','cancelling') AND last_accessed<?1", [now_ms() - RETENTION_MS])?;
         conn.execute("DELETE FROM scans WHERE id IN (SELECT id FROM scans WHERE status NOT IN ('queued','scanning','cancelling') ORDER BY last_accessed DESC LIMIT -1 OFFSET 8)", [])?;
@@ -707,7 +719,8 @@ impl SnifferService {
             error: None,
             refreshed_directory_id: None,
         };
-        self.db.lock().map_err(|e| sql_error("scan", e))?.execute("INSERT INTO scans(id,generation_id,root_display,root_native,status,revision,started_at,last_accessed) VALUES(?1,?2,?3,?4,'queued',1,?5,?5)", params![id,generation_id,display(&root),path_bytes(&root),now]).map_err(|e| sql_error("scan",e))?;
+        let published_flag: i64 = if refresh.is_some() { 0 } else { 1 };
+        self.db.lock().map_err(|e| sql_error("scan", e))?.execute("INSERT INTO scans(id,generation_id,root_display,root_native,status,revision,started_at,last_accessed,published) VALUES(?1,?2,?3,?4,'queued',1,?5,?5,?6)", params![id,generation_id,display(&root),path_bytes(&root),now,published_flag]).map_err(|e| sql_error("scan",e))?;
         self.has_scans.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
         self.jobs.lock().map_err(|e| sql_error("scan", e))?.insert(
@@ -905,7 +918,7 @@ impl SnifferService {
         let result = if let Some(id) = id {
             db.query_row("SELECT id,generation_id,root_display,root_node_id,status,revision,files,folders,bytes,issues,coverage,stale,current_directory,started_at,finished_at,error FROM scans WHERE id=?1 ORDER BY started_at DESC LIMIT 1", [id], row_snapshot).optional()
         } else {
-            db.query_row("SELECT id,generation_id,root_display,root_node_id,status,revision,files,folders,bytes,issues,coverage,stale,current_directory,started_at,finished_at,error FROM scans ORDER BY started_at DESC LIMIT 1", [], row_snapshot).optional()
+            db.query_row("SELECT id,generation_id,root_display,root_node_id,status,revision,files,folders,bytes,issues,coverage,stale,current_directory,started_at,finished_at,error FROM scans WHERE published=1 ORDER BY started_at DESC LIMIT 1", [], row_snapshot).optional()
         };
         result.map_err(|e| sql_error("getScan", e))
     }
@@ -921,10 +934,11 @@ impl SnifferService {
             SnifferError::new("notFound", "cancel", false, "The scan is no longer active.")
         })?;
         if matches!(job.snapshot.status, ScanStatus::Queued | ScanStatus::Scanning) {
+            // Set the cooperative cancel flag without touching SQLite outside `self.publication`,
+            // avoiding injecting writes into an active uncommitted batch/refresh transaction.
             job.cancel.store(true, Ordering::Release);
             job.snapshot.status = ScanStatus::Cancelling;
             job.snapshot.revision += 1;
-            self.persist_snapshot(&job.snapshot)?;
             let _ = app.emit(PROGRESS_EVENT, &job.snapshot);
         }
         Ok(job.snapshot.clone())
@@ -1035,6 +1049,22 @@ impl SnifferService {
         let staged_retained: i64 = db
             .query_row("SELECT COUNT(*) FROM issues WHERE scan_id=?1", [scan], |r| r.get(0))
             .map_err(|e| sql_error("refresh", e))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(SnifferError::new(
+                "cancelled",
+                "refresh",
+                false,
+                "Refresh cancelled before publishing.",
+            ));
+        }
+        if self.index_bytes() > INDEX_BUDGET_BYTES {
+            return Err(SnifferError::new(
+                "resourceLimit",
+                "refresh",
+                false,
+                "Folder Sniffer's index budget was reached before publishing this refresh.",
+            ));
+        }
         let old_key_upper = path_key_upper_bound(&old_key);
         db.execute_batch("BEGIN IMMEDIATE").map_err(|e| sql_error("refresh", e))?;
         let result = (|| -> Result<(), SnifferError> {
@@ -1045,9 +1075,9 @@ impl SnifferService {
             )
             .map_err(|e| sql_error("refresh", e))?;
             db.execute("WITH RECURSIVE tree(id,key,depth) AS (SELECT id,'/',0 FROM nodes WHERE scan_id=?1 AND parent_id IS NULL UNION ALL SELECT n.id,tree.key||n.id||'/',tree.depth+1 FROM nodes n JOIN tree ON n.parent_id=tree.id WHERE n.scan_id=?1) UPDATE nodes SET path_key=(SELECT key FROM tree WHERE tree.id=nodes.id),depth=(SELECT depth FROM tree WHERE tree.id=nodes.id) WHERE scan_id=?1",[scan]).map_err(|e|sql_error("refresh",e))?;
-            db.execute("INSERT INTO issues(scan_id,node_id,category,path_display,code,message) SELECT ?1,i.node_id+?2,i.category,i.path_display,i.code,i.message FROM issues i JOIN nodes n ON n.id=i.node_id WHERE i.scan_id=?3 AND NOT (n.path_key >= ?4 AND n.path_key < ?5)",params![scan,offset,old_scan,old_key,old_key_upper]).map_err(|e|sql_error("refresh",e))?;
+            db.execute("INSERT INTO issues(scan_id,node_id,category,path_display,code,message) SELECT ?1,CASE WHEN i.node_id IS NULL THEN NULL ELSE i.node_id+?2 END,i.category,i.path_display,i.code,i.message FROM issues i LEFT JOIN nodes n ON n.id=i.node_id WHERE i.scan_id=?3 AND (i.node_id IS NULL OR NOT (n.path_key >= ?4 AND n.path_key < ?5))",params![scan,offset,old_scan,old_key,old_key_upper]).map_err(|e|sql_error("refresh",e))?;
             db.execute(
-                "UPDATE scans SET root_display=?2,root_native=?3,root_node_id=?4 WHERE id=?1",
+                "UPDATE scans SET root_display=?2,root_native=?3,root_node_id=?4,published=1 WHERE id=?1",
                 params![scan, old.root, root_native, new_root],
             )
             .map_err(|e| sql_error("refresh", e))?;
@@ -1088,6 +1118,15 @@ impl SnifferService {
             params![scan, ISSUE_DETAIL_LIMIT],
         )
         .map_err(|e| sql_error("refresh", e))?;
+        if cancel.load(Ordering::Acquire) {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(SnifferError::new(
+                "cancelled",
+                "refresh",
+                false,
+                "Refresh cancelled before publishing.",
+            ));
+        }
         db.execute_batch("COMMIT").map_err(|e| sql_error("refresh", e))?;
         drop(db);
         self.update_job_quiet(scan, |snapshot| {
@@ -1272,12 +1311,12 @@ impl SnifferService {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| sql_error("scan", e))?;
         let result = (|| {
+            if self.index_bytes() > INDEX_BUDGET_BYTES {
+                return Err(SnifferError::new("resourceLimit", "scan", false, "Folder Sniffer's index budget was reached. Committed partial results were retained."));
+            }
             for child in batch.drain(..) {
                 if cancel.load(Ordering::Acquire) {
                     break;
-                }
-                if self.index_bytes() > INDEX_BUDGET_BYTES {
-                    return Err(SnifferError::new("resourceLimit", "scan", false, "Folder Sniffer's index budget was reached. Committed partial results were retained."));
                 }
                 match child {
                     Ok(path) => self.index_child(scan, parent, depth, &path)?,
@@ -2201,6 +2240,7 @@ impl SnifferService {
         })
     }
     pub fn native_node_path(&self, scan_id: &str, node_id: &str) -> Result<PathBuf, SnifferError> {
+        let _publication = self.publication.lock().map_err(|e| sql_error("properties", e))?;
         let id = node_id
             .parse::<i64>()
             .map_err(|_| SnifferError::new("notFound", "properties", false, "Invalid node."))?;

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { pickFolder } from "../../api/pairs";
 import { formatDisplayPath } from "../../lib/formatPath";
 import { RecycleConfirmModal } from "../common/RecycleConfirmModal";
@@ -15,6 +15,7 @@ import {
   querySnifferEntries,
   querySnifferIssues,
   refreshSnifferSubtree,
+  openSnifferItem,
   showSnifferItemProperties,
   startSnifferScan,
 } from "../../api/sniffer";
@@ -1414,7 +1415,7 @@ export function FolderSnifferView({
                 <button
                   type="button"
                   onClick={() =>
-                    void openPath(selected.fullPath).catch((e) =>
+                    void openSnifferItem(scan.id, selected.nodeId).catch((e) =>
                       setError({ ...errorDetail(e), operation: "open" }),
                     )
                   }
@@ -1423,14 +1424,22 @@ export function FolderSnifferView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void revealItemInDir(selected.fullPath)}
+                  onClick={() =>
+                    void revealItemInDir(selected.fullPath).catch((e) =>
+                      setError({ ...errorDetail(e), operation: "open" }),
+                    )
+                  }
                 >
                   Show in Explorer
                 </button>
                 <button
                   type="button"
                   onClick={() =>
-                    void navigator.clipboard.writeText(selected.fullPath)
+                    void navigator.clipboard
+                      .writeText(selected.fullPath)
+                      .catch((e) =>
+                        setError({ ...errorDetail(e), operation: "copy" }),
+                      )
                   }
                 >
                   Copy path

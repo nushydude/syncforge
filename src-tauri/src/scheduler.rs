@@ -252,10 +252,10 @@ impl ScheduleService {
             deadline_state,
             clock,
             move || match load_state.db.list_pairs() {
-                Ok(pairs) => build_scheduled_pairs(&pairs, (load_clock)()),
+                Ok(pairs) => Some(build_scheduled_pairs(&pairs, (load_clock)())),
                 Err(e) => {
                     eprintln!("scheduler: list pairs failed: {e}");
-                    Vec::new()
+                    None
                 }
             },
             move |pair_id| {
@@ -289,7 +289,7 @@ async fn run_scheduler_loop<L, E>(
     wake: Arc<Notify>,
     deadline_state: Arc<std::sync::Mutex<DeadlineState>>,
     clock: Clock,
-    load_scheduled: L,
+    mut load_scheduled: L,
     enqueue: E,
 ) where
     L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
@@ -300,7 +300,7 @@ async fn run_scheduler_loop<L, E>(
         wake,
         deadline_state,
         clock,
-        load_scheduled,
+        move || Some(load_scheduled()),
         enqueue,
         |_| {},
     )
@@ -316,7 +316,7 @@ async fn run_scheduler_loop_with_hook<L, E, H>(
     enqueue: E,
     mut on_tick: H,
 ) where
-    L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
+    L: FnMut() -> Option<Vec<ScheduledPair>> + Send + 'static,
     E: Fn(String) + Send + 'static,
     H: FnMut(DateTime<Utc>) + Send + 'static,
 {
@@ -330,12 +330,20 @@ async fn run_scheduler_loop_with_hook<L, E, H>(
         let scheduled = load_scheduled();
         let now = (clock)();
         on_tick(now);
-        let sleep_until = scheduler_tick(&mut scheduler_state, &scheduled, now, |pair_id| {
-            enqueue(pair_id.to_string());
-        });
+        let sleep_until = if let Some(scheduled) = scheduled {
+            scheduler_tick(&mut scheduler_state, &scheduled, now, |pair_id| {
+                enqueue(pair_id.to_string());
+            })
+        } else {
+            // Preserve existing deadlines across transient DB read errors.
+            scheduler_state.next_wake(now)
+        };
         let sleep_for = sleep_until
             .map(|next| {
-                (next - now).to_std().unwrap_or(Duration::from_secs(1)).max(Duration::from_secs(1))
+                (next - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1))
+                    .clamp(Duration::from_secs(1), Duration::from_secs(60))
             })
             .unwrap_or(Duration::from_secs(30));
 

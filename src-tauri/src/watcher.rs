@@ -464,7 +464,10 @@ pub fn refresh_watch_service(app: &AppHandle, state: &Arc<AppState>) -> Result<(
     let pairs = state.db.list_pairs().map_err(|e| e.to_string())?;
     let epoch = state.watch_gate.lock().map_err(|e| e.to_string())?.invalidate();
     if let Some(service) = guard.as_ref() {
-        service.control.send(Control::Refresh(pairs, epoch)).map_err(|e| e.to_string())?;
+        if service.control.send(Control::Refresh(pairs.clone(), epoch)).is_err() {
+            // Supervisor thread exited unexpectedly; respawn a clean worker.
+            *guard = Some(WatchService::start(app.clone(), Arc::clone(state), pairs, epoch));
+        }
     } else {
         *guard = Some(WatchService::start(app.clone(), Arc::clone(state), pairs, epoch));
     }

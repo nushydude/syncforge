@@ -120,6 +120,8 @@ pub trait DatabaseHandle {
     fn insert_run_items(&self, items: &[RunItem]) -> Result<()>;
 }
 
+type RawBaselineRow = (String, Option<String>, Option<String>);
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -849,6 +851,8 @@ impl Database {
     ) -> Result<duplicates::DuplicateGroupsPage> {
         self.validate_duplicate_revision(job_id, revision)?;
         let limit = limit.clamp(1, duplicates::DUPLICATE_PAGE_LIMIT);
+        let cursor_i64 = i64::try_from(cursor).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let next_cursor_val = cursor.checked_add(limit).ok_or(rusqlite::Error::InvalidQuery)?;
         let exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM duplicate_result_index WHERE job_id=?1 AND revision=?2)",
             params![job_id, revision],
@@ -867,7 +871,7 @@ impl Database {
              ORDER BY g.ordinal LIMIT ?4",
         )?;
         let rows = stmt
-            .query_map(params![job_id, revision, cursor as i64, (limit + 1) as i64], |r| {
+            .query_map(params![job_id, revision, cursor_i64, (limit + 1) as i64], |r| {
                 let sample_json: Option<String> = r.get(5)?;
                 let sample_name = sample_json
                     .and_then(|json| serde_json::from_str::<duplicates::DuplicateFile>(&json).ok())
@@ -890,7 +894,7 @@ impl Database {
         Ok(duplicates::DuplicateGroupsPage {
             revision: revision.into(),
             groups: rows.into_iter().take(limit).collect(),
-            next_cursor: more.then_some(cursor + limit),
+            next_cursor: more.then_some(next_cursor_val),
         })
     }
 
@@ -915,16 +919,17 @@ impl Database {
     ) -> Result<duplicates::DuplicateMembersPage> {
         self.validate_duplicate_revision(job_id, revision)?;
         let limit = limit.clamp(1, duplicates::DUPLICATE_PAGE_LIMIT);
+        let cursor_i64 = i64::try_from(cursor).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let next_cursor_val = cursor.checked_add(limit).ok_or(rusqlite::Error::InvalidQuery)?;
         let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM duplicate_group_index WHERE job_id=?1 AND revision=?2 AND group_id=?3)", params![job_id,revision,group_id], |r| r.get(0))?;
         if !exists {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
         let mut stmt = self.conn.prepare("SELECT file_json FROM duplicate_member_index WHERE job_id=?1 AND revision=?2 AND group_id=?3 AND ordinal>=?4 ORDER BY ordinal LIMIT ?5")?;
         let json = stmt
-            .query_map(
-                params![job_id, revision, group_id, cursor as i64, (limit + 1) as i64],
-                |r| r.get::<_, String>(0),
-            )?
+            .query_map(params![job_id, revision, group_id, cursor_i64, (limit + 1) as i64], |r| {
+                r.get::<_, String>(0)
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let more = json.len() > limit;
         let files = json
@@ -936,7 +941,7 @@ impl Database {
             revision: revision.into(),
             group_id: group_id.into(),
             files,
-            next_cursor: more.then_some(cursor + limit),
+            next_cursor: more.then_some(next_cursor_val),
         })
     }
 
@@ -1161,7 +1166,7 @@ impl Database {
         &self,
         pair: &FolderPair,
         roots_json: &str,
-    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
+    ) -> Result<Option<RawBaselineRow>> {
         if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
             return Ok(None);
         }
@@ -1199,7 +1204,7 @@ impl Database {
         &self,
         pair: &FolderPair,
         roots: &str,
-    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
+    ) -> Result<Option<RawBaselineRow>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,

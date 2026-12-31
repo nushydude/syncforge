@@ -1309,23 +1309,21 @@ where
         };
         if result.is_err() {
             match action {
-                SyncAction::RenameLeft { path: to, .. } => {
+                SyncAction::RenameLeft { path: to, .. }
                     if precondition_index
                         .as_ref()
                         .and_then(|idx| idx.left.get(to.as_str()))
-                        .is_some_and(|e| e.is_dir)
-                    {
-                        failed_dir_renames_left.push(to.clone());
-                    }
+                        .is_some_and(|e| e.is_dir) =>
+                {
+                    failed_dir_renames_left.push(to.clone());
                 }
-                SyncAction::RenameRight { path: to, .. } => {
+                SyncAction::RenameRight { path: to, .. }
                     if precondition_index
                         .as_ref()
                         .and_then(|idx| idx.right.get(to.as_str()))
-                        .is_some_and(|e| e.is_dir)
-                    {
-                        failed_dir_renames_right.push(to.clone());
-                    }
+                        .is_some_and(|e| e.is_dir) =>
+                {
+                    failed_dir_renames_right.push(to.clone());
                 }
                 _ => {}
             }

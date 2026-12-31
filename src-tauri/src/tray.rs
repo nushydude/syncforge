@@ -181,7 +181,27 @@ pub fn format_tooltip(snapshot: &TraySnapshot, now: DateTime<Local>) -> String {
     if let TrayUpdateStatus::Available { version, .. } = &snapshot.update_status {
         lines.push(format!("Update available: v{version}"));
     }
-    lines.join("\n")
+    let full = lines.join("\n");
+    #[cfg(windows)]
+    {
+        // Windows NOTIFYICONDATAW.szTip is capped at 128 UTF-16 code units including NUL.
+        const MAX_UTF16: usize = 127;
+        if full.encode_utf16().count() > MAX_UTF16 {
+            let mut out = String::new();
+            let mut units = 0usize;
+            for ch in full.chars() {
+                let len = ch.len_utf16();
+                if units + len + 1 > MAX_UTF16 {
+                    out.push('…');
+                    break;
+                }
+                out.push(ch);
+                units += len;
+            }
+            return out;
+        }
+    }
+    full
 }
 
 fn build_snapshot(
@@ -499,11 +519,21 @@ pub fn refresh_tray(app: &AppHandle) {
     }
     let state = Arc::clone(state.inner());
     let app_handle = app.clone();
+    let generation = state.tray_refresh_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
 
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
         let snapshot = collect_snapshot(&app_handle, &state);
+        if state.tray_refresh_gen.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return;
+        }
         let app_for_ui = app_handle.clone();
+        let state_for_ui = Arc::clone(&state);
         let _ = app_handle.run_on_main_thread(move || {
+            if state_for_ui.tray_refresh_gen.load(std::sync::atomic::Ordering::Acquire)
+                != generation
+            {
+                return;
+            }
             if let Some(tray) = app_for_ui.tray_by_id(TRAY_ID) {
                 if let Ok(menu) = build_tray_menu(&app_for_ui, &snapshot) {
                     let _ = tray.set_menu(Some(menu));
