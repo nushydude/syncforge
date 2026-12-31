@@ -105,9 +105,12 @@ const selectPairs = (s: PairsStoreState) => s.pairs;
  */
 export function RunQueuePanel({
   onResolveConflict,
+  onSelectPair,
 }: {
   onResolveConflict: (planId: string) => void;
+  onSelectPair?: (pairId: string) => void;
 }) {
+  const handleSelectPair = onSelectPair ?? selectPair;
   const runState = useRunStore(selectQueue);
   const activePreview = usePairsStore(
     useCallback(
@@ -166,7 +169,7 @@ export function RunQueuePanel({
             <button
               type="button"
               className="run-queue-name"
-              onClick={() => selectPair(runState.activePairId!)}
+              onClick={() => handleSelectPair(runState.activePairId!)}
             >
               {activePairName}
             </button>
@@ -211,7 +214,7 @@ export function RunQueuePanel({
               <button
                 type="button"
                 className="run-queue-name"
-                onClick={() => selectPair(pairId)}
+                onClick={() => handleSelectPair(pairId)}
               >
                 {pairName}
               </button>
@@ -236,7 +239,7 @@ export function RunQueuePanel({
             <button
               type="button"
               className="run-queue-name"
-              onClick={() => selectPair(job.pairId)}
+              onClick={() => handleSelectPair(job.pairId)}
             >
               {job.pairName}
             </button>

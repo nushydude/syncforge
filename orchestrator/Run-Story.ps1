@@ -1,4 +1,4 @@
-# Run one story: implement -> review loop -> approve -> merge commit on main
+﻿# Run one story: implement -> review loop -> approve -> merge commit on main
 param(
     [Parameter(Mandatory)]
     [string]$StoryId,
@@ -209,7 +209,9 @@ if ($appVerdict -ne "YES") {
 Assert-CleanWorktree
 
 # Merge story branch into main locally
-Invoke-Git @("checkout", "main") | Out-Null
+if ((Invoke-Git @("checkout", "main")) -ne 0) {
+    throw "git checkout main failed before merging $StoryId"
+}
 if ((Invoke-Git @("merge", "--no-ff", $branch, "-m", "merge: $StoryId $($story.title)")) -ne 0) {
     throw "git merge failed for $StoryId"
 }

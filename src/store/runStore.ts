@@ -18,6 +18,7 @@ import {
 import type {
   ConflictChoice,
   FolderPair,
+  PreviewSummary,
   RunReport,
   RunPairOptions,
   SyncProgress,
@@ -585,6 +586,9 @@ function requeueBusyPair(
   return true;
 }
 
+/** Tracks pairs currently inside the pre-run `previewPair` scan of `resolveConflictsThenRun`. */
+const pendingPreRunScans = new Set<string>();
+
 /** Scans first for `ask` pairs so conflicts can be resolved before executing. */
 async function resolveConflictsThenRun(
   pair: FolderPair,
@@ -607,10 +611,15 @@ async function resolveConflictsThenRun(
       return null;
     }
     verifyQueuedPairRevision(pair.id, pairEditRevision);
-    const plan =
-      options.intent.kind === "fresh"
-        ? await previewApi.previewPair(pair)
-        : null;
+    let plan: PreviewSummary | null = null;
+    if (options.intent.kind === "fresh") {
+      pendingPreRunScans.add(pair.id);
+      try {
+        plan = await previewApi.previewPair(pair);
+      } finally {
+        pendingPreRunScans.delete(pair.id);
+      }
+    }
     if (abortRequested.has(pair.id)) {
       consumeAbort(pair.id);
       finishRun(pair.id, "cancelled");
@@ -657,13 +666,18 @@ async function resolveConflictsThenRun(
       emit();
       return null;
     }
-    const nextOptions =
-      options.intent.kind === "reviewed"
-        ? { ...options, intent: { kind: "reviewed" as const, planId } }
-        : options;
-    return await executeRun(pair, nextOptions, pairEditRevision);
+    return await executeRun(pair, options, pairEditRevision);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
+    const wasCancelled =
+      abortRequested.has(pair.id) ||
+      message.toLowerCase().includes("cancelled");
+    if (wasCancelled) {
+      consumeAbort(pair.id);
+      finishRun(pair.id, "cancelled");
+      emit();
+      return null;
+    }
     finishRun(pair.id, "failed", {
       error: message,
     });
@@ -1022,6 +1036,9 @@ export async function cancelPairRun(pairId: string): Promise<void> {
     abortRequested.add(pairId);
     patchRun(pairId, { error: null });
     emit();
+    if (pendingPreRunScans.has(pairId)) {
+      void Promise.resolve(previewApi.cancelPreview?.(pairId)).catch(() => {});
+    }
     return;
   }
 

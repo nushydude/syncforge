@@ -26,6 +26,13 @@ export class ErrorBoundary extends Component<Props, State> {
         <main className="error-boundary">
           <h1>Something went wrong</h1>
           <p>{this.state.message}</p>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => this.setState({ hasError: false, message: "" })}
+          >
+            Try again
+          </button>
         </main>
       );
     }

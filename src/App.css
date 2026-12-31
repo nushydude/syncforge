@@ -1363,7 +1363,7 @@ button:disabled {
 
 .duplicate-file-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 0.625rem;
   padding: 0.625rem 1rem;
@@ -1730,10 +1730,9 @@ button:disabled {
 
 .sniffer-toolbar {
   display: grid;
-  grid-template-columns: minmax(160px, 0.8fr) minmax(220px, 2fr) repeat(
-      4,
-      minmax(100px, 0.7fr)
-    );
+  grid-template-columns:
+    minmax(160px, 0.9fr) minmax(220px, 2fr) minmax(140px, 0.9fr)
+    auto;
   gap: 8px;
   margin: 14px 0;
 }
@@ -1745,7 +1744,8 @@ button:disabled {
 
 .sniffer-map-indexed {
   display: flex;
-  min-height: 180px;
+  height: auto;
+  min-height: 82px;
   gap: 3px;
   overflow: hidden;
 }
@@ -1753,7 +1753,6 @@ button:disabled {
 .sniffer-map-indexed .sniffer-tile {
   position: static;
   min-width: 42px;
-  max-width: 38%;
   padding: 12px;
   border: 0;
   overflow: hidden;
@@ -3049,6 +3048,8 @@ html[data-theme="dark"] .dev-build-badge {
   padding-left: 1.25rem;
   color: var(--sf-danger-text);
   font-size: 0.875rem;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .run-detail-table-wrap {
@@ -3595,6 +3596,7 @@ html[data-theme="dark"] {
 .sniffer-map.sniffer-map-indexed {
   display: flex;
   width: 100%;
+  height: auto;
   min-height: 82px;
   gap: 4px;
   padding: 4px;
@@ -3667,6 +3669,8 @@ html[data-theme="dark"] {
 .sf-modal {
   width: 100%;
   max-width: 500px;
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
   background: var(--sf-bg-surface);
   color: var(--sf-text-primary);
   border: 1px solid var(--sf-border);
@@ -3780,8 +3784,8 @@ html[data-theme="dark"] {
   padding: 0.75rem 1rem;
   border: 1px solid var(--sf-border, #cbd5e1);
   border-radius: 0.6rem;
-  background: var(--sf-surface, #ffffff);
-  color: var(--sf-text, #0f172a);
+  background: var(--sf-bg-surface, #ffffff);
+  color: var(--sf-text-primary, #0f172a);
   box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
 }
 
@@ -3833,4 +3837,18 @@ html[data-theme="dark"] .sf-update-banner {
   background: #1e293b;
   border-color: #334155;
   color: #e2e8f0;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme="system"] .sf-update-banner {
+    background: #1e293b;
+    border-color: #334155;
+    color: #e2e8f0;
+  }
+}
+
+@media (max-width: 640px) {
+  .sniffer-summary {
+    grid-template-columns: 1fr;
+  }
 }

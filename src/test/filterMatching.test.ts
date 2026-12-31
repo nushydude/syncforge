@@ -38,7 +38,16 @@ describe("filterMatching", () => {
     ).toBe(false);
   });
 
-  it("builds regex for double-star segments", () => {
+  it("builds regex for double-star segments including zero segments", () => {
     expect(globToRegExp("**/*.txt").test("a/b/c.txt")).toBe(true);
+    expect(globToRegExp("foo/**/bar.txt").test("foo/bar.txt")).toBe(true);
+    expect(globToRegExp("foo/**/bar.txt").test("foo/x/y/bar.txt")).toBe(true);
+  });
+
+  it("ignores blank filter entries", () => {
+    expect(
+      pathMatchesFilters("a.txt", { include: ["   ", ""], exclude: ["  "] }),
+    ).toBe(true);
+    expect(pathMatchesPattern("a.txt", "   ")).toBe(false);
   });
 });

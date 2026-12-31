@@ -34,7 +34,7 @@ const selectPairsPanel = (s: PairsStoreState) => ({
   editorOpen: s.editorOpen,
   selectedId: s.selectedId,
   loading: s.loading,
-  error: s.error,
+  loadError: s.loadError,
 });
 
 const selectWatchSkipped = (s: RunStoreState) => s.watchSkipped;
@@ -76,7 +76,7 @@ export function PairsPanel({
     },
     [onViewReport],
   );
-  const { pairs, hasEditing, editorOpen, selectedId, loading, error } =
+  const { pairs, hasEditing, editorOpen, selectedId, loading, loadError } =
     usePairsStore(selectPairsPanel);
   const stalePairId = usePairsStore(selectStalePairId);
   const watchSkipped = useRunStore(selectWatchSkipped);
@@ -166,7 +166,10 @@ export function PairsPanel({
             </button>
           </div>
           {/* Visible on both tabs so a parked queue is never a mystery. */}
-          <RunQueuePanel onResolveConflict={setOpenConflictPlan} />
+          <RunQueuePanel
+            onResolveConflict={setOpenConflictPlan}
+            onSelectPair={showPairForRefresh}
+          />
         </>
       )}
       {stalePair && (
@@ -214,10 +217,10 @@ export function PairsPanel({
           <div className="pairs-panel">
             <PairList />
             <section className="pairs-main">
-              {error ? (
+              {loadError ? (
                 <div className="pairs-load-error" role="alert">
                   <h2>Could not load folder pairs</h2>
-                  <p>{error}</p>
+                  <p>{loadError}</p>
                   <button type="button" onClick={() => void loadPairs()}>
                     Retry
                   </button>

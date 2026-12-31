@@ -88,15 +88,17 @@ function run(script, args) {
   const createdTarget = lstatSync(target, { bigint: true });
   console.log(`Disposable Cargo target: ${target}`);
   const pnpmArgs = ["run", script, ...args];
-  const executable =
-    extname(pnpm).toLowerCase() === ".exe" ? pnpm : process.execPath;
+  const ext = extname(pnpm).toLowerCase();
+  const isNodeScript = ext === ".js" || ext === ".cjs" || ext === ".mjs";
+  const executable = isNodeScript ? process.execPath : pnpm;
   const result = spawnSync(
     executable,
-    executable === pnpm ? pnpmArgs : [pnpm, ...pnpmArgs],
+    isNodeScript ? [pnpm, ...pnpmArgs] : pnpmArgs,
     {
       cwd: repo,
       env: { ...process.env, CARGO_TARGET_DIR: target },
       stdio: "inherit",
+      shell: !isNodeScript && (ext === ".cmd" || ext === ".bat"),
     },
   );
   if (result.status !== 0) {

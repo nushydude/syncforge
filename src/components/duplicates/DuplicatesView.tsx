@@ -190,7 +190,9 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
     }
     latestJob.current = next;
     setJob(next);
-    setRoot(formatDisplayPath(next.root));
+    if (lastExternalNonce.current === null) {
+      setRoot(formatDisplayPath(next.root));
+    }
     setMode(next.mode);
   }, []);
 
@@ -311,6 +313,10 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
 
   useEffect(() => {
     setSelectedPaths(new Set());
+    setRecycledIds(new Set());
+    setKeeperByGroup({});
+    setRecycleModalOpen(false);
+    setRecycleError(null);
     setHandoffMessage(null);
     setGroupCursor(0);
     setMemberCursor(0);
@@ -420,8 +426,12 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   }
 
   async function chooseFolder() {
-    const folder = await pickFolder();
-    if (folder) setRoot(folder);
+    try {
+      const folder = await pickFolder();
+      if (folder) setRoot(folder);
+    } catch (pickError) {
+      setError(String(pickError));
+    }
   }
 
   function togglePath(path: string) {
@@ -581,7 +591,11 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
           {!scanning &&
             job &&
             (job.status === "interrupted" || job.status === "cancelled") && (
-              <button type="button" onClick={() => void resume()}>
+              <button
+                type="button"
+                onClick={() => void resume()}
+                disabled={cleaning || loadingJob}
+              >
                 Resume scan
               </button>
             )}

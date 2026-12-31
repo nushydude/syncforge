@@ -445,7 +445,9 @@ export function FolderSnifferView({
     kind,
     extension,
     minSize,
+    minUnit,
     maxSize,
+    maxUnit,
     modifiedFrom,
     modifiedTo,
   ]);
@@ -721,7 +723,7 @@ export function FolderSnifferView({
   const mapTotalBigInt = BigInt(mapTotal || "0");
 
   return (
-    <main className="sniffer-view" ref={viewRef}>
+    <section className="sniffer-view" ref={viewRef}>
       {!scan && !error && (
         <section className="sniffer-empty">
           <div className="sniffer-empty-icon" aria-hidden="true">
@@ -1506,6 +1508,6 @@ export function FolderSnifferView({
           );
         }}
       />
-    </main>
+    </section>
   );
 }

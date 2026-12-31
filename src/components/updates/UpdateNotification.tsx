@@ -38,6 +38,7 @@ export function UpdateNotification({
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
   const [status, setStatus] = useState<InstallStatus>("idle");
   const [progress, setProgress] = useState(0);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   useEffect(() => {
     let isCancelled = false;
@@ -152,7 +153,8 @@ export function UpdateNotification({
         setStatus("idle");
         setUpdateInfo(null);
       }
-    } catch {
+    } catch (error) {
+      setInstallError(error instanceof Error ? error.message : String(error));
       setStatus("installError");
     }
   };
@@ -187,12 +189,18 @@ export function UpdateNotification({
 
       {status === "installError" && (
         <div className="sf-update-content">
-          <span className="sf-update-title">Update failed</span>
+          <span className="sf-update-title">
+            {installError ? `Update failed: ${installError}` : "Update failed"}
+          </span>
           <div className="sf-update-actions">
             <button
               type="button"
-              className="sf-btn-secondary"
-              onClick={() => setStatus("idle")}
+              className="btn-secondary"
+              onClick={() => {
+                setInstallError(null);
+                setUpdateInfo(null);
+                setStatus("idle");
+              }}
             >
               Dismiss
             </button>
@@ -209,14 +217,14 @@ export function UpdateNotification({
           <div className="sf-update-actions">
             <button
               type="button"
-              className="sf-btn-primary"
+              className="btn-primary"
               onClick={() => void handleUpdate()}
             >
               Update &amp; Relaunch
             </button>
             <button
               type="button"
-              className="sf-btn-secondary"
+              className="btn-secondary"
               onClick={() => setUpdateInfo(null)}
             >
               Later
