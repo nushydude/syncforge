@@ -5,12 +5,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot\lib\Ensure-AgentPath.ps1"
+Ensure-AgentPath
 $deadline = (Get-Date).AddMinutes($MaxWaitMinutes)
 
 Write-Host "Waiting for 'agent login' to complete..."
 while ((Get-Date) -lt $deadline) {
-    $status = & agent status 2>&1 | Out-String
-    if ($status -notmatch "Not logged in") {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = 0
+    try {
+        $status = & agent status 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+    }
+    catch {
+        $status = $_.Exception.Message
+        $exitCode = 1
+    }
+    finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($exitCode -eq 0 -and $status -notmatch "Not logged in") {
         Write-Host "Authenticated. Starting orchestrator."
         & "$PSScriptRoot\Run-All.ps1"
         exit $LASTEXITCODE

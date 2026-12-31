@@ -1,4 +1,5 @@
 import * as historyApi from "../api/history";
+import { getErrorMessage } from "../lib/errorMessage";
 import type { RunActionFilter, RunDetail, RunReport } from "../types";
 
 export interface HistoryStoreState {
@@ -19,21 +20,25 @@ export interface HistoryStoreState {
 
 type Listener = () => void;
 
-let state: HistoryStoreState = {
-  runs: [],
-  pairFilter: null,
-  hideUnchanged: true,
-  selectedRunId: null,
-  actionFilter: null,
-  detail: null,
-  loading: false,
-  detailLoading: false,
-  detailPageLoading: false,
-  pageCursor: 0,
-  pageError: null,
-  failedPageCursor: null,
-  error: null,
-};
+function emptyState(): HistoryStoreState {
+  return {
+    runs: [],
+    pairFilter: null,
+    hideUnchanged: true,
+    selectedRunId: null,
+    actionFilter: null,
+    detail: null,
+    loading: false,
+    detailLoading: false,
+    detailPageLoading: false,
+    pageCursor: 0,
+    pageError: null,
+    failedPageCursor: null,
+    error: null,
+  };
+}
+
+let state: HistoryStoreState = emptyState();
 
 const listeners = new Set<Listener>();
 
@@ -151,7 +156,7 @@ export async function selectRun(
     state = {
       ...state,
       detailLoading: false,
-      error: e instanceof Error ? e.message : String(e),
+      error: getErrorMessage(e),
     };
   }
   emit();
@@ -190,7 +195,7 @@ async function loadRunItemsPage(cursor: number): Promise<void> {
       ...state,
       detailPageLoading: false,
       failedPageCursor: cursor,
-      pageError: e instanceof Error ? e.message : String(e),
+      pageError: getErrorMessage(e),
     };
   }
   emit();
@@ -233,20 +238,6 @@ export function clearRunSelection(): void {
 export function resetHistoryStoreForTests(): void {
   historyLoadRequestId = 0;
   historyDetailRequestId = 0;
-  state = {
-    runs: [],
-    pairFilter: null,
-    hideUnchanged: true,
-    selectedRunId: null,
-    actionFilter: null,
-    detail: null,
-    loading: false,
-    detailLoading: false,
-    detailPageLoading: false,
-    pageCursor: 0,
-    pageError: null,
-    failedPageCursor: null,
-    error: null,
-  };
+  state = emptyState();
   emit();
 }

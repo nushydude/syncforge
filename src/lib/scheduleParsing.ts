@@ -229,7 +229,16 @@ export function describeCronExpression(expression: string): string {
       Number.isInteger(monthIndex) && monthIndex >= 1 && monthIndex <= 12
         ? MONTHS[monthIndex - 1]
         : `month ${month}`;
-    return `At ${formatHourMinute(hour, minute)} on day ${day} of ${monthName}`;
+    const base = `At ${formatHourMinute(hour, minute)} on day ${day} of ${monthName}`;
+    if (weekday !== "*") {
+      const dayIndex = Number(weekday);
+      const dayName =
+        Number.isInteger(dayIndex) && dayIndex >= 0 && dayIndex <= 7
+          ? WEEKDAYS[dayIndex]
+          : `weekday ${weekday}`;
+      return `${base} (${dayName})`;
+    }
+    return base;
   }
 
   const parts = [

@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
+import { getErrorMessage } from "../../lib/errorMessage";
+import { subscribeTauriEvent } from "../../lib/tauriEvents";
 import {
   checkUpdateChannel,
   downloadAndInstallChannelUpdate,
@@ -38,6 +39,7 @@ export function UpdateNotification({
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdate | null>(null);
   const [status, setStatus] = useState<InstallStatus>("idle");
   const [progress, setProgress] = useState(0);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   useEffect(() => {
     let isCancelled = false;
@@ -83,7 +85,6 @@ export function UpdateNotification({
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
 
     void invoke<TrayUpdateEvent | null>("get_tray_update_status")
       .then((payload) => {
@@ -110,32 +111,24 @@ export function UpdateNotification({
         // Non-Tauri web preview or unit test environment.
       });
 
-    void listen<TrayUpdateEvent>("tray://update-status", ({ payload }) => {
-      if (disposed) return;
-      if (payload.status === "available" && payload.version) {
-        setUpdateInfo({
-          version: payload.version,
-          body: payload.body,
-          channel: payload.channel,
-        });
-      } else if (payload.status === "upToDate") {
-        setUpdateInfo(null);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
+    const unlisten = subscribeTauriEvent<TrayUpdateEvent>(
+      "tray://update-status",
+      (payload) => {
+        if (payload.status === "available" && payload.version) {
+          setUpdateInfo({
+            version: payload.version,
+            body: payload.body,
+            channel: payload.channel,
+          });
+        } else if (payload.status === "upToDate") {
+          setUpdateInfo(null);
         }
-      })
-      .catch(() => {
-        // Non-Tauri web preview or unit test environment.
-      });
+      },
+    );
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisten();
     };
   }, []);
 
@@ -152,7 +145,8 @@ export function UpdateNotification({
         setStatus("idle");
         setUpdateInfo(null);
       }
-    } catch {
+    } catch (error) {
+      setInstallError(getErrorMessage(error));
       setStatus("installError");
     }
   };
@@ -187,12 +181,18 @@ export function UpdateNotification({
 
       {status === "installError" && (
         <div className="sf-update-content">
-          <span className="sf-update-title">Update failed</span>
+          <span className="sf-update-title">
+            {installError ? `Update failed: ${installError}` : "Update failed"}
+          </span>
           <div className="sf-update-actions">
             <button
               type="button"
-              className="sf-btn-secondary"
-              onClick={() => setStatus("idle")}
+              className="btn-secondary"
+              onClick={() => {
+                setInstallError(null);
+                setUpdateInfo(null);
+                setStatus("idle");
+              }}
             >
               Dismiss
             </button>
@@ -209,14 +209,14 @@ export function UpdateNotification({
           <div className="sf-update-actions">
             <button
               type="button"
-              className="sf-btn-primary"
+              className="btn-primary"
               onClick={() => void handleUpdate()}
             >
               Update &amp; Relaunch
             </button>
             <button
               type="button"
-              className="sf-btn-secondary"
+              className="btn-secondary"
               onClick={() => setUpdateInfo(null)}
             >
               Later

@@ -145,13 +145,59 @@ pub async fn execute_sniffer_action(
         .map_err(|error| SnifferError::new("failed", "action", true, error.to_string()))?
 }
 #[tauri::command]
-pub fn show_sniffer_item_properties(
+pub async fn show_sniffer_item_properties(
     scan_id: String,
     node_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), SnifferError> {
-    let path = state.sniffer.native_node_path(&scan_id, &node_id)?;
-    show_properties(&path)
+    let service = state.sniffer.clone();
+    blocking("properties", move || {
+        let path = service.native_node_path(&scan_id, &node_id)?;
+        show_properties(&path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_sniffer_item(
+    scan_id: String,
+    node_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), SnifferError> {
+    use tauri_plugin_opener::OpenerExt;
+    let service = state.sniffer.clone();
+    blocking("open", move || {
+        let (path, kind) = service.native_node_info(&scan_id, &node_id)?;
+        if kind == "link" {
+            return Err(SnifferError::new(
+                "forbidden",
+                "open",
+                false,
+                "Refusing to open symbolic link or junction.",
+            ));
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            SnifferError::new(
+                "notFound",
+                "open",
+                false,
+                format!("Item is no longer accessible: {e}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || crate::scanner::is_reparse_link(&path, &meta) {
+            return Err(SnifferError::new(
+                "forbidden",
+                "open",
+                false,
+                "Refusing to open symbolic link or junction.",
+            ));
+        }
+        app.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| {
+            SnifferError::new("failed", "open", true, format!("Could not open item: {e}"))
+        })
+    })
+    .await
 }
 
 #[cfg(target_os = "windows")]

@@ -55,6 +55,8 @@ export function ConflictDialog({
 }: ConflictDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const onFocusFallbackRef = useRef(onFocusFallback);
+  onFocusFallbackRef.current = onFocusFallback;
   const titleId = useId();
   const stale = pageError?.stale === true;
   const ready = !loading && !stale && Object.keys(resolutions).length === total;
@@ -78,10 +80,10 @@ export function ConflictDialog({
       ) {
         previous.focus();
       } else {
-        onFocusFallback();
+        onFocusFallbackRef.current();
       }
     };
-  }, [onFocusFallback]);
+  }, []);
 
   return (
     <dialog

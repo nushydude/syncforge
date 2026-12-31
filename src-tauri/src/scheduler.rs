@@ -25,13 +25,119 @@ pub fn validate_cron_expression(expr: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn posix_dow_to_quartz(day: u8) -> u8 {
+    if day == 0 || day == 7 {
+        1
+    } else {
+        day + 1
+    }
+}
+
+/// Translates a POSIX 5-field day-of-week field (`0`/`7` = Sunday, `1` = Monday .. `6` = Saturday)
+/// into `cron` crate Quartz numbering (`1` = Sunday .. `7` = Saturday).
+/// Named weekdays (`SUN`, `MON-FRI`, etc.) and wildcards (`*`, `?`, `*/2`) pass through unchanged.
+fn translate_posix_dow_field(field: &str) -> String {
+    let mut out_parts = Vec::new();
+    for part in field.split(',') {
+        let (base, step_opt) = match part.split_once('/') {
+            Some((b, s)) => (b, Some(s)),
+            None => (part, None),
+        };
+        if base == "*" || base == "?" {
+            out_parts.push(part.to_string());
+            continue;
+        }
+        let step: Option<u8> = match step_opt {
+            Some(s) => match s.parse::<u8>() {
+                Ok(v) if v > 0 => Some(v),
+                _ => {
+                    out_parts.push(part.to_string());
+                    continue;
+                }
+            },
+            None => None,
+        };
+
+        let mut days: Vec<u8> = Vec::new();
+        let translated = if let Some((start_s, end_s)) = base.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.parse::<u8>(), end_s.parse::<u8>()) {
+                if start <= 7 && end <= 7 && start <= end {
+                    let s = step.unwrap_or(1) as usize;
+                    for d in (start..=end).step_by(s) {
+                        days.push(posix_dow_to_quartz(d));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else if let Ok(single) = base.parse::<u8>() {
+            if single <= 7 {
+                if let Some(s) = step {
+                    let max = if single == 7 { 7 } else { 6 };
+                    for d in (single..=max).step_by(s as usize) {
+                        days.push(posix_dow_to_quartz(d));
+                    }
+                } else {
+                    days.push(posix_dow_to_quartz(single));
+                }
+                true
+            } else {
+                false
+            }
+        } else if let Some((day_s, nth_s)) = base.split_once('#') {
+            if step.is_none() {
+                if let Ok(day) = day_s.parse::<u8>() {
+                    if day <= 7 {
+                        out_parts.push(format!("{}#{nth_s}", posix_dow_to_quartz(day)));
+                        continue;
+                    }
+                }
+            }
+            false
+        } else if let Some(day_s) = base.strip_suffix('L').or_else(|| base.strip_suffix('l')) {
+            if step.is_none() {
+                if let Ok(day) = day_s.parse::<u8>() {
+                    if day <= 7 {
+                        out_parts.push(format!("{}L", posix_dow_to_quartz(day)));
+                        continue;
+                    }
+                }
+            }
+            false
+        } else {
+            false
+        };
+
+        if translated && !days.is_empty() {
+            days.sort_unstable();
+            days.dedup();
+            for d in days {
+                out_parts.push(d.to_string());
+            }
+        } else {
+            out_parts.push(part.to_string());
+        }
+    }
+    out_parts.join(",")
+}
+
 fn normalize_cron_expression(expr: &str) -> String {
-    let field_count = expr.split_whitespace().count();
-    if field_count == 5 {
-        format!("0 {expr}")
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() == 5 {
+        let dow = translate_posix_dow_field(fields[4]);
+        format!("0 {} {} {} {} {}", fields[0], fields[1], fields[2], fields[3], dow)
     } else {
         expr.to_string()
     }
+}
+
+fn next_strictly_future(schedule: &Schedule, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    // Filter strictly > now in UTC so DST fall-back ambiguous local times cannot
+    // resolve to the already-elapsed earlier offset and trigger repeat-fire storms.
+    schedule.after(&now.with_timezone(&Local)).map(|dt| dt.with_timezone(&Utc)).find(|dt| *dt > now)
 }
 
 fn advance_deadline(
@@ -39,7 +145,7 @@ fn advance_deadline(
     _previous: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    schedule.after(&now.with_timezone(&Local)).next().map(|dt| dt.with_timezone(&Utc))
+    next_strictly_future(schedule, now)
 }
 
 #[derive(Debug, Clone)]
@@ -123,20 +229,15 @@ fn build_scheduled_pairs(pairs: &[FolderPair], now: DateTime<Utc>) -> Vec<Schedu
         else {
             continue;
         };
-        let Ok(schedule) = Schedule::from_str(&normalize_cron_expression(cron)) else {
+        let normalized = normalize_cron_expression(cron);
+        let Ok(schedule) = Schedule::from_str(&normalized) else {
             eprintln!("scheduler: skipping pair {} with invalid cron", pair.name);
             continue;
         };
-        let Some(next_run) =
-            schedule.after(&now.with_timezone(&Local)).next().map(|dt| dt.with_timezone(&Utc))
-        else {
+        let Some(next_run) = next_strictly_future(&schedule, now) else {
             continue;
         };
-        scheduled.push(ScheduledPair {
-            pair_id: pair.id.clone(),
-            cron: normalize_cron_expression(cron),
-            next_run,
-        });
+        scheduled.push(ScheduledPair { pair_id: pair.id.clone(), cron: normalized, next_run });
     }
     scheduled
 }
@@ -171,10 +272,10 @@ impl ScheduleService {
             deadline_state,
             clock,
             move || match load_state.db.list_pairs() {
-                Ok(pairs) => build_scheduled_pairs(&pairs, (load_clock)()),
+                Ok(pairs) => Some(build_scheduled_pairs(&pairs, (load_clock)())),
                 Err(e) => {
                     eprintln!("scheduler: list pairs failed: {e}");
-                    Vec::new()
+                    None
                 }
             },
             move |pair_id| {
@@ -208,7 +309,7 @@ async fn run_scheduler_loop<L, E>(
     wake: Arc<Notify>,
     deadline_state: Arc<std::sync::Mutex<DeadlineState>>,
     clock: Clock,
-    load_scheduled: L,
+    mut load_scheduled: L,
     enqueue: E,
 ) where
     L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
@@ -219,7 +320,7 @@ async fn run_scheduler_loop<L, E>(
         wake,
         deadline_state,
         clock,
-        load_scheduled,
+        move || Some(load_scheduled()),
         enqueue,
         |_| {},
     )
@@ -235,7 +336,7 @@ async fn run_scheduler_loop_with_hook<L, E, H>(
     enqueue: E,
     mut on_tick: H,
 ) where
-    L: FnMut() -> Vec<ScheduledPair> + Send + 'static,
+    L: FnMut() -> Option<Vec<ScheduledPair>> + Send + 'static,
     E: Fn(String) + Send + 'static,
     H: FnMut(DateTime<Utc>) + Send + 'static,
 {
@@ -249,12 +350,20 @@ async fn run_scheduler_loop_with_hook<L, E, H>(
         let scheduled = load_scheduled();
         let now = (clock)();
         on_tick(now);
-        let sleep_until = scheduler_tick(&mut scheduler_state, &scheduled, now, |pair_id| {
-            enqueue(pair_id.to_string());
-        });
+        let sleep_until = if let Some(scheduled) = scheduled {
+            scheduler_tick(&mut scheduler_state, &scheduled, now, |pair_id| {
+                enqueue(pair_id.to_string());
+            })
+        } else {
+            // Preserve existing deadlines across transient DB read errors.
+            scheduler_state.next_wake(now)
+        };
         let sleep_for = sleep_until
             .map(|next| {
-                (next - now).to_std().unwrap_or(Duration::from_secs(1)).max(Duration::from_secs(1))
+                (next - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1))
+                    .clamp(Duration::from_secs(1), Duration::from_secs(60))
             })
             .unwrap_or(Duration::from_secs(30));
 
@@ -561,5 +670,25 @@ mod tests {
         );
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].pair_id, "2");
+    }
+
+    #[test]
+    fn posix_five_field_weekdays_align_with_cron_weekdays() {
+        use chrono::Datelike;
+        // 2026-08-02 is a Sunday.
+        let sunday_midnight = Utc.with_ymd_and_hms(2026, 8, 2, 0, 0, 0).single().unwrap();
+        let next_weekday = |expr: &str| {
+            validate_cron_expression(expr).unwrap_or_else(|e| panic!("valid {expr}: {e}"));
+            let schedule = Schedule::from_str(&normalize_cron_expression(expr)).unwrap();
+            schedule.after(&sunday_midnight).next().unwrap().weekday()
+        };
+
+        assert_eq!(next_weekday("0 9 * * 0"), chrono::Weekday::Sun);
+        assert_eq!(next_weekday("0 9 * * 7"), chrono::Weekday::Sun);
+        assert_eq!(next_weekday("0 9 * * 1"), chrono::Weekday::Mon);
+        assert_eq!(next_weekday("0 9 * * 2"), chrono::Weekday::Tue);
+        assert_eq!(next_weekday("0 9 * * 6"), chrono::Weekday::Sat);
+        assert_eq!(next_weekday("0 9 * * 1-5"), chrono::Weekday::Mon);
+        assert_eq!(next_weekday("0 9 * * 5-7"), chrono::Weekday::Sun);
     }
 }

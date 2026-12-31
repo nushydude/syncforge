@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useSettingsStore } from "../../hooks/useSettingsStore";
+import { CONFLICT_POLICY_LABELS } from "../../lib/conflictPolicy";
 import {
   checkUpdateChannel,
   downloadAndInstallChannelUpdate,
@@ -8,13 +9,9 @@ import {
 import { updateAppSettings } from "../../store/settingsStore";
 import type { ConflictPolicy, UpdateChannel } from "../../types";
 
-const conflictPolicies: Array<{ value: ConflictPolicy; label: string }> = [
-  { value: "newerWins", label: "Newer file wins" },
-  { value: "left", label: "Always use left" },
-  { value: "right", label: "Always use right" },
-  { value: "keepBoth", label: "Keep both files" },
-  { value: "ask", label: "Ask before resolving" },
-];
+const conflictPolicies = (
+  Object.entries(CONFLICT_POLICY_LABELS) as Array<[ConflictPolicy, string]>
+).map(([value, label]) => ({ value, label }));
 
 function formatUpdateError(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -30,15 +27,20 @@ export function SettingsView() {
     | { kind: "upToDate" }
     | { kind: "available"; version: string; channel: UpdateChannel }
     | { kind: "downloading"; progress: number }
-    | { kind: "error"; message: string }
+    | { kind: "error"; source: "check" | "install"; message: string }
   >({ kind: "idle" });
+  const checkRequestIdRef = useRef(0);
 
   const handleCheckForUpdates = async () => {
+    const requestId = ++checkRequestIdRef.current;
     const channel = settings.updateChannel;
     setUpdateCheckState({ kind: "checking" });
     try {
       const update = await checkUpdateChannel(channel);
       try {
+        if (requestId !== checkRequestIdRef.current) {
+          return;
+        }
         if (!update) {
           setUpdateCheckState({ kind: "upToDate" });
         } else {
@@ -52,8 +54,12 @@ export function SettingsView() {
         await update?.close();
       }
     } catch (error) {
+      if (requestId !== checkRequestIdRef.current) {
+        return;
+      }
       setUpdateCheckState({
         kind: "error",
+        source: "check",
         message: formatUpdateError(error),
       });
     }
@@ -72,6 +78,7 @@ export function SettingsView() {
     } catch (error) {
       setUpdateCheckState({
         kind: "error",
+        source: "install",
         message: formatUpdateError(error),
       });
     }
@@ -167,7 +174,12 @@ export function SettingsView() {
           Update channel
           <select
             value={settings.updateChannel}
+            disabled={
+              updateCheckState.kind === "checking" ||
+              updateCheckState.kind === "downloading"
+            }
             onChange={(event) => {
+              checkRequestIdRef.current++;
               updateAppSettings({
                 updateChannel: event.target.value as UpdateChannel,
               });
@@ -194,7 +206,7 @@ export function SettingsView() {
           {updateCheckState.kind === "available" && (
             <button
               type="button"
-              className="primary"
+              className="btn-primary"
               onClick={() => void handleInstallUpdate(updateCheckState.channel)}
             >
               Update to v{updateCheckState.version} &amp; Relaunch
@@ -208,7 +220,7 @@ export function SettingsView() {
             {updateCheckState.kind === "downloading" &&
               `Downloading update… ${updateCheckState.progress}%`}
             {updateCheckState.kind === "error" &&
-              `Update check failed: ${updateCheckState.message}`}
+              `${updateCheckState.source === "install" ? "Update failed" : "Update check failed"}: ${updateCheckState.message}`}
           </span>
         </div>
       </div>

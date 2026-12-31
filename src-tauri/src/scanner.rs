@@ -170,7 +170,7 @@ fn path_depth(path: &str) -> usize {
 }
 
 fn join_relative(base: &Path, relative: &str) -> std::path::PathBuf {
-    base.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+    crate::engine::join_relative(base, relative)
 }
 
 #[cfg(test)]
@@ -328,8 +328,16 @@ pub fn reconcile_name_mapping_cancellable<'a>(
             ));
         }
 
-        let side_to_rename =
-            choose_rename_side(mode, conflict_policy, l, r, &baseline_left, &baseline_right);
+        let side_to_rename = choose_rename_side(
+            mode,
+            conflict_policy,
+            l,
+            r,
+            &left_renames,
+            &right_renames,
+            &baseline_left,
+            &baseline_right,
+        );
 
         let (
             losing_root,
@@ -466,19 +474,29 @@ fn path_exists_or_symlink(path: &Path, display_rel: &str) -> Result<bool, String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_rename_side(
     mode: SyncMode,
     conflict_policy: ConflictPolicy,
     left: &FileEntry,
     right: &FileEntry,
+    left_renames: &[(String, String)],
+    right_renames: &[(String, String)],
     baseline_left: &HashSet<&str>,
     baseline_right: &HashSet<&str>,
 ) -> CaseRenameSide {
     match mode {
         SyncMode::Echo | SyncMode::Contribute => CaseRenameSide::Right,
         SyncMode::Synchronize => {
-            let in_base_l = baseline_left.contains(left.relative_path.as_str());
-            let in_base_r = baseline_right.contains(right.relative_path.as_str());
+            // Check exact baseline paths first; if an ancestor folder was already renamed
+            // on one side, also check the path with that ancestor inverted back to its
+            // original baseline casing so a child file's own basename change is detected.
+            let l_inv = invert_renames_on_path(&left.relative_path, right_renames);
+            let r_inv = invert_renames_on_path(&right.relative_path, left_renames);
+            let in_base_l = baseline_left.contains(left.relative_path.as_str())
+                || baseline_left.contains(l_inv.as_str());
+            let in_base_r = baseline_right.contains(right.relative_path.as_str())
+                || baseline_right.contains(r_inv.as_str());
             match (in_base_l, in_base_r) {
                 (true, false) => CaseRenameSide::Left,
                 (false, true) => CaseRenameSide::Right,
@@ -524,10 +542,10 @@ fn project_entries<'a>(
     (Cow::Owned(projected), disk_paths)
 }
 
-fn has_absent_ancestor(absent_dirs: &HashSet<&str>, path: &str) -> bool {
+pub(crate) fn has_ancestor_in(dirs: &HashSet<&str>, path: &str) -> bool {
     let mut current = path;
     while let Some((parent, _)) = current.rsplit_once('/') {
-        if absent_dirs.contains(parent) {
+        if dirs.contains(parent) {
             return true;
         }
         current = parent;
@@ -556,19 +574,23 @@ fn verify_no_unscanned_collisions(
         {
             continue;
         }
-        if track_absent && has_absent_ancestor(&absent_dirs, &entry.relative_path) {
+        if track_absent && has_ancestor_in(&absent_dirs, &entry.relative_path) {
             if entry.is_dir {
                 absent_dirs.insert(entry.relative_path.as_str());
             }
             continue;
         }
-        let inverted = invert_renames_on_path(&entry.relative_path, other_renames);
-        let probes: [&str; 2] = if inverted != entry.relative_path {
-            [&inverted, &entry.relative_path]
+        let inverted = if other_renames.is_empty() {
+            Cow::Borrowed(entry.relative_path.as_str())
+        } else {
+            Cow::Owned(invert_renames_on_path(&entry.relative_path, other_renames))
+        };
+        let probes: [&str; 2] = if inverted.as_ref() != entry.relative_path {
+            [inverted.as_ref(), &entry.relative_path]
         } else {
             [&entry.relative_path, &entry.relative_path]
         };
-        let count = if inverted != entry.relative_path { 2 } else { 1 };
+        let count = if inverted.as_ref() != entry.relative_path { 2 } else { 1 };
         for probe in &probes[..count] {
             let path = join_relative(other_root, probe);
             match std::fs::symlink_metadata(&path) {
@@ -894,6 +916,13 @@ fn validate_prospective_windows_names_order(
                 }
                 parent.push(a);
             }
+            // Walk up to the nearest existing ancestor inside target_root so absent
+            // subdirectories inherit their parent directory's case-sensitivity policy.
+            while !parent.exists() && parent != target_root {
+                if !parent.pop() {
+                    break;
+                }
+            }
             if !windows_directory_case_sensitive(&parent)? {
                 return Err(format!(
                     "Cannot plan sync: {side_label} contains both '{}' and '{}', which map to the same destination on {other_label}. Rename one of them.",
@@ -930,10 +959,16 @@ fn windows_directory_case_sensitive(path: &Path) -> Result<bool, String> {
         )
     };
     if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        // FAT32, exFAT, and some SMB/NAS shares do not support FileCaseSensitiveInfo
+        // (ERROR_INVALID_FUNCTION=1, ERROR_NOT_SUPPORTED=50, ERROR_INVALID_PARAMETER=87);
+        // treat them as standard case-insensitive Windows volumes.
+        if matches!(err.raw_os_error(), Some(1 | 50 | 87)) {
+            return Ok(false);
+        }
         return Err(format!(
-            "Cannot establish destination case sensitivity for '{}': {}",
+            "Cannot establish destination case sensitivity for '{}': {err}",
             path.display(),
-            std::io::Error::last_os_error()
         ));
     }
     Ok(flags & 1 != 0)
@@ -1143,6 +1178,16 @@ pub fn scan_directory_observed(
             }
         };
 
+        if is_reparse_link(path.as_path(), &metadata) {
+            push_scan_warning(
+                &mut warnings,
+                &root,
+                Some(path.as_path()),
+                "symbolic link or junction skipped",
+            );
+            continue;
+        }
+
         let (modified_secs, modified_nanos) = metadata_modified(&metadata);
 
         if !metadata.is_dir()
@@ -1168,13 +1213,51 @@ pub fn scan_directory_observed(
     Ok(ScanOutput { entries, skipped_entries, warnings })
 }
 
+#[cfg(windows)]
+fn windows_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(handle) };
+    Some(data.dwReserved0)
+}
+
+/// Returns true for symbolic links and Windows name-surrogate reparse points
+/// (symlinks/junctions), while permitting non-surrogate cloud placeholder files.
+pub(crate) fn is_reparse_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+            && windows_reparse_tag(path)
+                .map(|tag| tag & 0x2000_0000 != 0)
+                .unwrap_or(metadata.is_dir())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Returns true when `name` is an application-owned staging or export temp file.
-fn is_syncforge_temp_file(name: &str) -> bool {
+pub(crate) fn is_syncforge_temp_file(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".tmp") else {
         return false;
     };
-    let uuid_part =
-        stem.strip_prefix(".syncforge-export-").or_else(|| stem.strip_prefix(".syncforge-"));
+    let uuid_part = stem
+        .strip_prefix(".syncforge-export-")
+        .or_else(|| stem.strip_prefix(".syncforge-case-"))
+        .or_else(|| stem.strip_prefix(".syncforge-"));
     uuid_part.is_some_and(|raw| uuid::Uuid::parse_str(raw).is_ok())
 }
 
@@ -1184,16 +1267,23 @@ pub fn matches_filters(
     include: Option<&GlobSet>,
     exclude: Option<&GlobSet>,
 ) -> bool {
-    let path = relative_path.replace('\\', "/");
+    if include.is_none() && exclude.is_none() {
+        return true;
+    }
+    let path: Cow<'_, str> = if relative_path.contains('\\') {
+        Cow::Owned(relative_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(relative_path)
+    };
 
     if let Some(include) = include {
-        if !include.is_match(&path) {
+        if !include.is_match(path.as_ref()) {
             return false;
         }
     }
 
     if let Some(exclude) = exclude {
-        if exclude.is_match(&path) {
+        if exclude.is_match(path.as_ref()) {
             return false;
         }
     }
@@ -1201,7 +1291,9 @@ pub fn matches_filters(
     true
 }
 
-fn build_glob_set(patterns: &[String]) -> std::result::Result<Option<globset::GlobSet>, ScanError> {
+pub(crate) fn build_glob_set(
+    patterns: &[String],
+) -> std::result::Result<Option<globset::GlobSet>, ScanError> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -1225,8 +1317,15 @@ fn normalize_pattern(pattern: &str) -> String {
     }
 }
 
-fn to_relative_string(relative: &Path) -> String {
-    relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+pub(crate) fn to_relative_string(relative: &Path) -> String {
+    let mut out = String::with_capacity(relative.as_os_str().len());
+    for component in relative.components() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&component.as_os_str().to_string_lossy());
+    }
+    out
 }
 
 #[cfg(test)]

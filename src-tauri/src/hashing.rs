@@ -31,6 +31,202 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
     hash_file_with_progress(path, &mut noop)
 }
 
+#[cfg(windows)]
+fn windows_handle_file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+    };
+    let mut id_info = FILE_ID_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+        && id_info.FileId.Identifier.iter().any(|&b| b != 0)
+    {
+        return Some((id_info.VolumeSerialNumber, id_info.FileId.Identifier));
+    }
+    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut basic) } != 0
+        && (basic.nFileIndexHigh != 0 || basic.nFileIndexLow != 0)
+    {
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&basic.nFileIndexHigh.to_le_bytes());
+        bytes[4..8].copy_from_slice(&basic.nFileIndexLow.to_le_bytes());
+        return Some((basic.dwVolumeSerialNumber as u64, bytes));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn file_attribute_tag(
+    file: &File,
+) -> Option<windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    } != 0;
+    ok.then_some(tag_info)
+}
+
+#[cfg(windows)]
+fn reopen_cloud_placeholder(path: &Path, probe: File, tag_supported: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+    let expected_id = windows_handle_file_id(&probe);
+    drop(probe);
+    let hydrated = File::open(path)?;
+    if tag_supported {
+        if let Some(tag_info) = file_attribute_tag(&hydrated) {
+            if tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && tag_info.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0
+            {
+                return Err(io::Error::other("refusing to open reparse point link"));
+            }
+        }
+    }
+    let meta = hydrated.metadata()?;
+    if meta.file_type().is_symlink()
+        || (!tag_supported && crate::scanner::is_reparse_link(path, &meta))
+        || !meta.is_file()
+    {
+        return Err(io::Error::other("not a regular file"));
+    }
+    if let Some(expected) = expected_id {
+        if windows_handle_file_id(&hydrated) != Some(expected) {
+            return Err(io::Error::other(
+                "file identity changed while reopening cloud placeholder",
+            ));
+        }
+    }
+    Ok(hydrated)
+}
+
+/// Opens a regular file without following symbolic links or Windows name-surrogate reparse points.
+/// Non-surrogate Windows cloud placeholders (OneDrive / Google Drive) are re-opened normally
+/// without `FILE_FLAG_OPEN_REPARSE_POINT` after handle-level verification so `ReadFile` hydrates
+/// their data stream safely.
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+
+        if let Some(tag_info) = file_attribute_tag(&file) {
+            if tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if tag_info.ReparseTag & IO_REPARSE_TAG_NAME_SURROGATE != 0 {
+                    return Err(io::Error::other("refusing to open reparse point link"));
+                }
+                return reopen_cloud_placeholder(path, file, true);
+            }
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::other("not a regular file"));
+            }
+            return Ok(file);
+        }
+
+        // Fallback when filesystem driver does not support FileAttributeTagInfo.
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other("refusing to open symbolic link"));
+        }
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if crate::scanner::is_reparse_link(path, &meta) {
+                return Err(io::Error::other("refusing to open reparse point link"));
+            }
+            return reopen_cloud_placeholder(path, file, false);
+        }
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const OPEN_FLAGS: i32 = 0x8000 | 0x0800; // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000)
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        const OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64"
+                )
+            )
+        )))]
+        const OPEN_FLAGS: i32 = 0;
+
+        let link_meta = std::fs::symlink_metadata(path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(io::Error::other("refusing to open non-regular file or symlink"));
+        }
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.dev() != link_meta.dev()
+            || meta.ino() != link_meta.ino()
+        {
+            return Err(io::Error::other("refusing to open changed or symlinked file"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::other("refusing to open non-regular file or symlink"));
+        }
+        File::open(path)
+    }
+}
+
 pub fn hash_file_with_progress(
     path: &Path,
     mut on_progress: impl FnMut(u64, u64) -> bool,
@@ -40,7 +236,7 @@ pub fn hash_file_with_progress(
     if !on_progress(0, 0) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_no_follow(path)?;
     let mut hasher = blake3::Hasher::new();
     let total = file.metadata()?.len();
     let mut processed = 0;
@@ -67,17 +263,31 @@ pub fn hash_file_with_progress(
     })
 }
 
+fn hash_window(file: &mut File, hasher: &mut blake3::Hasher, buffer: &mut [u8]) -> io::Result<()> {
+    let mut remaining = buffer.len();
+    while remaining > 0 {
+        let read = file.read(&mut buffer[..remaining])?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read;
+    }
+    Ok(())
+}
+
 /// Fast partial BLAKE3 digest (first 16 KiB + last 16 KiB) used to prune
 /// same-size duplicate candidates before committing to a full-file hash.
 pub fn hash_file_partial(
     path: &Path,
-    size: u64,
+    _expected_size: u64,
     mut on_progress: impl FnMut() -> bool,
 ) -> io::Result<String> {
     if !on_progress() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_no_follow(path)?;
+    let size = file.metadata()?.len();
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; PARTIAL_HASH_WINDOW as usize];
     if size <= PARTIAL_HASH_WINDOW * 2 {
@@ -94,28 +304,12 @@ pub fn hash_file_partial(
         return Ok(hasher.finalize().to_hex().to_string());
     }
 
-    let mut remaining = PARTIAL_HASH_WINDOW as usize;
-    while remaining > 0 {
-        let read = file.read(&mut buffer[..remaining])?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        remaining -= read;
-    }
+    hash_window(&mut file, &mut hasher, &mut buffer)?;
     if !on_progress() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     file.seek(SeekFrom::Start(size - PARTIAL_HASH_WINDOW))?;
-    let mut tail_remaining = PARTIAL_HASH_WINDOW as usize;
-    while tail_remaining > 0 {
-        let read = file.read(&mut buffer[..tail_remaining])?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        tail_remaining -= read;
-    }
+    hash_window(&mut file, &mut hasher, &mut buffer)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 

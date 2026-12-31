@@ -50,6 +50,14 @@ export const CONFLICT_POLICY_OPTIONS: {
   },
 ];
 
+export const CONFLICT_POLICY_LABELS: Record<ConflictPolicy, string> = {
+  newerWins: "Newer file wins",
+  left: "Always use left",
+  right: "Always use right",
+  keepBoth: "Keep both files",
+  ask: "Ask before resolving",
+};
+
 export function entriesEqual(a: FileEntry, b: FileEntry): boolean {
   return (
     !!a.deleted === !!b.deleted &&

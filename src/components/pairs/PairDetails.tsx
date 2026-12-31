@@ -4,6 +4,7 @@ import { PreviewScanProgress } from "../preview/PreviewScanProgress";
 import { RunProgress } from "../run/RunProgress";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
+import { CONFLICT_POLICY_LABELS } from "../../lib/conflictPolicy";
 import { formatDisplayPath } from "../../lib/formatPath";
 import type { PairsStoreState } from "../../store/pairsStore";
 import {
@@ -20,7 +21,7 @@ import {
   queuePosition,
 } from "../../store/runStore";
 import type { RunStoreState } from "../../store/runStore";
-import type { ConflictPolicy, FolderPair, SyncMode } from "../../types";
+import type { FolderPair, SyncMode } from "../../types";
 import { LastSyncedText } from "./LastSyncedText";
 
 interface PairDetailsProps {
@@ -39,21 +40,6 @@ function modeLabel(mode: SyncMode): string {
       return "Echo left to right";
     case "contribute":
       return "Contribute to both folders";
-  }
-}
-
-function conflictPolicyLabel(policy: ConflictPolicy): string {
-  switch (policy) {
-    case "newerWins":
-      return "Newer file wins";
-    case "left":
-      return "Always use left";
-    case "right":
-      return "Always use right";
-    case "keepBoth":
-      return "Keep both files";
-    case "ask":
-      return "Ask before resolving";
   }
 }
 
@@ -244,62 +230,41 @@ export function PairDetails({
 
           <div className="pair-details-grid">
             <dl className="pair-roots-grid">
-              <div className="sf-card">
-                <dt>Left folder</dt>
-                <dd className="pair-details-value-path">
-                  {formatDisplayPath(pair.leftPath)}
-                </dd>
-                {(onInspectInSniffer || onFindDuplicates) && (
-                  <dd className="pair-root-actions">
-                    {onInspectInSniffer && (
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => onInspectInSniffer(pair.leftPath)}
-                      >
-                        Sniff
-                      </button>
-                    )}
-                    {onFindDuplicates && (
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => onFindDuplicates(pair.leftPath)}
-                      >
-                        Duplicates
-                      </button>
-                    )}
+              {(
+                [
+                  ["Left folder", pair.leftPath],
+                  ["Right folder", pair.rightPath],
+                ] as const
+              ).map(([label, folderPath]) => (
+                <div className="sf-card" key={label}>
+                  <dt>{label}</dt>
+                  <dd className="pair-details-value-path">
+                    {formatDisplayPath(folderPath)}
                   </dd>
-                )}
-              </div>
-              <div className="sf-card">
-                <dt>Right folder</dt>
-                <dd className="pair-details-value-path">
-                  {formatDisplayPath(pair.rightPath)}
-                </dd>
-                {(onInspectInSniffer || onFindDuplicates) && (
-                  <dd className="pair-root-actions">
-                    {onInspectInSniffer && (
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => onInspectInSniffer(pair.rightPath)}
-                      >
-                        Sniff
-                      </button>
-                    )}
-                    {onFindDuplicates && (
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => onFindDuplicates(pair.rightPath)}
-                      >
-                        Duplicates
-                      </button>
-                    )}
-                  </dd>
-                )}
-              </div>
+                  {(onInspectInSniffer || onFindDuplicates) && (
+                    <dd className="pair-root-actions">
+                      {onInspectInSniffer && (
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          onClick={() => onInspectInSniffer(folderPath)}
+                        >
+                          Sniff
+                        </button>
+                      )}
+                      {onFindDuplicates && (
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          onClick={() => onFindDuplicates(folderPath)}
+                        >
+                          Duplicates
+                        </button>
+                      )}
+                    </dd>
+                  )}
+                </div>
+              ))}
             </dl>
 
             <dl className="pair-meta-grid">
@@ -309,7 +274,7 @@ export function PairDetails({
               </div>
               <div className="sf-card">
                 <dt>Conflict policy</dt>
-                <dd>{conflictPolicyLabel(pair.conflictPolicy)}</dd>
+                <dd>{CONFLICT_POLICY_LABELS[pair.conflictPolicy]}</dd>
               </div>
               <div className="sf-card">
                 <dt>On file errors</dt>

@@ -95,6 +95,11 @@ pub fn export_to_path(
     if report.status == RunStatus::Running {
         return Err("Wait for the run to finish before exporting".into());
     }
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(
+            "Could not create export (choose a new file name): destination already exists".into()
+        );
+    }
     let parent = destination.parent().ok_or("Invalid destination")?;
     let stage = parent.join(format!(".syncforge-export-{}.tmp", uuid::Uuid::new_v4()));
     let file =

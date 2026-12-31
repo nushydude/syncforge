@@ -178,7 +178,7 @@ fn write_geometry_to_disk(path: &Path, geometry: WindowGeometry) -> std::io::Res
     let sanitized = geometry.sanitized(None);
     let payload = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp_path = path.with_extension("json.tmp");
+    let tmp_path = path.with_file_name(format!(".window-state-{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp_path, payload)?;
     match std::fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),

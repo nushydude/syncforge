@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useHistoryStore } from "../../hooks/useHistoryStore";
 import {
   loadMoreRunItems,
@@ -8,10 +8,13 @@ import {
 } from "../../store/historyStore";
 import { selectPairsList, usePairsStore } from "../../hooks/usePairsStore";
 import { exportHistoryRun } from "../../api/history";
+import { getErrorMessage } from "../../lib/errorMessage";
+import { formatExactTimestamp } from "../../lib/relativeTime";
 import {
   formatBytes,
   formatDuration,
   runStatusLabel,
+  runStatusPillClass,
   statsFromReport,
 } from "../../lib/syncStats";
 import type { HistoryStoreState } from "../../store/historyStore";
@@ -30,25 +33,6 @@ const actionLabels: Record<RunActionFilter, string> = {
   conflict: "Conflict",
   skip: "Skip",
 };
-
-function formatTimestamp(ms: number): string {
-  return new Date(ms).toLocaleString();
-}
-
-function runStatusPillClass(status: string): string {
-  switch (status) {
-    case "completed":
-      return "sf-pill sf-pill-success";
-    case "failed":
-      return "sf-pill sf-pill-danger";
-    case "completedWithErrors":
-      return "sf-pill sf-pill-warn";
-    case "interrupted":
-      return "sf-pill sf-pill-purple";
-    default:
-      return "sf-pill";
-  }
-}
 
 function itemStatusPillClass(status: string): string {
   const normalized = status.toLowerCase();
@@ -96,10 +80,6 @@ export function RunDetail() {
   const [exporting, setExporting] = useState(false);
   const itemsHeadingRef = useRef<HTMLHeadingElement>(null);
   const pairs = usePairsStore(selectPairsList);
-  const pairNames = useMemo(
-    () => pairs.map((p) => ({ id: p.id, name: p.name })),
-    [pairs],
-  );
 
   if (!detail && detailLoading) {
     return <p className="history-status">Loading run details…</p>;
@@ -120,7 +100,7 @@ export function RunDetail() {
   const { report, items } = detail;
   const stats = statsFromReport(report);
   const pairName =
-    pairNames.find((p) => p.id === report.pairId)?.name ?? report.pairId;
+    pairs.find((p) => p.id === report.pairId)?.name ?? report.pairId;
 
   const hasMore = detail.nextCursor != null;
   const canExport = report.status !== "running" && !exporting;
@@ -141,7 +121,7 @@ export function RunDetail() {
     } catch (e) {
       setExportError({
         runId: report.runId,
-        message: e instanceof Error ? e.message : String(e),
+        message: getErrorMessage(e),
       });
     } finally {
       setExporting(false);
@@ -159,9 +139,9 @@ export function RunDetail() {
             </span>
           </div>
           <p className="run-detail-subtitle">
-            {formatTimestamp(report.startedAt)}
+            {formatExactTimestamp(report.startedAt)}
             {report.finishedAt != null &&
-              ` → ${formatTimestamp(report.finishedAt)}`}
+              ` → ${formatExactTimestamp(report.finishedAt)}`}
           </p>
         </div>
         <div className="run-detail-actions">

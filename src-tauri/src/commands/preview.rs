@@ -212,6 +212,18 @@ fn build_preview_inner(
 
     let scan = ScanIntegrity::from_sides(&left_scan, &right_scan);
 
+    let left_renames_planned: Vec<(String, String)> = reconciled
+        .renames
+        .iter()
+        .filter(|r| r.side == CaseRenameSide::Left)
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect();
+    let right_renames_planned: Vec<(String, String)> = reconciled
+        .renames
+        .iter()
+        .filter(|r| r.side == CaseRenameSide::Right)
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect();
     let mut plan = build_sync_plan(
         &pair.id,
         pair.mode,
@@ -225,6 +237,10 @@ fn build_preview_inner(
             right_root: Some(Path::new(&right_path).to_path_buf()),
             left_disk_paths: Some(&reconciled.left_disk_paths),
             right_disk_paths: Some(&reconciled.right_disk_paths),
+            left_renames: (!left_renames_planned.is_empty())
+                .then_some(left_renames_planned.as_slice()),
+            right_renames: (!right_renames_planned.is_empty())
+                .then_some(right_renames_planned.as_slice()),
             cancel: Some(cancel),
             hash_progress: Some(Box::new(|files, path: &str| {
                 on_scan("comparing", files, path);
@@ -335,16 +351,7 @@ fn populate_preview_hashes_for_actions(
             std::borrow::Cow::Owned(apply_renames_to_path(&entry.relative_path, renames))
         };
         let under_deleted_directory = !deleted_directories.is_empty()
-            && projected
-                .split('/')
-                .scan(String::new(), |prefix, part| {
-                    if !prefix.is_empty() {
-                        prefix.push('/');
-                    }
-                    prefix.push_str(part);
-                    Some(deleted_directories.contains(prefix.as_str()))
-                })
-                .any(|is_match| is_match);
+            && crate::scanner::has_ancestor_in(&deleted_directories, projected.as_ref());
         let is_selected = paths.contains(projected.as_ref()) || under_deleted_directory;
         if !is_selected || entry.is_dir || entry.size == 0 || entry.hash.is_some() {
             continue;
@@ -356,7 +363,7 @@ fn populate_preview_hashes_for_actions(
             return Err("scan cancelled".into());
         }
         on_hash(*hashed_files as u64, &entry.relative_path);
-        let path = root.join(entry.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let path = crate::engine::join_relative(root, &entry.relative_path);
         match crate::hashing::hash_file_with_progress(&path, |_, _| {
             !cancel.load(std::sync::atomic::Ordering::Relaxed)
         }) {
@@ -368,7 +375,7 @@ fn populate_preview_hashes_for_actions(
                 let message = format!("content hash failed at {}: {error}", entry.relative_path);
                 match file_errors.as_deref_mut() {
                     Some(file_errors) if error.kind() != ErrorKind::NotFound => {
-                        file_errors.insert(entry.relative_path.clone(), message);
+                        file_errors.insert(projected.into_owned(), message);
                     }
                     _ => return Err(message),
                 }
@@ -404,16 +411,16 @@ pub async fn preview_pair(
     let work_coordinator = Arc::clone(&state.work_coordinator);
     let app_state = Arc::clone(&state);
     let db = Arc::clone(&state.db);
-    let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
     let cancel = register_preview_cancel(&state, &pair.id)?;
     let cancel_pair_id = pair.id.clone();
     let cancel_state = Arc::clone(&state);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
         let _permit = admit_preview(&work_coordinator, roots, &cancel)?;
-        let root_keys = path_normalization::pair_root_keys(
-            Path::new(&pair.left_path),
-            Path::new(&pair.right_path),
-        )?;
+        let left_long = path_normalization::to_long_path(&pair.left_path);
+        let right_long = path_normalization::to_long_path(&pair.right_path);
+        let root_keys =
+            path_normalization::pair_root_keys(Path::new(&left_long), Path::new(&right_long))?;
         let baseline = db.load_sync_baseline(&pair, &root_keys).map_err(|e| e.to_string())?;
         let progress_pair_id = pair.id.clone();
         let mut last_event: Option<(String, std::time::Instant)> = None;

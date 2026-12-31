@@ -50,8 +50,20 @@ PromptFile: $PromptFile
 
     Push-Location $Workspace
     try {
-        $output = & agent @agentArgs 2>&1 | Out-String
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
+        try {
+            $output = & agent @agentArgs 2>&1 | Out-String
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevPref
+        }
         Add-Content -LiteralPath $LogFile -Value $output -Encoding UTF8
+        if ($exitCode -ne 0) {
+            throw "Cursor CLI 'agent' exited with code $exitCode. See $LogFile"
+        }
         return $output
     }
     finally {

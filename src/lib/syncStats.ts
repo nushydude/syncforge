@@ -17,6 +17,21 @@ export function runStatusLabel(status: RunStatus): string {
   }
 }
 
+export function runStatusPillClass(status: RunStatus): string {
+  switch (status) {
+    case "completed":
+      return "sf-pill sf-pill-success";
+    case "failed":
+      return "sf-pill sf-pill-danger";
+    case "completedWithErrors":
+      return "sf-pill sf-pill-warn";
+    case "interrupted":
+      return "sf-pill sf-pill-purple";
+    default:
+      return "sf-pill";
+  }
+}
+
 export interface SyncStats {
   filesCopied: number;
   filesDeleted: number;
@@ -49,10 +64,11 @@ export function statsFromItems(report: RunReport, items: RunItem[]): SyncStats {
     return base;
   }
 
-  const bytesFromItems = items
-    .filter((item) => item.status === "completed")
-    .reduce((sum, item) => sum + (item.bytes ?? 0), 0);
   const completedItems = items.filter((item) => item.status === "completed");
+  const bytesFromItems = completedItems.reduce(
+    (sum, item) => sum + (item.bytes ?? 0),
+    0,
+  );
 
   return {
     ...base,

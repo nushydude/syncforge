@@ -17,8 +17,13 @@ function compileGlob(pattern: string): RegExp {
   let regex = "^";
   let i = 0;
   while (i < pattern.length) {
-    const two = pattern.slice(i, i + 2);
-    if (two === "**") {
+    if (pattern.slice(i, i + 3) === "**/") {
+      // Match zero or more directory segments (so `a/**/b` matches `a/b` and `**/*.txt` matches `notes.txt`).
+      regex += "(?:.*/)?";
+      i += 3;
+      continue;
+    }
+    if (pattern.slice(i, i + 2) === "**") {
       regex += ".*";
       i += 2;
       continue;
@@ -50,6 +55,9 @@ export function pathMatchesPattern(
 ): boolean {
   const path = relativePath.replace(/\\/g, "/");
   const trimmed = pattern.trim();
+  if (!trimmed) {
+    return false;
+  }
   const hasPathSep = trimmed.includes("/") || trimmed.includes("\\");
 
   const candidates = hasPathSep
@@ -69,9 +77,11 @@ export function pathMatchesFilters(
   filters: Filters,
 ): boolean {
   const path = relativePath.replace(/\\/g, "/");
+  const includePatterns = filters.include.filter((p) => p.trim().length > 0);
+  const excludePatterns = filters.exclude.filter((p) => p.trim().length > 0);
 
-  if (filters.include.length > 0) {
-    const included = filters.include.some((pattern) =>
+  if (includePatterns.length > 0) {
+    const included = includePatterns.some((pattern) =>
       pathMatchesPattern(path, pattern),
     );
     if (!included) {
@@ -79,7 +89,7 @@ export function pathMatchesFilters(
     }
   }
 
-  if (filters.exclude.some((pattern) => pathMatchesPattern(path, pattern))) {
+  if (excludePatterns.some((pattern) => pathMatchesPattern(path, pattern))) {
     return false;
   }
 

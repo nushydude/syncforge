@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
   Suspense,
   lazy,
@@ -9,28 +8,23 @@ import {
   useState,
 } from "react";
 import "./App.css";
-import { ConflictDialog } from "./components/conflicts/ConflictDialog";
+import { RunConflictDialog } from "./components/conflicts/RunConflictDialog";
 import { HistoryView } from "./components/history/HistoryView";
 import { PairsPanel } from "./components/pairs/PairsPanel";
 import { RunQueuePanel } from "./components/run/RunQueuePanel";
 import { UpdateNotification } from "./components/updates/UpdateNotification";
-import { usePairsStore } from "./hooks/usePairsStore";
+import { selectPairsList, usePairsStore } from "./hooks/usePairsStore";
 import { useRunStore } from "./hooks/useRunStore";
 import { useSettingsStore } from "./hooks/useSettingsStore";
+import { subscribeTauriEvent } from "./lib/tauriEvents";
 import { setPairFilter } from "./store/historyStore";
 import { loadPairs, selectPair } from "./store/pairsStore";
 import {
-  cancelConflictResolution,
-  confirmConflictResolutionAndRun,
-  ensureActiveSyncRunsListener,
-  ensureProgressListener,
-  ensureWatchHealthListener,
-  ensureWatchSkippedListener,
+  ensureRunStoreListeners,
+  getBackgroundActivePairIds,
   isQueueActive,
   isRunExecuting,
-  loadConflictPage,
-  refreshStaleConflictPreview,
-  setConflictResolution,
+  type RunStoreState,
 } from "./store/runStore";
 
 const FolderSnifferView = lazy(() =>
@@ -59,6 +53,99 @@ function RailIcon({ children }: { children: string }) {
   );
 }
 
+function selectStatusBarRunState(s: RunStoreState) {
+  let activeRunPairId: string | null = null;
+  let queuedCount = 0;
+  for (const [id, run] of Object.entries(s.runsByPair)) {
+    if (run.status === "running" && activeRunPairId === null) {
+      activeRunPairId = id;
+    } else if (run.status === "queued") {
+      queuedCount += 1;
+    }
+  }
+  const unownedBackendPairIds = getBackgroundActivePairIds(s);
+  return {
+    running: isRunExecuting(s),
+    activeRunPairId,
+    queuedCount,
+    retryingPairId:
+      s.activePairId && s.runsByPair[s.activePairId]?.status === "queued"
+        ? s.activePairId
+        : null,
+    firstBgPairId: unownedBackendPairIds[0] ?? null,
+    bgCount: unownedBackendPairIds.length,
+    watchHealth: s.watchHealth,
+  };
+}
+
+function AppStatusBar() {
+  const pairs = usePairsStore(selectPairsList);
+  const {
+    running,
+    activeRunPairId,
+    queuedCount,
+    retryingPairId,
+    firstBgPairId,
+    bgCount,
+    watchHealth,
+  } = useRunStore(selectStatusBarRunState);
+
+  let activeRunPairName: string | undefined;
+  let firstBgPairName: string | undefined;
+  let retryingPairName: string | undefined;
+  let watchingCount = 0;
+  let pausedCount = 0;
+  for (const pair of pairs) {
+    if (pair.id === activeRunPairId) activeRunPairName = pair.name;
+    if (pair.id === firstBgPairId) firstBgPairName = pair.name;
+    if (pair.id === retryingPairId) retryingPairName = pair.name;
+    if (pair.enabled && pair.watchEnabled) {
+      if (watchHealth[pair.id]?.status === "degraded") {
+        pausedCount += 1;
+      } else {
+        watchingCount += 1;
+      }
+    }
+  }
+
+  const bgSuffix =
+    bgCount === 1
+      ? ` · Syncing ${firstBgPairName ?? "folder pair"}`
+      : bgCount > 1
+        ? ` · ${bgCount} background syncs`
+        : "";
+  const isBusy = running || bgCount > 0;
+
+  const statusSummary = running
+    ? `Syncing ${activeRunPairName ?? "folder pair"}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}${bgSuffix}`
+    : retryingPairName
+      ? `Waiting to retry ${retryingPairName}${bgSuffix}`
+      : bgCount === 1
+        ? `Syncing ${firstBgPairName ?? "folder pair"}`
+        : bgCount > 1
+          ? `Syncing ${bgCount} pairs`
+          : watchingCount > 0 || pausedCount > 0
+            ? `Idle · Watch active on ${watchingCount} pair${watchingCount === 1 ? "" : "s"}${pausedCount > 0 ? ` (${pausedCount} paused)` : ""}`
+            : "Idle · Ready";
+
+  return (
+    <footer className="sf-status-bar" role="status" aria-live="polite">
+      <div className="sf-status-group">
+        <span>
+          <span
+            className={isBusy ? "sf-status-dot busy" : "sf-status-dot"}
+            aria-hidden="true"
+          />
+          {statusSummary}
+        </span>
+      </div>
+      <div className="sf-status-group">
+        <span>Tray ready</span>
+      </div>
+    </footer>
+  );
+}
+
 function App() {
   const [view, setView] = useState<AppView>("pairs");
   const [reportRunId, setReportRunId] = useState<string>();
@@ -74,17 +161,10 @@ function App() {
   const pairsNavRef = useRef<HTMLButtonElement>(null);
 
   const { theme } = useSettingsStore();
-  const pairs = usePairsStore((s) => s.pairs);
+  const pairsCount = usePairsStore((s) => s.pairs.length);
   const selectedPairId = usePairsStore((s) => s.selectedId);
   const queueActive = useRunStore(isQueueActive);
-  const running = useRunStore(isRunExecuting);
-  const runsByPair = useRunStore((s) => s.runsByPair);
-  const activePairId = useRunStore((s) => s.activePairId);
-  const activeKind = useRunStore((s) => s.activeKind);
-  const backendActivePairIds = useRunStore((s) => s.backendActivePairIds);
-  const watchHealth = useRunStore((s) => s.watchHealth);
   const pendingConflicts = useRunStore((s) => s.pendingConflicts);
-  const conflictResolutions = useRunStore((s) => s.conflictResolutions);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -92,10 +172,7 @@ function App() {
 
   useEffect(() => {
     void loadPairs();
-    void ensureWatchSkippedListener();
-    void ensureWatchHealthListener();
-    void ensureActiveSyncRunsListener();
-    void ensureProgressListener();
+    ensureRunStoreListeners();
   }, []);
 
   const openView = useCallback((next: AppView) => {
@@ -121,29 +198,13 @@ function App() {
     };
   }, [openView]);
 
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-
-    void listen("tray://open-updates", () => {
-      if (!disposed) openView("settings");
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {
-        // Non-Tauri web preview or unit test environment.
-      });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [openView]);
+  useEffect(
+    () =>
+      subscribeTauriEvent("tray://open-updates", () => {
+        openView("settings");
+      }),
+    [openView],
+  );
 
   const openRunReport = useCallback(
     (runId: string) => {
@@ -186,64 +247,22 @@ function App() {
     [openView, selectedPairId],
   );
 
+  const handleQueueSelectPair = useCallback(
+    (pairId: string) => {
+      selectPair(pairId);
+      openView("pairs");
+    },
+    [openView],
+  );
+
+  const focusPairsNav = useCallback(() => {
+    pairsNavRef.current?.focus();
+  }, []);
+
   const showConflict =
     pendingConflicts !== null &&
     (pendingConflicts.planId === openConflictPlan ||
       (view === "pairs" && selectedPairId === pendingConflicts.pair.id));
-
-  const activeRunEntry = Object.entries(runsByPair).find(
-    ([, run]) => run.status === "running",
-  );
-  const activeRunPair = activeRunEntry
-    ? pairs.find((p) => p.id === activeRunEntry[0])
-    : undefined;
-  const queuedCount = Object.values(runsByPair).filter(
-    (run) => run.status === "queued",
-  ).length;
-  const watchingCount = pairs.filter(
-    (p) =>
-      p.enabled && p.watchEnabled && watchHealth[p.id]?.status !== "degraded",
-  ).length;
-  const pausedCount = pairs.filter(
-    (p) =>
-      p.enabled && p.watchEnabled && watchHealth[p.id]?.status === "degraded",
-  ).length;
-
-  const uiRunningPairId =
-    activeKind === "sync" &&
-    activePairId &&
-    runsByPair[activePairId]?.status === "running"
-      ? activePairId
-      : null;
-  const unownedBackendPairIds = backendActivePairIds.filter(
-    (id) => id !== uiRunningPairId,
-  );
-  const firstBgPair = unownedBackendPairIds[0]
-    ? pairs.find((p) => p.id === unownedBackendPairIds[0])
-    : undefined;
-  const retryingPair =
-    activePairId && runsByPair[activePairId]?.status === "queued"
-      ? pairs.find((p) => p.id === activePairId)
-      : undefined;
-  const bgSuffix =
-    unownedBackendPairIds.length === 1
-      ? ` · Syncing ${firstBgPair?.name ?? "folder pair"}`
-      : unownedBackendPairIds.length > 1
-        ? ` · ${unownedBackendPairIds.length} background syncs`
-        : "";
-  const isBusy = running || unownedBackendPairIds.length > 0;
-
-  const statusSummary = running
-    ? `Syncing ${activeRunPair?.name ?? "folder pair"}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}${bgSuffix}`
-    : retryingPair
-      ? `Waiting to retry ${retryingPair.name}${bgSuffix}`
-      : unownedBackendPairIds.length === 1
-        ? `Syncing ${firstBgPair?.name ?? "folder pair"}`
-        : unownedBackendPairIds.length > 1
-          ? `Syncing ${unownedBackendPairIds.length} pairs`
-          : watchingCount > 0 || pausedCount > 0
-            ? `Idle · Watch active on ${watchingCount} pair${watchingCount === 1 ? "" : "s"}${pausedCount > 0 ? ` (${pausedCount} paused)` : ""}`
-            : "Idle · Ready";
 
   return (
     <div className="app sf-app-shell">
@@ -275,8 +294,8 @@ function App() {
           >
             <RailIcon>⇄</RailIcon>
             <span className="sf-rail-label">Folder pairs</span>
-            {pairs.length > 0 && (
-              <span className="sf-rail-badge">{pairs.length}</span>
+            {pairsCount > 0 && (
+              <span className="sf-rail-badge">{pairsCount}</span>
             )}
           </button>
           <button
@@ -338,7 +357,10 @@ function App() {
         </nav>
 
         <main className="sf-workspace">
-          <RunQueuePanel onResolveConflict={setOpenConflictPlan} />
+          <RunQueuePanel
+            onResolveConflict={setOpenConflictPlan}
+            onSelectPair={handleQueueSelectPair}
+          />
 
           <div className="app-view" hidden={view !== "pairs"}>
             <PairsPanel
@@ -383,53 +405,14 @@ function App() {
         </main>
       </div>
 
-      <footer className="sf-status-bar" role="status" aria-live="polite">
-        <div className="sf-status-group">
-          <span>
-            <span
-              className={isBusy ? "sf-status-dot busy" : "sf-status-dot"}
-              aria-hidden="true"
-            />
-            {statusSummary}
-          </span>
-        </div>
-        <div className="sf-status-group">
-          <span>Tray ready</span>
-        </div>
-      </footer>
+      <AppStatusBar />
 
       <UpdateNotification />
 
-      {showConflict && pendingConflicts && (
-        <ConflictDialog
-          key={pendingConflicts.planId}
-          conflicts={pendingConflicts.conflicts}
-          resolutions={conflictResolutions}
-          onChoose={setConflictResolution}
-          onConfirm={() => void confirmConflictResolutionAndRun()}
-          onCancel={cancelConflictResolution}
-          page={Math.floor(pendingConflicts.cursor / 200) + 1}
-          total={pendingConflicts.total}
-          hasNextPage={pendingConflicts.nextCursor != null}
-          hasPreviousPage={pendingConflicts.cursor > 0}
-          loading={pendingConflicts.loading}
-          onNextPage={() =>
-            void loadConflictPage(pendingConflicts.nextCursor ?? 0)
-          }
-          onPreviousPage={() =>
-            void loadConflictPage(Math.max(0, pendingConflicts.cursor - 200))
-          }
-          pageError={pendingConflicts.pageError}
-          onRetryPage={() => {
-            if (pendingConflicts.pageError) {
-              void loadConflictPage(pendingConflicts.pageError.cursor);
-            }
-          }}
-          onRefresh={() => {
-            const pairId = refreshStaleConflictPreview();
-            if (pairId) showPairForRefresh(pairId);
-          }}
-          onFocusFallback={() => pairsNavRef.current?.focus()}
+      {showConflict && (
+        <RunConflictDialog
+          onRefreshPair={showPairForRefresh}
+          onFocusFallback={focusPairsNav}
         />
       )}
     </div>

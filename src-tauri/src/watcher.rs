@@ -357,16 +357,29 @@ impl WatchService {
                         let mut watcher = RecommendedWatcher::new(
                             move |result: Result<notify::Event, notify::Error>| match result {
                                 Ok(event)
-                                    if matches!(
-                                        event.kind,
-                                        EventKind::Create(_)
-                                            | EventKind::Modify(_)
-                                            | EventKind::Remove(_)
-                                    ) =>
+                                    if event.need_rescan()
+                                        || matches!(
+                                            event.kind,
+                                            EventKind::Create(_)
+                                                | EventKind::Modify(_)
+                                                | EventKind::Remove(_)
+                                                | EventKind::Any
+                                        ) =>
                                 {
-                                    if let Ok(mut dirty) = dirty_callback.lock() {
-                                        if dirty.insert(key_callback.pair_id.clone()) {
-                                            let _ = control_callback.send(Control::Wake);
+                                    // Ignore pure SyncForge staging/temp file churn so copy stages
+                                    // do not self-trigger redundant watch cycles.
+                                    let only_temp_files = !event.need_rescan()
+                                        && !event.paths.is_empty()
+                                        && event.paths.iter().all(|p| {
+                                            p.file_name()
+                                                .and_then(|n| n.to_str())
+                                                .is_some_and(crate::scanner::is_syncforge_temp_file)
+                                        });
+                                    if !only_temp_files {
+                                        if let Ok(mut dirty) = dirty_callback.lock() {
+                                            if dirty.insert(key_callback.pair_id.clone()) {
+                                                let _ = control_callback.send(Control::Wake);
+                                            }
                                         }
                                     }
                                 }
@@ -451,7 +464,10 @@ pub fn refresh_watch_service(app: &AppHandle, state: &Arc<AppState>) -> Result<(
     let pairs = state.db.list_pairs().map_err(|e| e.to_string())?;
     let epoch = state.watch_gate.lock().map_err(|e| e.to_string())?.invalidate();
     if let Some(service) = guard.as_ref() {
-        service.control.send(Control::Refresh(pairs, epoch)).map_err(|e| e.to_string())?;
+        if service.control.send(Control::Refresh(pairs.clone(), epoch)).is_err() {
+            // Supervisor thread exited unexpectedly; respawn a clean worker.
+            *guard = Some(WatchService::start(app.clone(), Arc::clone(state), pairs, epoch));
+        }
     } else {
         *guard = Some(WatchService::start(app.clone(), Arc::clone(state), pairs, epoch));
     }

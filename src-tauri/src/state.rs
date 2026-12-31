@@ -146,6 +146,28 @@ impl PreviewPlanStore {
         Ok(id)
     }
 
+    fn find_matching_index(
+        &mut self,
+        id: &str,
+        pair_id: &str,
+        config_fingerprint: &str,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.remove_expired(now);
+        let index = self
+            .plans
+            .iter()
+            .position(|plan| plan.id == id)
+            .ok_or_else(|| "Preview needs refreshing: plan expired or not found".to_string())?;
+        let stored = self.plans.get(index).expect("preview index exists");
+        if stored.pair_id != pair_id || stored.config_fingerprint != config_fingerprint {
+            return Err(
+                "Preview needs refreshing: plan no longer matches this pair configuration".into()
+            );
+        }
+        Ok(index)
+    }
+
     pub fn get_page(
         &mut self,
         id: &str,
@@ -158,17 +180,8 @@ impl PreviewPlanStore {
         if limit == 0 {
             return Err("preview page limit must be greater than zero".into());
         }
-        self.remove_expired(now);
-        let stored = self
-            .plans
-            .iter()
-            .find(|plan| plan.id == id)
-            .ok_or_else(|| "Preview needs refreshing: plan expired or not found".to_string())?;
-        if stored.pair_id != pair_id || stored.config_fingerprint != config_fingerprint {
-            return Err(
-                "Preview needs refreshing: plan no longer matches this pair configuration".into()
-            );
-        }
+        let index = self.find_matching_index(id, pair_id, config_fingerprint, now)?;
+        let stored = self.plans.get(index).expect("preview index exists");
         let cursor = cursor.min(stored.prepared.plan.actions.len());
         let end = cursor
             .saturating_add(limit.min(PREVIEW_PAGE_MAX))
@@ -193,17 +206,8 @@ impl PreviewPlanStore {
         if limit == 0 {
             return Err("preview conflict page limit must be greater than zero".into());
         }
-        self.remove_expired(now);
-        let stored = self
-            .plans
-            .iter()
-            .find(|plan| plan.id == id)
-            .ok_or_else(|| "Preview needs refreshing: plan expired or not found".to_string())?;
-        if stored.pair_id != pair_id || stored.config_fingerprint != config_fingerprint {
-            return Err(
-                "Preview needs refreshing: plan no longer matches this pair configuration".into()
-            );
-        }
+        let index = self.find_matching_index(id, pair_id, config_fingerprint, now)?;
+        let stored = self.plans.get(index).expect("preview index exists");
         let page_limit = limit.min(PREVIEW_PAGE_MAX);
         let cursor = cursor.min(stored.conflict_indexes.len());
         let end = cursor.saturating_add(page_limit).min(stored.conflict_indexes.len());
@@ -226,18 +230,7 @@ impl PreviewPlanStore {
         config_fingerprint: &str,
         now: i64,
     ) -> Result<crate::engine::PreparedPlan, String> {
-        self.remove_expired(now);
-        let index = self
-            .plans
-            .iter()
-            .position(|plan| plan.id == id)
-            .ok_or_else(|| "Preview needs refreshing: plan expired or not found".to_string())?;
-        let stored = self.plans.get(index).expect("preview index exists");
-        if stored.pair_id != pair_id || stored.config_fingerprint != config_fingerprint {
-            return Err(
-                "Preview needs refreshing: plan no longer matches this pair configuration".into()
-            );
-        }
+        let index = self.find_matching_index(id, pair_id, config_fingerprint, now)?;
         let stored = self.plans.remove(index).expect("preview index exists");
         self.bytes = self.bytes.saturating_sub(stored.estimated_bytes);
         Ok(stored.prepared)
@@ -246,6 +239,19 @@ impl PreviewPlanStore {
     pub fn purge_expired(&mut self, now: i64) -> usize {
         let before = self.plans.len();
         self.remove_expired(now);
+        before.saturating_sub(self.plans.len())
+    }
+
+    pub fn remove_pair(&mut self, pair_id: &str) -> usize {
+        let before = self.plans.len();
+        self.plans.retain(|plan| {
+            if plan.pair_id == pair_id {
+                self.bytes = self.bytes.saturating_sub(plan.estimated_bytes);
+                false
+            } else {
+                true
+            }
+        });
         before.saturating_sub(self.plans.len())
     }
 
@@ -357,6 +363,17 @@ impl WorkCoordinator {
         self.acquire_cancellable(request, &cancel)
     }
 
+    fn release_manual_waiter(&self, slots: &mut WorkState, counted_waiter: &mut bool) {
+        if *counted_waiter {
+            *counted_waiter = false;
+            slots.manual_waiters -= 1;
+            if slots.manual_waiters == 0 {
+                self.wake.notify_all();
+                self.released.notify_waiters();
+            }
+        }
+    }
+
     pub fn acquire_cancellable(
         self: &Arc<Self>,
         request: WorkRequest,
@@ -367,7 +384,7 @@ impl WorkCoordinator {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            if can_admit(&slots, &request) && !(slots.manual_waiters > 0 && slots.available <= 1) {
+            if can_admit_background(&slots, &request) {
                 break;
             }
             slots = self.wake.wait(slots).map_err(|e| e.to_string())?;
@@ -389,15 +406,21 @@ impl WorkCoordinator {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<HeavyJobPermit, String> {
         let mut slots = self.heavy_jobs.lock().map_err(|e| e.to_string())?;
-        slots.manual_waiters += 1;
+        // Only reserve capacity priority against background jobs when capacity itself is exhausted;
+        // a manual waiter blocked solely on root overlap should not starve unrelated background pairs.
+        let mut counted_waiter = false;
         while !can_admit(&slots, &request) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                slots.manual_waiters -= 1;
+                self.release_manual_waiter(&mut slots, &mut counted_waiter);
                 return Err("cancelled".into());
+            }
+            if slots.available == 0 && !counted_waiter {
+                slots.manual_waiters += 1;
+                counted_waiter = true;
             }
             slots = self.wake.wait(slots).map_err(|e| e.to_string())?;
         }
-        slots.manual_waiters -= 1;
+        self.release_manual_waiter(&mut slots, &mut counted_waiter);
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -415,7 +438,7 @@ impl WorkCoordinator {
         request: WorkRequest,
     ) -> Result<Option<HeavyJobPermit>, String> {
         let mut slots = self.heavy_jobs.lock().map_err(|e| e.to_string())?;
-        if !can_admit(&slots, &request) || (slots.manual_waiters > 0 && slots.available <= 1) {
+        if !can_admit_background(&slots, &request) {
             return Ok(None);
         }
         self.admit(&mut slots, request).map(Some)
@@ -430,10 +453,7 @@ impl WorkCoordinator {
             let ready = self
                 .heavy_jobs
                 .lock()
-                .map(|slots| {
-                    can_admit(&slots, &request)
-                        && !(slots.manual_waiters > 0 && slots.available <= 1)
-                })
+                .map(|slots| can_admit_background(&slots, &request))
                 .unwrap_or(false);
             if ready {
                 return;
@@ -474,8 +494,14 @@ fn can_admit(slots: &WorkState, request: &WorkRequest) -> bool {
                 .any(|active| request.roots.iter().any(|root| paths_overlap(active, root))))
 }
 
-fn paths_overlap(left: &PathBuf, right: &PathBuf) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
+fn can_admit_background(slots: &WorkState, request: &WorkRequest) -> bool {
+    can_admit(slots, request) && !(slots.manual_waiters > 0 && slots.available <= 1)
+}
+
+fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let left_s = left.to_string_lossy();
+    let right_s = right.to_string_lossy();
+    crate::path_normalization::pair_roots_nested(&left_s, &right_s)
 }
 
 impl Drop for HeavyJobPermit {
@@ -520,6 +546,8 @@ pub struct AppState {
     pub tray_update_status: Mutex<TrayUpdateStatus>,
     pub ui_keep_alive: AtomicBool,
     pub pending_open_updates: AtomicBool,
+    pub tray_refresh_gen: std::sync::atomic::AtomicU64,
+    pub update_check_gen: std::sync::atomic::AtomicU64,
     /// Cancellation flags for active duplicate analysis jobs.
     pub duplicate_scan_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Roots with an active legacy duplicate operation; rejecting repeats bounds queued work.
@@ -569,6 +597,8 @@ impl AppState {
             tray_update_status: Mutex::new(TrayUpdateStatus::Unknown),
             ui_keep_alive: AtomicBool::new(false),
             pending_open_updates: AtomicBool::new(false),
+            tray_refresh_gen: std::sync::atomic::AtomicU64::new(0),
+            update_check_gen: std::sync::atomic::AtomicU64::new(0),
             duplicate_scan_cancels: Mutex::new(HashMap::new()),
             active_duplicate_jobs: Mutex::new(HashSet::new()),
             sniffer,

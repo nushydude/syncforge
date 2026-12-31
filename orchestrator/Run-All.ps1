@@ -34,7 +34,11 @@ if (Test-Path $statePath) {
     }
 }
 
-$started = [bool]$StartFrom
+$started = -not [bool]$StartFrom
+if ($StartFrom -and -not ($config.stories | Where-Object { $_.id -eq $StartFrom })) {
+    Write-Error "Unknown -StartFrom story id: $StartFrom"
+    exit 1
+}
 foreach ($story in $config.stories) {
     if ($StartFrom -and -not $started) {
         if ($story.id -ne $StartFrom) { continue }

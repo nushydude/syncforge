@@ -229,7 +229,7 @@ fn run_scan(
         hash_bytes_before_file: 0,
     }));
 
-    {
+    let (scan_root, scan_mode) = {
         let mut current = match progress.lock() {
             Ok(current) => current,
             Err(_) => return,
@@ -247,13 +247,7 @@ fn run_scan(
             registration.finished = true;
             return;
         }
-    }
-
-    let scan_root = progress.lock().map(|current| current.job.root.clone());
-    let scan_mode = progress.lock().map(|current| current.job.mode);
-    let (scan_root, scan_mode) = match (scan_root, scan_mode) {
-        (Ok(scan_root), Ok(scan_mode)) => (scan_root, scan_mode),
-        _ => return,
+        (current.job.root.clone(), current.job.mode)
     };
 
     let file_progress = Arc::clone(&progress);
@@ -527,15 +521,29 @@ impl Drop for HandoffRegistration {
     }
 }
 
-#[tauri::command]
-pub async fn reveal_duplicate(
+#[allow(clippy::too_many_arguments)]
+async fn run_reviewed_duplicate_command<F>(
     job_id: String,
     result_revision: String,
     item_id: String,
     app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
-    let state = state.inner().clone();
+    state: Arc<AppState>,
+    writer: bool,
+    stale_err: &'static str,
+    join_err_prefix: &'static str,
+    action: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+            &Path,
+            &str,
+            DuplicateMatchMode,
+            &duplicates::DuplicateFile,
+            &mut dyn FnMut(usize) -> Result<duplicates::DuplicateMembersPage, String>,
+        ) -> Result<(), String>
+        + Send
+        + 'static,
+{
     let snapshot = state
         .db
         .duplicate_snapshot(&job_id)
@@ -557,7 +565,7 @@ pub async fn reveal_duplicate(
         let operation = (|| {
             let _permit = state.work_coordinator.acquire_manual(WorkRequest::new(
                 roots,
-                false,
+                writer,
                 HeavyJobKind::Duplicate,
             ))?;
             let snapshot = state
@@ -573,9 +581,7 @@ pub async fn reveal_duplicate(
                 || summary.root != snapshot.job.root
                 || summary.mode != snapshot.job.mode
             {
-                return Err(
-                    "These scan results changed. Scan again before opening the file.".into()
-                );
+                return Err(stale_err.into());
             }
             let root_identity =
                 summary.root_identity.ok_or("This saved scan is too old. Scan again.")?;
@@ -584,31 +590,62 @@ pub async fn reveal_duplicate(
                 .duplicate_member_by_id(&job_id, &result_revision, &item_id)
                 .map_err(|e| e.to_string())?
                 .ok_or("This item is no longer in the scan. Scan again.")?;
-            duplicates::handoff_reviewed_with(
+            let mut page_keepers = |cursor: usize| {
+                state
+                    .db
+                    .duplicate_members_page(
+                        &job_id,
+                        &result_revision,
+                        &group_id,
+                        cursor,
+                        duplicates::DUPLICATE_PAGE_LIMIT,
+                    )
+                    .map_err(|e| e.to_string())
+            };
+            action(
                 Path::new(&snapshot.job.root),
                 &root_identity,
                 snapshot.job.mode,
                 &file,
-                |cursor| {
-                    state
-                        .db
-                        .duplicate_members_page(
-                            &job_id,
-                            &result_revision,
-                            &group_id,
-                            cursor,
-                            duplicates::DUPLICATE_PAGE_LIMIT,
-                        )
-                        .map_err(|e| e.to_string())
-                },
-                |path| tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string()),
+                &mut page_keepers,
             )
         })();
         drop(registration);
         operation
     })
     .await
-    .map_err(|e| format!("Could not send the Explorer request: {e}"))?
+    .map_err(|e| format!("{join_err_prefix}: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reveal_duplicate(
+    job_id: String,
+    result_revision: String,
+    item_id: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    run_reviewed_duplicate_command(
+        job_id,
+        result_revision,
+        item_id,
+        app,
+        state.inner().clone(),
+        false,
+        "These scan results changed. Scan again before opening the file.",
+        "Could not send the Explorer request",
+        |root, root_identity, mode, file, page_keepers| {
+            duplicates::handoff_reviewed_with(
+                root,
+                root_identity,
+                mode,
+                file,
+                page_keepers,
+                |path| tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string()),
+            )
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -620,79 +657,28 @@ pub async fn recycle_duplicate(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let state = state.inner().clone();
-    let snapshot = state
-        .db
-        .duplicate_snapshot(&job_id)
-        .map_err(|e| e.to_string())?
-        .ok_or("This scan is no longer available. Scan again.")?;
-    let job_root = Path::new(&snapshot.job.root).to_path_buf();
-    {
-        let mut jobs = state.active_duplicate_jobs.lock().map_err(|e| e.to_string())?;
-        if !jobs.is_empty() {
-            return Err("a duplicate operation is already queued".into());
-        }
-        jobs.insert(job_root.clone());
-    }
-    let roots = canonical_job_roots(&[&snapshot.job.root]);
-    let registration =
-        HandoffRegistration { app: app.clone(), state: Arc::clone(&state), root: job_root };
-    tauri::async_runtime::spawn_blocking(move || {
-        let registration = registration;
-        let operation = (|| {
-            let _permit = state.work_coordinator.acquire_manual(WorkRequest::new(
-                roots,
-                true,
-                HeavyJobKind::Duplicate,
-            ))?;
-            let snapshot = state
-                .db
-                .duplicate_snapshot(&job_id)
-                .map_err(|e| e.to_string())?
-                .ok_or("This scan is no longer available. Scan again.")?;
-            let summary =
-                snapshot.summary.ok_or("This scan is no longer available. Scan again.")?;
-            if snapshot.job.status != DuplicateScanStatus::Completed
-                || summary.revision != result_revision
-                || !summary.cleanup_available
-                || summary.root != snapshot.job.root
-                || summary.mode != snapshot.job.mode
-            {
-                return Err("These scan results changed. Scan again before recycling.".into());
-            }
-            let root_identity =
-                summary.root_identity.ok_or("This saved scan is too old. Scan again.")?;
-            let (group_id, file) = state
-                .db
-                .duplicate_member_by_id(&job_id, &result_revision, &item_id)
-                .map_err(|e| e.to_string())?
-                .ok_or("This item is no longer in the scan. Scan again.")?;
+    run_reviewed_duplicate_command(
+        job_id,
+        result_revision,
+        item_id,
+        app,
+        state.inner().clone(),
+        true,
+        "These scan results changed. Scan again before recycling.",
+        "Could not move file to Recycle Bin",
+        move |root, root_identity, mode, file, page_keepers| {
             duplicates::recycle_reviewed_with(
-                Path::new(&snapshot.job.root),
-                &root_identity,
-                snapshot.job.mode,
-                &file,
+                root,
+                root_identity,
+                mode,
+                file,
                 keeper_item_id.as_deref(),
-                |cursor| {
-                    state
-                        .db
-                        .duplicate_members_page(
-                            &job_id,
-                            &result_revision,
-                            &group_id,
-                            cursor,
-                            duplicates::DUPLICATE_PAGE_LIMIT,
-                        )
-                        .map_err(|e| e.to_string())
-                },
+                page_keepers,
                 |path| trash::delete(path).map_err(|e| e.to_string()),
             )
-        })();
-        drop(registration);
-        operation
-    })
+        },
+    )
     .await
-    .map_err(|e| format!("Could not move file to Recycle Bin: {e}"))?
 }
 
 #[cfg(test)]

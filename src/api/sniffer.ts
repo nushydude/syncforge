@@ -63,10 +63,13 @@ export const executeSnifferAction = (token: string) =>
     action: string;
     path: string;
     newPath: string | null;
+    staleDirectoryId: string;
     warning: string | null;
   }>("execute_sniffer_action", { token });
 export const showSnifferItemProperties = (scanId: string, nodeId: string) =>
   invoke<void>("show_sniffer_item_properties", { scanId, nodeId });
+export const openSnifferItem = (scanId: string, nodeId: string) =>
+  invoke<void>("open_sniffer_item", { scanId, nodeId });
 export const querySnifferIssues = (
   scanId: string,
   category?: string,

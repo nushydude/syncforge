@@ -41,6 +41,7 @@ export interface PairsStoreState {
   editorOpen: boolean;
   loading: boolean;
   saving: boolean;
+  loadError: string | null;
   error: string | null;
   validationErrors: string[];
   /** Keyed by pair id; a pair's preview survives switching to another pair. */
@@ -96,6 +97,7 @@ function emptyState(): PairsStoreState {
     editorOpen: false,
     loading: false,
     saving: false,
+    loadError: null,
     error: null,
     validationErrors: [],
     previews: {},
@@ -305,27 +307,31 @@ function refreshWatchWarning(pair: FolderPair | null): void {
   watchWarningTimer = setTimeout(() => {
     watchWarningTimer = null;
     void (async () => {
-      if (requestId !== watchWarningRequestId) {
-        return;
+      try {
+        if (requestId !== watchWarningRequestId) {
+          return;
+        }
+        const [leftExists, rightExists] = await Promise.all([
+          pairsApi.pathExists(left),
+          pairsApi.pathExists(right),
+        ]);
+        if (requestId !== watchWarningRequestId) {
+          return;
+        }
+        state = {
+          ...state,
+          watchWarning: leftExists && rightExists ? null : WATCH_INACTIVE_MSG,
+        };
+        emit();
+      } catch {
+        // Ignore transient path-check errors while typing in the editor.
       }
-      const [leftExists, rightExists] = await Promise.all([
-        pairsApi.pathExists(left),
-        pairsApi.pathExists(right),
-      ]);
-      if (requestId !== watchWarningRequestId) {
-        return;
-      }
-      state = {
-        ...state,
-        watchWarning: leftExists && rightExists ? null : WATCH_INACTIVE_MSG,
-      };
-      emit();
     })();
   }, PATH_EXISTS_DEBOUNCE_MS);
 }
 
 export async function loadPairs(): Promise<void> {
-  state = { ...state, loading: true, error: null };
+  state = { ...state, loading: true, loadError: null, error: null };
   emit();
   try {
     const [pairsResult, lastSyncedResult] = await Promise.allSettled([
@@ -342,16 +348,19 @@ export async function loadPairs(): Promise<void> {
       lastSyncedAtByPair:
         lastSyncedResult.status === "fulfilled" ? lastSyncedResult.value : {},
       loading: false,
+      loadError: null,
       selectedId:
         state.selectedId && pairs.some((p) => p.id === state.selectedId)
           ? state.selectedId
           : null,
     };
   } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
     state = {
       ...state,
       loading: false,
-      error: e instanceof Error ? e.message : String(e),
+      loadError: message,
+      error: message,
     };
   }
   emit();
@@ -651,27 +660,28 @@ export async function saveEditing(): Promise<boolean> {
       return false;
     }
 
-    const saved = await pairsApi.savePair(editing);
-    const scheduled = await pairsApi.setSchedule(
-      saved.id,
-      editing.scheduleEnabled,
-      editing.scheduleEnabled ? (editing.scheduleCron?.trim() ?? null) : null,
-    );
-    const exists = state.pairs.some((p) => p.id === scheduled.id);
+    const payload: FolderPair = {
+      ...editing,
+      scheduleCron: editing.scheduleEnabled
+        ? (editing.scheduleCron?.trim() ?? null)
+        : null,
+    };
+    const saved = await pairsApi.savePair(payload);
+    const exists = state.pairs.some((p) => p.id === saved.id);
     const pairs = exists
-      ? state.pairs.map((p) => (p.id === scheduled.id ? scheduled : p))
-      : [...state.pairs, scheduled];
+      ? state.pairs.map((p) => (p.id === saved.id ? saved : p))
+      : [...state.pairs, saved];
     state = {
       ...state,
       pairs,
-      selectedId: scheduled.id,
-      editing: { ...scheduled, filters: { ...scheduled.filters } },
+      selectedId: saved.id,
+      editing: { ...saved, filters: { ...saved.filters } },
       editorOpen: false,
       saving: false,
       validationErrors: [],
     };
     // Config changes invalidate the stored plan's fingerprint on the backend.
-    clearPairPreview(scheduled.id);
+    clearPairPreview(saved.id);
     emit();
     refreshWatchWarning(state.editing);
     refreshScheduleDescription(state.editing);

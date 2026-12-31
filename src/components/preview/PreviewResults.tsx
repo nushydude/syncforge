@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { getPreviewActions } from "../../api/preview";
+import { getErrorMessage } from "../../lib/errorMessage";
 import { formatAction, formatPlanSummary } from "../../lib/planFormatting";
 import type { FolderPair, PreviewSummary, SyncAction } from "../../types";
 
@@ -20,13 +21,12 @@ export function PreviewResults({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef(0);
-  const visibleActions = plan.planId
-    ? actions.slice(0, BACKEND_PAGE_SIZE)
-    : actions.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  const rows = useMemo(
-    () => visibleActions.map(formatAction),
-    [visibleActions],
-  );
+  const rows = useMemo(() => {
+    const visibleActions = plan.planId
+      ? actions.slice(0, BACKEND_PAGE_SIZE)
+      : actions.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+    return visibleActions.map(formatAction);
+  }, [actions, page, plan.planId]);
   const totalActions = plan.actionCount ?? plan.actions.length;
   const pageCount = Math.max(
     1,
@@ -67,7 +67,7 @@ export function PreviewResults({
     } catch (loadError) {
       if (currentRequest === requestId.current) {
         setError(
-          `Could not load preview page: ${loadError instanceof Error ? loadError.message : String(loadError)}. Try again.`,
+          `Could not load preview page: ${getErrorMessage(loadError)}. Try again.`,
         );
       }
     } finally {

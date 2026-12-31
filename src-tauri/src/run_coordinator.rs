@@ -190,38 +190,43 @@ fn watch_action_path(action: &SyncAction) -> &str {
     action.path()
 }
 
+fn index_entries_for_actions<'a>(
+    entries: &'a [crate::models::FileEntry],
+    renames: &[(String, String)],
+    action_paths: &std::collections::HashSet<&str>,
+) -> std::collections::HashMap<std::borrow::Cow<'a, str>, &'a crate::models::FileEntry> {
+    let mut map = std::collections::HashMap::with_capacity(action_paths.len());
+    if action_paths.is_empty() {
+        return map;
+    }
+    for entry in entries {
+        let proj = if renames.is_empty() {
+            std::borrow::Cow::Borrowed(entry.relative_path.as_str())
+        } else {
+            std::borrow::Cow::Owned(crate::scanner::apply_renames_to_path(
+                &entry.relative_path,
+                renames,
+            ))
+        };
+        if action_paths.contains(proj.as_ref()) {
+            map.insert(proj, entry);
+        }
+    }
+    map
+}
+
 fn watch_action_evidence(
     pair: &crate::models::FolderPair,
     prepared: &crate::engine::PreparedPlan,
 ) -> Vec<(String, String, String)> {
+    let action_paths: std::collections::HashSet<&str> =
+        prepared.plan.actions.iter().map(watch_action_path).collect();
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
-    let left_entries: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .left
-        .iter()
-        .map(|entry| {
-            let proj = if left_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
-    let right_entries: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .right
-        .iter()
-        .map(|entry| {
-            let proj = if right_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
+    let left_entries =
+        index_entries_for_actions(&prepared.preconditions.left, &left_renames, &action_paths);
+    let right_entries =
+        index_entries_for_actions(&prepared.preconditions.right, &right_renames, &action_paths);
     prepared
         .plan
         .actions
@@ -263,36 +268,36 @@ fn suppress_unchanged_failures(
     suppressed
 }
 
-fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
+fn remove_equivalent_watch_copies(
+    prepared: &mut crate::engine::PreparedPlan,
+    roots: Option<(&std::path::Path, &std::path::Path)>,
+    cancel: &AtomicBool,
+) {
+    let copy_paths: std::collections::HashSet<&str> = prepared
+        .plan
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::CopyLeftToRight { path } | SyncAction::CopyRightToLeft { path }
+                if !prepared.plan.preview_file_errors.contains_key(path) =>
+            {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if copy_paths.is_empty() {
+        return;
+    }
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
-    let left: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .left
-        .iter()
-        .map(|entry| {
-            let proj = if left_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &left_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
-    let right: std::collections::HashMap<_, _> = prepared
-        .preconditions
-        .right
-        .iter()
-        .map(|entry| {
-            let proj = if right_renames.is_empty() {
-                entry.relative_path.clone()
-            } else {
-                crate::scanner::apply_renames_to_path(&entry.relative_path, &right_renames)
-            };
-            (proj, entry)
-        })
-        .collect();
+    let left = index_entries_for_actions(&prepared.preconditions.left, &left_renames, &copy_paths);
+    let right =
+        index_entries_for_actions(&prepared.preconditions.right, &right_renames, &copy_paths);
     prepared.plan.actions.retain(|action| {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let path = match action {
             SyncAction::CopyLeftToRight { path } | SyncAction::CopyRightToLeft { path } => path,
             _ => return true,
@@ -302,7 +307,34 @@ fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
         }
         match (left.get(path.as_str()), right.get(path.as_str())) {
             (Some(l), Some(r)) if !l.is_dir && !r.is_dir && l.size == r.size => {
-                !(l.size == 0 || matches!((&l.hash, &r.hash), (Some(a), Some(b)) if a == b))
+                if l.size == 0 {
+                    return false;
+                }
+                if let (Some(a), Some(b)) = (&l.hash, &r.hash) {
+                    return a != b;
+                }
+                // Fresh watch plans skip eager action hashing, so compute hashes lazily for
+                // same-size copy candidates to break mtime-granularity feedback loops.
+                if let Some((left_root, right_root)) = roots {
+                    let lh = l.hash.clone().or_else(|| {
+                        let p = crate::engine::join_relative(left_root, &l.relative_path);
+                        crate::hashing::hash_file_with_progress(&p, |_, _| {
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .ok()
+                    });
+                    let rh = r.hash.clone().or_else(|| {
+                        let p = crate::engine::join_relative(right_root, &r.relative_path);
+                        crate::hashing::hash_file_with_progress(&p, |_, _| {
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .ok()
+                    });
+                    if let (Some(a), Some(b)) = (lh, rh) {
+                        return a != b;
+                    }
+                }
+                true
             }
             _ => true,
         }
@@ -315,9 +347,11 @@ fn build_background_prepared_plan(
     pair: &crate::models::FolderPair,
     cancel: &AtomicBool,
 ) -> Result<crate::engine::PreparedPlan, String> {
+    let left_long = crate::path_normalization::to_long_path(&pair.left_path);
+    let right_long = crate::path_normalization::to_long_path(&pair.right_path);
     let root_keys = crate::path_normalization::pair_root_keys(
-        std::path::Path::new(&pair.left_path),
-        std::path::Path::new(&pair.right_path),
+        std::path::Path::new(&left_long),
+        std::path::Path::new(&right_long),
     )?;
     let scan_run_id = format!("bg-scan-{}", pair.id);
     let mut scan_progress = ProgressCoalescer::system(|progress| {
@@ -431,7 +465,16 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
             let mut prepared =
                 build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
-            remove_equivalent_watch_copies(&mut prepared);
+            let left_root = crate::path_normalization::to_long_path(&pair.left_path);
+            let right_root = crate::path_normalization::to_long_path(&pair.right_path);
+            remove_equivalent_watch_copies(
+                &mut prepared,
+                Some((std::path::Path::new(&left_root), std::path::Path::new(&right_root))),
+                &cancel,
+            );
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
             let fingerprint = watch_plan_fingerprint(&pair, &prepared);
             let evidence = watch_action_evidence(&pair, &prepared);
             let known = state
@@ -454,7 +497,8 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 return Ok(());
             }
             if watch_plan_is_empty(&prepared.plan.actions)
-                && pair.mode != crate::models::SyncMode::Synchronize
+                && (pair.mode != crate::models::SyncMode::Synchronize
+                    || prepared.baseline_revision.is_some())
             {
                 return Ok(());
             }
@@ -500,9 +544,15 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                 if let Ok(mut all) = state.watch_failed_fingerprints.lock() {
                     let cache = all.entry(pair.id.clone()).or_default();
                     cache.remove(OVERFLOW_FINGERPRINT);
-                    let mut overflow = false;
+                    // When report.errors reached its truncation cap, additional failing items
+                    // may be omitted from report.errors; suppress the whole plan fingerprint
+                    // until files change so Watch does not retry in a tight loop.
+                    let mut overflow = report.errors.len() >= 500;
+                    let mut matched_any_item_error = false;
                     let errors: std::collections::BTreeSet<&str> =
                         report.errors.iter().map(String::as_str).collect();
+                    let active_keys: std::collections::HashSet<&str> =
+                        evidence.iter().map(|(k, _, _)| k.as_str()).collect();
                     for (key, value, path) in &evidence {
                         if suppressed.contains(key) {
                             continue;
@@ -513,6 +563,7 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                             .next()
                             .is_some_and(|error| error.starts_with(&prefix))
                         {
+                            matched_any_item_error = true;
                             if cache.len() < MAX_FAILED_WATCH_ACTIONS || cache.contains_key(key) {
                                 cache.insert(key.clone(), value.clone());
                             } else {
@@ -521,6 +572,16 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
                         } else if report.status == RunStatus::Completed {
                             cache.remove(key);
                         }
+                    }
+                    if report.status == RunStatus::Completed {
+                        // Prune stale keys for files that were resolved or deleted externally.
+                        cache.retain(|k, _| {
+                            k == OVERFLOW_FINGERPRINT || active_keys.contains(k.as_str())
+                        });
+                    } else if result.is_err() && !matched_any_item_error {
+                        // Non-item fatal failures (e.g. precondition/convergence error) would
+                        // otherwise re-trigger Watch indefinitely on self-generated events.
+                        overflow = true;
                     }
                     if overflow {
                         cache.insert(OVERFLOW_FINGERPRINT.into(), fingerprint);
@@ -541,6 +602,69 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
             );
         }
     }));
+}
+
+fn execute_background_sync(
+    db: &dyn DatabaseHandle,
+    app_emit: &AppHandle,
+    pair: &crate::models::FolderPair,
+    cancel: &AtomicBool,
+    conflict_skip_message: &str,
+    notify_on_unchanged_success: bool,
+) -> Result<(), String> {
+    let prepared = build_background_prepared_plan(db, app_emit, pair, cancel)?;
+    if pair.conflict_policy == ConflictPolicy::Ask && plan_has_conflicts(&prepared.plan.actions) {
+        notify_sync_error(app_emit, &pair.name, conflict_skip_message);
+        return Ok(());
+    }
+    let options = RunOptions {
+        verify_hashes: false,
+        use_recycle_bin: true,
+        conflict_resolutions: Default::default(),
+        prepared: Some(prepared),
+        prebuilt_fresh: true,
+        ..Default::default()
+    };
+    let mut progress_sink = ProgressCoalescer::system(|progress| {
+        let _ = emit_event(app_emit, "sync://progress", &progress);
+    });
+    let result = run_pair_impl(db, pair, options, cancel, |progress| {
+        progress_sink.push_event(progress);
+    });
+    progress_sink.flush();
+    let report = result?;
+    let has_changes = report.files_copied > 0 || report.files_deleted > 0;
+    let should_notify = matches!(report.status, RunStatus::CompletedWithErrors | RunStatus::Failed)
+        || (report.status == RunStatus::Completed && (notify_on_unchanged_success || has_changes));
+    if should_notify {
+        notify_sync_report(app_emit, &pair.name, &report);
+    }
+    Ok(())
+}
+
+fn finish_background_sync(
+    app_emit: &AppHandle,
+    state: &Arc<AppState>,
+    pair_id: &str,
+    cancel: &Arc<AtomicBool>,
+    run_result: Result<(), String>,
+) {
+    release_sync_slot(app_emit.clone(), state, pair_id, cancel);
+    if let Err(e) = run_result {
+        let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || e == "cancelled"
+            || e == "scan cancelled";
+        if !was_cancelled {
+            let pair_name = state
+                .db
+                .get_pair(pair_id)
+                .ok()
+                .flatten()
+                .map(|p| p.name)
+                .unwrap_or_else(|| pair_id.to_string());
+            notify_sync_error(app_emit, &pair_name, &e);
+        }
+    }
 }
 
 pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: String) {
@@ -587,64 +711,21 @@ pub(crate) fn run_scheduled_sync(app: AppHandle, state: Arc<AppState>, pair_id: 
 
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
-    let pair_id_for_release = pair_id.clone();
     refresh_tray(&app);
 
     std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
-        let run_result = (|| -> Result<(), String> {
+        let run_result = {
             let _permit = permit;
-            let pair_name = pair.name.clone();
-            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
-
-            if pair.conflict_policy == ConflictPolicy::Ask
-                && plan_has_conflicts(&prepared.plan.actions)
-            {
-                notify_sync_error(
-                    &app_emit,
-                    &pair_name,
-                    "Scheduled sync skipped: conflicts require manual resolution.",
-                );
-                return Ok(());
-            }
-
-            let options = RunOptions {
-                verify_hashes: false,
-                use_recycle_bin: true,
-                conflict_resolutions: Default::default(),
-                prepared: Some(prepared),
-                prebuilt_fresh: true,
-                ..Default::default()
-            };
-
-            let mut progress_sink = ProgressCoalescer::system(|progress| {
-                let _ = emit_event(&app_emit, "sync://progress", &progress);
-            });
-            let result = run_pair_impl(db.as_ref(), &pair, options, &cancel, |progress| {
-                progress_sink.push_event(progress);
-            });
-            progress_sink.flush();
-            let report = result?;
-
-            if matches!(
-                report.status,
-                RunStatus::Completed | RunStatus::CompletedWithErrors | RunStatus::Failed
-            ) {
-                notify_sync_report(&app_emit, &pair_name, &report);
-            }
-            Ok(())
-        })();
-
-        release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
-
-        if let Err(e) = run_result {
-            let pair_name = db
-                .get_pair(&pair_id_for_release)
-                .ok()
-                .flatten()
-                .map(|p| p.name)
-                .unwrap_or_else(|| pair_id_for_release.clone());
-            notify_sync_error(&app_emit, &pair_name, &e);
-        }
+            execute_background_sync(
+                db.as_ref(),
+                &app_emit,
+                &pair,
+                &cancel,
+                "Scheduled sync skipped: conflicts require manual resolution.",
+                false,
+            )
+        };
+        finish_background_sync(&app_emit, &state, &pair_id, &cancel, run_result);
     }));
 }
 
@@ -664,7 +745,6 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
 
     let db = Arc::clone(&state.db);
     let app_emit = app.clone();
-    let pair_id_for_release = pair_id.clone();
     let work_coordinator = Arc::clone(&state.work_coordinator);
     let roots = canonical_job_roots(&[&pair.left_path, &pair.right_path]);
 
@@ -672,58 +752,24 @@ pub(crate) fn run_tray_sync(app: AppHandle, state: Arc<AppState>, pair_id: Strin
         let run_result = (|| -> Result<(), String> {
             let _permit =
                 crate::commands::run::admit_manual_run(&work_coordinator, roots, &cancel)?;
-            let pair_name = pair.name.clone();
-            let prepared = build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
-
-            if pair.conflict_policy == ConflictPolicy::Ask
-                && plan_has_conflicts(&prepared.plan.actions)
-            {
-                notify_sync_error(
-                    &app_emit,
-                    &pair_name,
-                    "Tray sync skipped: conflicts require manual resolution.",
-                );
+            // Re-fetch live pair config after admission wait so deleted/disabled/edited
+            // pairs are never executed against stale settings.
+            let Some(current) = db.get_pair(&pair.id).map_err(|e| e.to_string())? else {
+                return Ok(());
+            };
+            if !current.enabled {
                 return Ok(());
             }
-
-            let options = RunOptions {
-                verify_hashes: false,
-                use_recycle_bin: true,
-                conflict_resolutions: Default::default(),
-                prepared: Some(prepared),
-                prebuilt_fresh: true,
-                ..Default::default()
-            };
-
-            let mut progress_sink = ProgressCoalescer::system(|progress| {
-                let _ = emit_event(&app_emit, "sync://progress", &progress);
-            });
-            let result = run_pair_impl(db.as_ref(), &pair, options, &cancel, |progress| {
-                progress_sink.push_event(progress);
-            });
-            progress_sink.flush();
-            let report = result?;
-
-            if matches!(
-                report.status,
-                RunStatus::Completed | RunStatus::CompletedWithErrors | RunStatus::Failed
-            ) {
-                notify_sync_report(&app_emit, &pair_name, &report);
-            }
-            Ok(())
+            execute_background_sync(
+                db.as_ref(),
+                &app_emit,
+                &current,
+                &cancel,
+                "Tray sync skipped: conflicts require manual resolution.",
+                true,
+            )
         })();
-
-        release_sync_slot(app_emit.clone(), &state, &pair_id_for_release, &cancel);
-
-        if let Err(e) = run_result {
-            let pair_name = db
-                .get_pair(&pair_id_for_release)
-                .ok()
-                .flatten()
-                .map(|p| p.name)
-                .unwrap_or_else(|| pair_id_for_release.clone());
-            notify_sync_error(&app_emit, &pair_name, &e);
-        }
+        finish_background_sync(&app_emit, &state, &pair_id, &cancel, run_result);
     }));
 }
 
@@ -787,7 +833,28 @@ mod tests {
     #[test]
     fn watch_equivalent_content_does_not_repeat_copy_on_different_timestamps() {
         let (_, mut prepared) = prepared_copy();
-        remove_equivalent_watch_copies(&mut prepared);
+        remove_equivalent_watch_copies(&mut prepared, None, &AtomicBool::new(false));
+        assert!(prepared.plan.actions.is_empty());
+    }
+
+    #[test]
+    fn watch_equivalent_content_hashes_from_disk_when_fresh_plan_has_no_hashes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let left_dir = temp.path().join("left");
+        let right_dir = temp.path().join("right");
+        std::fs::create_dir_all(&left_dir).unwrap();
+        std::fs::create_dir_all(&right_dir).unwrap();
+        std::fs::write(left_dir.join("item"), b"same").unwrap();
+        std::fs::write(right_dir.join("item"), b"same").unwrap();
+
+        let (_, mut prepared) = prepared_copy();
+        prepared.preconditions.left[0].hash = None;
+        prepared.preconditions.right[0].hash = None;
+        remove_equivalent_watch_copies(
+            &mut prepared,
+            Some((&left_dir, &right_dir)),
+            &AtomicBool::new(false),
+        );
         assert!(prepared.plan.actions.is_empty());
     }
 

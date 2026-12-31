@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { pickFolder } from "../../api/pairs";
 import { formatDisplayPath } from "../../lib/formatPath";
 import { RecycleConfirmModal } from "../common/RecycleConfirmModal";
@@ -15,6 +15,7 @@ import {
   querySnifferEntries,
   querySnifferIssues,
   refreshSnifferSubtree,
+  openSnifferItem,
   showSnifferItemProperties,
   startSnifferScan,
 } from "../../api/sniffer";
@@ -444,7 +445,9 @@ export function FolderSnifferView({
     kind,
     extension,
     minSize,
+    minUnit,
     maxSize,
+    maxUnit,
     modifiedFrom,
     modifiedTo,
   ]);
@@ -485,6 +488,14 @@ export function FolderSnifferView({
     [navigateToTrail, trail],
   );
 
+  const keydownStateRef = useRef({
+    selected,
+    trail,
+    navigate,
+    navigateToTrail,
+  });
+  keydownStateRef.current = { selected, trail, navigate, navigateToTrail };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (viewRef.current?.closest("[hidden]")) return;
@@ -497,18 +508,23 @@ export function FolderSnifferView({
         (target instanceof HTMLElement && target.isContentEditable)
       )
         return;
-      if (event.key === "Enter" && selected?.kind === "directory") {
+      const current = keydownStateRef.current;
+      if (event.key === "Enter" && current.selected?.kind === "directory") {
         event.preventDefault();
-        void navigate(selected);
+        void current.navigate(current.selected);
       }
-      if (event.altKey && event.key === "ArrowLeft" && trail.length > 0) {
+      if (
+        event.altKey &&
+        event.key === "ArrowLeft" &&
+        current.trail.length > 0
+      ) {
         event.preventDefault();
-        void navigateToTrail(trail.slice(0, -1));
+        void current.navigateToTrail(current.trail.slice(0, -1));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate, navigateToTrail, selected, trail]);
+  }, []);
 
   const startScanForPath = useCallback(
     async (root: string) => {
@@ -707,20 +723,30 @@ export function FolderSnifferView({
     ];
   }, [summary]);
 
-  const mapTotal = useMemo(
-    () =>
-      (
-        summary?.tiles.reduce(
-          (sum, tile) => sum + BigInt(tile.logicalSize),
-          0n,
-        ) ?? 0n
-      ).toString(),
-    [summary],
-  );
-  const mapTotalBigInt = BigInt(mapTotal || "0");
+  const { mapTotalFormatted, tileViews } = useMemo(() => {
+    const totalBigInt =
+      summary?.tiles.reduce(
+        (sum, tile) => sum + BigInt(tile.logicalSize),
+        0n,
+      ) ?? 0n;
+    return {
+      mapTotalFormatted: formatBytes(totalBigInt.toString()),
+      tileViews: displayTiles.map((tile) => ({
+        tile,
+        formattedSize: formatBytes(tile.logicalSize),
+        weight:
+          totalBigInt > 0n
+            ? Math.max(
+                1,
+                Number((BigInt(tile.logicalSize) * 1000n) / totalBigInt),
+              )
+            : 1,
+      })),
+    };
+  }, [summary, displayTiles]);
 
   return (
-    <main className="sniffer-view" ref={viewRef}>
+    <section className="sniffer-view" ref={viewRef}>
       {!scan && !error && (
         <section className="sniffer-empty">
           <div className="sniffer-empty-icon" aria-hidden="true">
@@ -1170,7 +1196,7 @@ export function FolderSnifferView({
                   <p>
                     Top {MAX_VISUAL_TILES} largest items proportional to logical
                     size (remaining grouped in Other). Displayed:{" "}
-                    {formatBytes(mapTotal)}.
+                    {mapTotalFormatted}.
                   </p>
                 </div>
                 <button
@@ -1182,54 +1208,40 @@ export function FolderSnifferView({
               </header>
               {!mapHidden && (
                 <div className="sniffer-map sniffer-map-indexed">
-                  {displayTiles.map((tile) => {
-                    const weight =
-                      mapTotalBigInt > 0n
-                        ? Math.max(
-                            1,
-                            Number(
-                              (BigInt(tile.logicalSize) * 1000n) /
-                                mapTotalBigInt,
-                            ),
-                          )
-                        : 1;
-                    return (
-                      <button
-                        type="button"
-                        key={`${tile.kind}-${tile.nodeId ?? "other"}`}
-                        className={`sniffer-tile ${tile.kind === "other" ? "other" : "folder"}`}
-                        style={{ flex: `${weight} 1 0%` }}
-                        title={`${tile.name} — ${formatBytes(tile.logicalSize)}`}
-                        onClick={() => {
-                          if (!tile.nodeId) {
-                            setOtherOpen(true);
-                            document
-                              .querySelector<HTMLTableElement>(".sniffer-table")
-                              ?.focus();
-                            return;
-                          }
-                          void getSnifferNode(
-                            scan.id,
-                            scan.generationId,
-                            tile.nodeId,
-                          )
-                            .then((entry) => {
-                              if (entry.kind === "directory")
-                                void navigate(entry);
-                              else setSelected(entry);
-                            })
-                            .catch((nextError) =>
-                              setError(errorDetail(nextError)),
-                            );
-                        }}
-                      >
-                        <span className="sniffer-tile-name">{tile.name}</span>
-                        <span className="sniffer-tile-size">
-                          {formatBytes(tile.logicalSize)}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  {tileViews.map(({ tile, weight, formattedSize }) => (
+                    <button
+                      type="button"
+                      key={`${tile.kind}-${tile.nodeId ?? "other"}`}
+                      className={`sniffer-tile ${tile.kind === "other" ? "other" : "folder"}`}
+                      style={{ flex: `${weight} 1 0%` }}
+                      title={`${tile.name} — ${formattedSize}`}
+                      onClick={() => {
+                        if (!tile.nodeId) {
+                          setOtherOpen(true);
+                          document
+                            .querySelector<HTMLTableElement>(".sniffer-table")
+                            ?.focus();
+                          return;
+                        }
+                        void getSnifferNode(
+                          scan.id,
+                          scan.generationId,
+                          tile.nodeId,
+                        )
+                          .then((entry) => {
+                            if (entry.kind === "directory")
+                              void navigate(entry);
+                            else setSelected(entry);
+                          })
+                          .catch((nextError) =>
+                            setError(errorDetail(nextError)),
+                          );
+                      }}
+                    >
+                      <span className="sniffer-tile-name">{tile.name}</span>
+                      <span className="sniffer-tile-size">{formattedSize}</span>
+                    </button>
+                  ))}
                 </div>
               )}
               {otherOpen &&
@@ -1414,7 +1426,7 @@ export function FolderSnifferView({
                 <button
                   type="button"
                   onClick={() =>
-                    void openPath(selected.fullPath).catch((e) =>
+                    void openSnifferItem(scan.id, selected.nodeId).catch((e) =>
                       setError({ ...errorDetail(e), operation: "open" }),
                     )
                   }
@@ -1423,14 +1435,22 @@ export function FolderSnifferView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void revealItemInDir(selected.fullPath)}
+                  onClick={() =>
+                    void revealItemInDir(selected.fullPath).catch((e) =>
+                      setError({ ...errorDetail(e), operation: "open" }),
+                    )
+                  }
                 >
                   Show in Explorer
                 </button>
                 <button
                   type="button"
                   onClick={() =>
-                    void navigator.clipboard.writeText(selected.fullPath)
+                    void navigator.clipboard
+                      .writeText(selected.fullPath)
+                      .catch((e) =>
+                        setError({ ...errorDetail(e), operation: "copy" }),
+                      )
                   }
                 >
                   Copy path
@@ -1497,6 +1517,6 @@ export function FolderSnifferView({
           );
         }}
       />
-    </main>
+    </section>
   );
 }

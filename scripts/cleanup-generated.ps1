@@ -134,7 +134,16 @@ if (-not $Apply) {
 [long]$removed = 0
 foreach ($entry in $plan) {
     if ($entry.RelativePath -eq 'src-tauri/target') {
-        if (Test-Path -LiteralPath (Join-Path $entry.Path 'release/bundle')) {
+        $hasBundle = Test-Path -LiteralPath (Join-Path $entry.Path 'release/bundle')
+        if (-not $hasBundle) {
+            foreach ($tripleDir in @(Get-ChildItem -LiteralPath $entry.Path -Directory -ErrorAction SilentlyContinue)) {
+                if (Test-Path -LiteralPath (Join-Path $tripleDir.FullName 'release/bundle')) {
+                    $hasBundle = $true
+                    break
+                }
+            }
+        }
+        if ($hasBundle) {
             throw "Release bundle present. Preserve or explicitly retire it before removing: $($entry.Path)"
         }
         $startup = Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name SyncForge -ErrorAction SilentlyContinue

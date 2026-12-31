@@ -68,10 +68,30 @@ describe("pairsStore", () => {
     expect(getPairsState().loading).toBe(false);
   });
 
-  it("surfaces load errors", async () => {
-    vi.mocked(pairsApi.listPairs).mockRejectedValue(new Error("db offline"));
+  it("surfaces load errors separately from save errors", async () => {
+    vi.mocked(pairsApi.listPairs).mockRejectedValueOnce(
+      new Error("db offline"),
+    );
     await loadPairs();
     expect(getPairsState().error).toBe("db offline");
+    expect(getPairsState().loadError).toBe("db offline");
+
+    vi.mocked(pairsApi.listPairs).mockResolvedValueOnce([samplePair]);
+    vi.mocked(pairsApi.getLastSyncedAtByPair).mockResolvedValueOnce({});
+    await loadPairs();
+    expect(getPairsState().loadError).toBeNull();
+
+    selectPair("pair-1");
+    beginEdit();
+    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
+    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(false);
+    vi.mocked(pairsApi.savePair).mockRejectedValueOnce(
+      new Error("invalid cron"),
+    );
+    expect(await saveEditing()).toBe(false);
+    expect(getPairsState().error).toBe("invalid cron");
+    expect(getPairsState().loadError).toBeNull();
+    expect(getPairsState().editorOpen).toBe(true);
   });
 
   it("starts a new empty draft", () => {

@@ -319,7 +319,10 @@ fn windows_file_id(file: &std::fs::File) -> std::io::Result<String> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    Ok(format!(
+        "{:x}:{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
 }
 #[cfg(unix)]
 fn identity(path: &Path) -> std::io::Result<String> {
@@ -489,16 +492,14 @@ fn collect_files(
                 let bucket = slot.get_mut();
                 match bucket {
                     CandidateBucket::Single(_, _) => {
-                        let old = std::mem::replace(bucket, CandidateBucket::Multiple(Vec::new()));
-                        if let CandidateBucket::Single(first_rel, first_size) = old {
-                            if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                                vec.push(make_candidate(first_rel, first_size));
-                            }
-                        }
                         let second = make_candidate(rel_path, size);
                         on_file(&second, u64::from(scanned_files));
-                        if let CandidateBucket::Multiple(ref mut vec) = bucket {
-                            vec.push(second);
+                        let old = std::mem::replace(bucket, CandidateBucket::Multiple(Vec::new()));
+                        if let CandidateBucket::Single(first_rel, first_size) = old {
+                            *bucket = CandidateBucket::Multiple(vec![
+                                make_candidate(first_rel, first_size),
+                                second,
+                            ]);
                         }
                     }
                     CandidateBucket::Multiple(vec) => {
@@ -546,19 +547,49 @@ fn group_key(file: &CandidateFile, mode: DuplicateMatchMode) -> GroupKey {
 }
 
 fn physical_file_identity(fp: &str) -> Option<&str> {
-    let mut colons = fp.match_indices(':');
-    let _first = colons.next()?;
-    let (second_idx, _) = colons.next()?;
-    Some(&fp[..second_idx])
+    // Strip the fixed trailing metadata fields (`:len:mtime:ctime` on Windows,
+    // `:len:mtime:mtime_nsec:ctime:ctime_nsec` on Unix) so both 1-colon (`vol:id`)
+    // and legacy 2-colon (`vol:high:low`) file IDs preserve the full file identifier.
+    #[cfg(windows)]
+    const TRAILING_FIELDS: usize = 3;
+    #[cfg(not(windows))]
+    const TRAILING_FIELDS: usize = 5;
+
+    let mut cut = fp.len();
+    for _ in 0..TRAILING_FIELDS {
+        cut = fp[..cut].rfind(':')?;
+    }
+    if cut == 0 || !fp[..cut].contains(':') {
+        return None;
+    }
+    let identity = &fp[..cut];
+    // Guard against FAT/older SMB drivers that return an all-zero file ID for every file.
+    let (_, file_id_part) = identity.split_once(':')?;
+    let all_zero_id = file_id_part == "0"
+        || file_id_part == "0:0"
+        || file_id_part == "0000000000000000"
+        || (file_id_part.starts_with('[')
+            && file_id_part.ends_with(']')
+            && file_id_part[1..file_id_part.len() - 1]
+                .split(',')
+                .all(|b| b.trim() == "00" || b.trim() == "0"));
+    if all_zero_id {
+        return None;
+    }
+    Some(identity)
 }
 
 fn deduplicate_hardlinks<'a>(
     root: &Path,
     candidates: Vec<&'a CandidateFile>,
+    cancel: &AtomicBool,
 ) -> Vec<(&'a CandidateFile, Option<String>)> {
     let mut seen_inodes = std::collections::HashSet::new();
     let mut unique = Vec::with_capacity(candidates.len());
     for file in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let fp = file
             .fingerprint
             .clone()
@@ -641,12 +672,34 @@ fn build_groups(
             continue;
         }
 
-        let unique = deduplicate_hardlinks(root, bucket);
+        let unique = deduplicate_hardlinks(root, bucket, cancel);
         if unique.len() < 2 {
             continue;
         }
 
         if mode == DuplicateMatchMode::Hash {
+            // Short-circuit 0-byte files: all empty files share the empty BLAKE3 digest.
+            if unique[0].0.size == 0 {
+                let empty_hash = blake3::hash(&[]).to_hex().to_string();
+                let mut empty_group = Vec::with_capacity(unique.len());
+                for (file, fp) in unique {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    hashed_files += 1;
+                    on_hash_progress(file, 0, 0, true);
+                    empty_group.push((file, fp));
+                }
+                if empty_group.len() >= 2 {
+                    groups.push(make_group(
+                        root,
+                        empty_hash.clone(),
+                        empty_group,
+                        Some(empty_hash),
+                    ));
+                }
+                continue;
+            }
             let needs_partial = unique[0].0.size > PARTIAL_HASH_THRESHOLD;
             let partial_buckets: Vec<Vec<(&CandidateFile, Option<String>)>> = if needs_partial {
                 let mut by_partial: HashMap<String, Vec<(&CandidateFile, Option<String>)>> =
@@ -655,6 +708,7 @@ fn build_groups(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
+                    on_hash_progress(file, 0, file.size, false);
                     let abs_path = candidate_abs_path(root, &file.relative_path);
                     match hashing::hash_file_partial(&abs_path, file.size, || {
                         !cancel.load(Ordering::Relaxed)
@@ -663,7 +717,19 @@ fn build_groups(
                         Err(error) => warning(warnings, &abs_path, error),
                     }
                 }
-                by_partial.into_values().filter(|v| v.len() >= 2).collect()
+                let mut survivors = Vec::new();
+                for bucket in by_partial.into_values() {
+                    if bucket.len() >= 2 {
+                        survivors.push(bucket);
+                    } else if let Some((pruned_file, _)) = bucket.first() {
+                        // Advance UI progress and result count for candidates pruned by partial
+                        // hash so large same-size unique sets do not stall at 0% and live
+                        // progress matches the final DuplicateScanResult.hashed_files total.
+                        hashed_files += 1;
+                        on_hash_progress(pruned_file, pruned_file.size, pruned_file.size, true);
+                    }
+                }
+                survivors
             } else {
                 vec![unique]
             };
@@ -790,13 +856,18 @@ pub(crate) fn find_duplicates_with_progress(
 
 /// Validate the reviewed item and (for exact matches) a still-matching keeper,
 /// holding no-follow handles until the non-mutating handoff has been requested.
-pub(crate) fn handoff_reviewed_with<F, P>(
+#[allow(clippy::too_many_arguments)]
+fn run_reviewed_with<F, P>(
     root_path: &Path,
     root_identity: &str,
     mode: DuplicateMatchMode,
     file: &DuplicateFile,
+    keeper_item_id: Option<&str>,
+    release_target_locks_before_act: bool,
+    stale_verb: &str,
+    action_err_prefix: &str,
     mut page_keepers: P,
-    mut reveal: F,
+    mut act: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Path) -> Result<(), String>,
@@ -804,17 +875,18 @@ where
 {
     let stale = |reason: String| {
         format!(
-            "This file or its matching keeper changed. Scan again before opening it. ({reason})"
+            "This file or its matching keeper changed. Scan again before {stale_verb}. ({reason})"
         )
     };
+    validate_relative_path(&file.relative_path).map_err(stale)?;
     let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = root.join(&file.relative_path);
-    let _locks = lock_ancestors(&root, &path).map_err(&stale)?;
+    let path = candidate_abs_path(&root, &file.relative_path);
+    let locks = lock_ancestors(&root, &path).map_err(stale)?;
     if identity(&root).ok().as_deref() != Some(root_identity) {
         return Err(stale("folder identity changed".into()));
     }
-    let _target = lock_file(&path).map_err(&stale)?;
-    validate_file(&root, &path, file).map_err(&stale)?;
+    let target = lock_file(&path).map_err(stale)?;
+    validate_file(&root, &path, file).map_err(stale)?;
     if mode == DuplicateMatchMode::Hash {
         let hash =
             file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
@@ -823,12 +895,20 @@ where
         }
         let mut cursor = 0;
         loop {
-            let page = page_keepers(cursor).map_err(&stale)?;
+            let page = page_keepers(cursor).map_err(stale)?;
             for keeper in page.files {
                 if keeper.id == file.id {
                     continue;
                 }
-                let candidate = root.join(&keeper.relative_path);
+                if let Some(required_id) = keeper_item_id {
+                    if keeper.id.as_deref() != Some(required_id) {
+                        continue;
+                    }
+                }
+                if validate_relative_path(&keeper.relative_path).is_err() {
+                    continue;
+                }
+                let candidate = candidate_abs_path(&root, &keeper.relative_path);
                 if let (Ok(_keeper_locks), Ok(_keeper)) =
                     (lock_ancestors(&root, &candidate), lock_file(&candidate))
                 {
@@ -836,9 +916,14 @@ where
                         && keeper.hash.as_deref() == Some(hash)
                         && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
                     {
-                        validate_file(&root, &path, file).map_err(&stale)?;
-                        return reveal(&path)
-                            .map_err(|e| format!("Could not send the Explorer request: {e}"));
+                        validate_file(&root, &path, file).map_err(stale)?;
+                        if release_target_locks_before_act {
+                            // Release handles on the target before invoking the OS Recycle Bin
+                            // operation, while keeping the verified Keeper handle locked.
+                            drop(target);
+                            drop(locks);
+                        }
+                        return act(&path).map_err(|e| format!("{action_err_prefix}: {e}"));
                     }
                 }
             }
@@ -849,8 +934,34 @@ where
         }
         Err(stale("no reviewed matching keeper remains".into()))
     } else {
-        reveal(&path).map_err(|e| format!("Could not send the Explorer request: {e}"))
+        act(&path).map_err(|e| format!("{action_err_prefix}: {e}"))
     }
+}
+
+pub(crate) fn handoff_reviewed_with<F, P>(
+    root_path: &Path,
+    root_identity: &str,
+    mode: DuplicateMatchMode,
+    file: &DuplicateFile,
+    page_keepers: P,
+    reveal: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+    P: FnMut(usize) -> Result<DuplicateMembersPage, String>,
+{
+    run_reviewed_with(
+        root_path,
+        root_identity,
+        mode,
+        file,
+        None,
+        false,
+        "opening it",
+        "Could not send the Explorer request",
+        page_keepers,
+        reveal,
+    )
 }
 
 /// Validate an exact-content duplicate and its live keeper, then move the target to the Recycle Bin.
@@ -861,8 +972,8 @@ pub(crate) fn recycle_reviewed_with<F, P>(
     mode: DuplicateMatchMode,
     file: &DuplicateFile,
     keeper_item_id: Option<&str>,
-    mut page_keepers: P,
-    mut recycle: F,
+    page_keepers: P,
+    recycle: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Path) -> Result<(), String>,
@@ -879,57 +990,18 @@ where
             return Err("The protected Keeper copy cannot be moved to the Recycle Bin.".into());
         }
     }
-    let stale = |reason: String| {
-        format!("This file or its matching keeper changed. Scan again before recycling. ({reason})")
-    };
-    let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = root.join(&file.relative_path);
-    let locks = lock_ancestors(&root, &path).map_err(&stale)?;
-    if identity(&root).ok().as_deref() != Some(root_identity) {
-        return Err(stale("folder identity changed".into()));
-    }
-    let target = lock_file(&path).map_err(&stale)?;
-    validate_file(&root, &path, file).map_err(&stale)?;
-    let hash = file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
-    if hashing::hash_file(&path).map_err(|e| stale(e.to_string()))? != hash {
-        return Err(stale("file contents changed".into()));
-    }
-    let mut cursor = 0;
-    loop {
-        let page = page_keepers(cursor).map_err(&stale)?;
-        for keeper in page.files {
-            if keeper.id == file.id {
-                continue;
-            }
-            if let Some(required_id) = keeper_item_id {
-                if keeper.id.as_deref() != Some(required_id) {
-                    continue;
-                }
-            }
-            let candidate = root.join(&keeper.relative_path);
-            if let (Ok(_keeper_locks), Ok(_keeper)) =
-                (lock_ancestors(&root, &candidate), lock_file(&candidate))
-            {
-                if validate_file(&root, &candidate, &keeper).is_ok()
-                    && keeper.hash.as_deref() == Some(hash)
-                    && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
-                {
-                    validate_file(&root, &path, file).map_err(&stale)?;
-                    // Release handles on the target before invoking the OS Recycle Bin operation,
-                    // while keeping the verified Keeper handle locked during removal.
-                    drop(target);
-                    drop(locks);
-                    return recycle(&path)
-                        .map_err(|e| format!("Could not move file to Recycle Bin: {e}"));
-                }
-            }
-        }
-        match page.next_cursor {
-            Some(next) if next > cursor => cursor = next,
-            _ => break,
-        }
-    }
-    Err(stale("no reviewed matching keeper remains".into()))
+    run_reviewed_with(
+        root_path,
+        root_identity,
+        mode,
+        file,
+        keeper_item_id,
+        true,
+        "recycling",
+        "Could not move file to Recycle Bin",
+        page_keepers,
+        recycle,
+    )
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
@@ -1285,5 +1357,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("Scan again"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_identity_preserves_full_id_for_fallback_and_file_id_info() {
+        // FileIdInfo format: `vol:id:len:mtime:ctime`
+        assert_eq!(
+            physical_file_identity("1a2b:[01, 02, 03]:4096:100:200"),
+            Some("1a2b:[01, 02, 03]")
+        );
+        // New single-colon BY_HANDLE_FILE_INFORMATION fallback: `vol:highlow:len:mtime:ctime`
+        let a = physical_file_identity("deadbeef:0000000000000001:4096:100:200");
+        let b = physical_file_identity("deadbeef:0000000000000002:4096:100:200");
+        assert_eq!(a, Some("deadbeef:0000000000000001"));
+        assert_eq!(b, Some("deadbeef:0000000000000002"));
+        // All-zero IDs (some FAT/SMB shares) must return None so distinct files are not deduplicated.
+        assert_eq!(physical_file_identity("deadbeef:0000000000000000:4096:100:200"), None);
+        assert_eq!(physical_file_identity("1a2b:[00, 00, 00, 00]:4096:100:200"), None);
+        assert_ne!(a, b);
+        // Legacy 2-colon fallback (`vol:high:low:len:mtime:ctime`) must also preserve `low`
+        let leg_a = physical_file_identity("12345:0:101:4096:100:200");
+        let leg_b = physical_file_identity("12345:0:202:4096:100:200");
+        assert_eq!(leg_a, Some("12345:0:101"));
+        assert_eq!(leg_b, Some("12345:0:202"));
+        assert_ne!(leg_a, leg_b);
     }
 }

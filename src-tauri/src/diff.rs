@@ -35,6 +35,10 @@ pub struct DiffOptions<'a> {
     pub left_disk_paths: Option<&'a HashMap<String, String>>,
     /// Maps projected relative path -> actual pre-rename on-disk relative path (right side).
     pub right_disk_paths: Option<&'a HashMap<String, String>>,
+    /// Planned case-only renames `(from, to)` on the left side, used to project deleted baseline entries.
+    pub left_renames: Option<&'a [(String, String)]>,
+    /// Planned case-only renames `(from, to)` on the right side, used to project deleted baseline entries.
+    pub right_renames: Option<&'a [(String, String)]>,
 }
 
 impl std::fmt::Debug for DiffOptions<'_> {
@@ -63,6 +67,8 @@ impl Default for DiffOptions<'_> {
             hash_progress: None,
             left_disk_paths: None,
             right_disk_paths: None,
+            left_renames: None,
+            right_renames: None,
         }
     }
 }
@@ -79,13 +85,12 @@ impl DiffOptions<'_> {
 enum EntrySide {
     Left,
     Right,
-    Snapshot,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct HashKey {
+struct HashKey<'a> {
     side: EntrySide,
-    relative_path: String,
+    relative_path: &'a str,
     size: u64,
     modified_secs: i64,
     modified_nanos: u32,
@@ -93,7 +98,8 @@ struct HashKey {
 
 struct DiffContext<'a> {
     options: &'a DiffOptions<'a>,
-    hashes: RefCell<HashMap<HashKey, Result<String, String>>>,
+    now_secs: Option<i64>,
+    hashes: RefCell<HashMap<HashKey<'a>, Result<String, String>>>,
     hash_warnings: RefCell<Vec<String>>,
     hashed_files: std::cell::Cell<u64>,
     hash_progress: RefCell<Option<HashProgress<'a>>>,
@@ -111,15 +117,21 @@ pub fn build_sync_plan(
     mut diff_options: DiffOptions<'_>,
 ) -> SyncPlan {
     let hash_progress = diff_options.hash_progress.take();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64);
     let ctx = DiffContext {
         options: &diff_options,
+        now_secs,
         hashes: RefCell::new(HashMap::new()),
         hash_warnings: RefCell::new(Vec::new()),
         hashed_files: std::cell::Cell::new(0),
         hash_progress: RefCell::new(hash_progress),
     };
     let mut actions = Vec::new();
-    let mut evidence: HashMap<&str, &(FileEntry, FileEntry)> = HashMap::new();
+    let mut evidence: HashMap<std::borrow::Cow<'_, str>, &(FileEntry, FileEntry)> =
+        HashMap::with_capacity(baseline.map_or(0, |b| b.entries.len()));
     let orig_to_proj_left: HashMap<&str, &str> = diff_options
         .left_disk_paths
         .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
@@ -128,33 +140,47 @@ pub fn build_sync_plan(
         .right_disk_paths
         .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
         .unwrap_or_default();
+    let left_renames = diff_options.left_renames.unwrap_or(&[]);
+    let right_renames = diff_options.right_renames.unwrap_or(&[]);
     if let Some(baseline) = baseline {
         for entry in &baseline.entries {
             if ctx.options.cancelled() {
                 break;
             }
-            evidence.insert(entry.0.relative_path.as_str(), entry);
+            evidence.insert(std::borrow::Cow::Borrowed(entry.0.relative_path.as_str()), entry);
             if let Some(&proj) = orig_to_proj_left.get(entry.0.relative_path.as_str()) {
-                evidence.entry(proj).or_insert(entry);
+                evidence.entry(std::borrow::Cow::Borrowed(proj)).or_insert(entry);
             }
             if let Some(&proj) = orig_to_proj_right.get(entry.1.relative_path.as_str()) {
-                evidence.entry(proj).or_insert(entry);
+                evidence.entry(std::borrow::Cow::Borrowed(proj)).or_insert(entry);
+            }
+            // Project baseline entries through planned folder/file renames even when one
+            // side deleted the child file, so deletion detection and conflict checks still
+            // find the baseline record under the new casing.
+            if !left_renames.is_empty() {
+                let proj =
+                    crate::scanner::apply_renames_to_path(&entry.0.relative_path, left_renames);
+                if proj != entry.0.relative_path {
+                    evidence.entry(std::borrow::Cow::Owned(proj)).or_insert(entry);
+                }
+            }
+            if !right_renames.is_empty() {
+                let proj =
+                    crate::scanner::apply_renames_to_path(&entry.1.relative_path, right_renames);
+                if proj != entry.1.relative_path {
+                    evidence.entry(std::borrow::Cow::Owned(proj)).or_insert(entry);
+                }
             }
         }
     }
 
-    for (path, l, r, _) in ThreeWayMerge::new(left, right, &[]) {
+    for (path, l, r) in TwoWayMerge::new(left, right) {
         if ctx.options.cancelled() {
             break;
         }
         match mode {
-            SyncMode::Echo => {
-                // Echo mirrors left → right; snapshot is not used for planning.
-                plan_echo(&mut actions, path, l, r, &ctx);
-            }
-            SyncMode::Contribute => {
-                plan_contribute(&mut actions, path, l, r, &ctx);
-            }
+            SyncMode::Echo => plan_one_way(&mut actions, path, l, r, true, &ctx),
+            SyncMode::Contribute => plan_one_way(&mut actions, path, l, r, false, &ctx),
             SyncMode::Synchronize => {
                 plan_synchronize(
                     &mut actions,
@@ -195,7 +221,8 @@ pub fn build_sync_plan(
         sort_actions(&mut actions);
     }
 
-    let hash_warnings = ctx.hash_warnings.borrow().clone();
+    let hash_warnings = ctx.hash_warnings.into_inner();
+    let has_hash_warnings = !hash_warnings.is_empty();
     SyncPlan {
         pair_id: pair_id.to_string(),
         actions,
@@ -203,18 +230,19 @@ pub fn build_sync_plan(
         scanned_right: right.len() as u32,
         scan_skipped_left: scan.skipped_left,
         scan_skipped_right: scan.skipped_right,
-        scan_warnings: scan.warnings.into_iter().chain(hash_warnings.iter().cloned()).collect(),
-        requires_attention: scan.requires_attention || !hash_warnings.is_empty(),
+        scan_warnings: scan.warnings.into_iter().chain(hash_warnings).collect(),
+        requires_attention: scan.requires_attention || has_hash_warnings,
         preview_file_errors: Default::default(),
     }
 }
 
-fn plan_echo(
+fn plan_one_way<'a>(
     actions: &mut Vec<SyncAction>,
     path: &str,
-    left: Option<&FileEntry>,
-    right: Option<&FileEntry>,
-    ctx: &DiffContext<'_>,
+    left: Option<&'a FileEntry>,
+    right: Option<&'a FileEntry>,
+    delete_extra: bool,
+    ctx: &DiffContext<'a>,
 ) {
     match (left, right) {
         (Some(l), None) if l.is_dir => {
@@ -229,55 +257,34 @@ fn plan_echo(
             actions.push(SyncAction::CopyLeftToRight { path: path.to_string() });
         }
         (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.to_string() });
-        }
-        (None, Some(_)) => {
-            actions.push(SyncAction::DeleteRight { path: path.to_string() });
-        }
-        _ => {}
-    }
-}
-
-fn plan_contribute(
-    actions: &mut Vec<SyncAction>,
-    path: &str,
-    left: Option<&FileEntry>,
-    right: Option<&FileEntry>,
-    ctx: &DiffContext<'_>,
-) {
-    match (left, right) {
-        (Some(l), None) if l.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.to_string() });
-        }
-        (Some(l), None) if !l.is_dir => {
-            actions.push(SyncAction::CopyLeftToRight { path: path.to_string() });
-        }
-        (Some(l), Some(r))
-            if entries_differ(l, EntrySide::Left, r, EntrySide::Right, ctx) && !l.is_dir =>
-        {
-            actions.push(SyncAction::CopyLeftToRight { path: path.to_string() });
-        }
-        (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.to_string() });
-        }
-        (None, Some(_)) => {
             actions.push(SyncAction::Skip {
                 path: path.to_string(),
-                reason: "contribute mode does not delete".into(),
+                reason: "folder on left conflicts with file on right; rename or remove one side"
+                    .into(),
             });
+        }
+        (None, Some(_)) => {
+            if delete_extra {
+                actions.push(SyncAction::DeleteRight { path: path.to_string() });
+            } else {
+                actions.push(SyncAction::Skip {
+                    path: path.to_string(),
+                    reason: "contribute mode does not delete".into(),
+                });
+            }
         }
         _ => {}
     }
 }
 
-fn plan_synchronize(
+fn plan_synchronize<'a>(
     actions: &mut Vec<SyncAction>,
     path: &str,
-    left: Option<&FileEntry>,
-    right: Option<&FileEntry>,
+    left: Option<&'a FileEntry>,
+    right: Option<&'a FileEntry>,
     baseline: Option<&(FileEntry, FileEntry)>,
     conflict_policy: ConflictPolicy,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) {
     match (left, right) {
         (Some(l), None) if l.is_dir => {
@@ -294,13 +301,36 @@ fn plan_synchronize(
         }
         (Some(l), Some(r)) if l.is_dir && r.is_dir => {}
         (Some(l), Some(r)) if !l.is_dir && !r.is_dir => {
+            // Fast path: when a verified baseline already proves both sides matched and
+            // neither side's size or nanosecond mtime changed since that baseline, skip
+            // re-reading 100% of both trees unless explicit content hashing is requested
+            // or either file's mtime falls within a 2-second racy-clean window of now
+            // (guarding rapid same-size edits on coarse-timestamp volumes like FAT32/exFAT).
+            if !ctx.options.content_hash_compare {
+                if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
+                    let l_meta_same = l.size == old_l.size
+                        && l.modified_secs == old_l.modified_secs
+                        && l.modified_nanos == old_l.modified_nanos;
+                    let r_meta_same = r.size == old_r.size
+                        && r.modified_secs == old_r.modified_secs
+                        && r.modified_nanos == old_r.modified_nanos;
+                    let racy_clean = ctx.now_secs.is_some_and(|now| {
+                        now.saturating_sub(l.modified_secs).unsigned_abs() <= 2
+                            || now.saturating_sub(r.modified_secs).unsigned_abs() <= 2
+                    });
+                    if l_meta_same && r_meta_same && !racy_clean {
+                        return;
+                    }
+                }
+            }
             let (left_hash, right_hash) =
                 match (hash_entry(l, EntrySide::Left, ctx), hash_entry(r, EntrySide::Right, ctx)) {
                     (Some(Ok(left_hash)), Some(Ok(right_hash))) => (left_hash, right_hash),
                     _ => {
-                        ctx.hash_warnings
-                            .borrow_mut()
-                            .push(format!("{path}: live content comparison unavailable"));
+                        push_hash_warning(
+                            &mut ctx.hash_warnings.borrow_mut(),
+                            format!("{path}: live content comparison unavailable"),
+                        );
                         actions.push(SyncAction::Skip {
                             path: path.into(),
                             reason: "content comparison unavailable".into(),
@@ -329,10 +359,18 @@ fn plan_synchronize(
             }
         }
         (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.into() })
+            actions.push(SyncAction::Skip {
+                path: path.into(),
+                reason: "folder on left conflicts with file on right; rename or remove one side"
+                    .into(),
+            });
         }
         (Some(l), Some(r)) if !l.is_dir && r.is_dir => {
-            actions.push(SyncAction::CreateDirLeft { path: path.into() })
+            actions.push(SyncAction::Skip {
+                path: path.into(),
+                reason: "file on left conflicts with folder on right; rename or remove one side"
+                    .into(),
+            });
         }
         _ => {}
     }
@@ -352,11 +390,11 @@ fn trusted_pair(left: &FileEntry, right: &FileEntry) -> bool {
 
 // Historical metadata is side-specific; content is checked even when optional
 // content comparison is disabled. An absent or failed hash is never evidence.
-fn matches_baseline(
-    current: &FileEntry,
+fn matches_baseline<'a>(
+    current: &'a FileEntry,
     side: EntrySide,
     old: &FileEntry,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) -> bool {
     current.is_dir == old.is_dir
         && current.size == old.size
@@ -368,14 +406,14 @@ fn matches_baseline(
         }
 }
 
-fn plan_one_sided_file(
+fn plan_one_sided_file<'a>(
     actions: &mut Vec<SyncAction>,
     path: &str,
-    present: &FileEntry,
+    present: &'a FileEntry,
     present_is_left: bool,
     baseline: Option<&(FileEntry, FileEntry)>,
     conflict_policy: ConflictPolicy,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) {
     if let Some((old_l, old_r)) = baseline.filter(|(a, b)| trusted_pair(a, b)) {
         let (old_present, old_missing, side) = if present_is_left {
@@ -537,22 +575,24 @@ fn ensure_parent_dirs(
         }
         match action {
             SyncAction::CopyLeftToRight { path } | SyncAction::CreateDirRight { path } => {
-                for parent in parent_paths(path) {
-                    if !contains_entry(right, &parent)
-                        && contains_directory(left, &parent)
-                        && planned_right.insert(parent.clone())
+                for (slash, _) in path.match_indices('/') {
+                    let parent = &path[..slash];
+                    if !contains_entry(right, parent)
+                        && contains_directory(left, parent)
+                        && planned_right.insert(parent.to_string())
                     {
-                        additions.push(SyncAction::CreateDirRight { path: parent });
+                        additions.push(SyncAction::CreateDirRight { path: parent.to_string() });
                     }
                 }
             }
             SyncAction::CopyRightToLeft { path } | SyncAction::CreateDirLeft { path } => {
-                for parent in parent_paths(path) {
-                    if !contains_entry(left, &parent)
-                        && contains_directory(right, &parent)
-                        && planned_left.insert(parent.clone())
+                for (slash, _) in path.match_indices('/') {
+                    let parent = &path[..slash];
+                    if !contains_entry(left, parent)
+                        && contains_directory(right, parent)
+                        && planned_left.insert(parent.to_string())
                     {
-                        additions.push(SyncAction::CreateDirLeft { path: parent });
+                        additions.push(SyncAction::CreateDirLeft { path: parent.to_string() });
                     }
                 }
             }
@@ -582,19 +622,6 @@ fn contains_directory(entries: &[FileEntry], path: &str) -> bool {
         .is_some_and(|index| entries[index].is_dir)
 }
 
-fn parent_paths(path: &str) -> Vec<String> {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 1 {
-        return vec![];
-    }
-    parts.pop();
-    let mut parents = Vec::new();
-    for i in 1..=parts.len() {
-        parents.push(parts[..i].join("/"));
-    }
-    parents
-}
-
 /// Orders plan actions deterministically, placing case-only renames shallowest-first ahead of all other operations.
 pub fn sort_actions(actions: &mut [SyncAction]) {
     fn is_rename(action: &SyncAction) -> bool {
@@ -618,58 +645,58 @@ pub fn sort_actions(actions: &mut [SyncAction]) {
     });
 }
 
-struct ThreeWayMerge<'a> {
+struct TwoWayMerge<'a> {
     left: &'a [FileEntry],
     right: &'a [FileEntry],
-    snapshot: &'a [FileEntry],
     left_index: usize,
     right_index: usize,
-    snapshot_index: usize,
 }
 
-impl<'a> ThreeWayMerge<'a> {
-    fn new(left: &'a [FileEntry], right: &'a [FileEntry], snapshot: &'a [FileEntry]) -> Self {
-        Self { left, right, snapshot, left_index: 0, right_index: 0, snapshot_index: 0 }
+impl<'a> TwoWayMerge<'a> {
+    fn new(left: &'a [FileEntry], right: &'a [FileEntry]) -> Self {
+        Self { left, right, left_index: 0, right_index: 0 }
     }
 }
 
-impl<'a> Iterator for ThreeWayMerge<'a> {
-    type Item = (&'a str, Option<&'a FileEntry>, Option<&'a FileEntry>, Option<&'a FileEntry>);
+impl<'a> Iterator for TwoWayMerge<'a> {
+    type Item = (&'a str, Option<&'a FileEntry>, Option<&'a FileEntry>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let path = [
-            self.left.get(self.left_index),
-            self.right.get(self.right_index),
-            self.snapshot.get(self.snapshot_index),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|entry| entry.relative_path.as_str())
-        .min()?;
-
-        let left = self.left.get(self.left_index).filter(|entry| entry.relative_path == path);
-        let right = self.right.get(self.right_index).filter(|entry| entry.relative_path == path);
-        let snapshot =
-            self.snapshot.get(self.snapshot_index).filter(|entry| entry.relative_path == path);
-        if left.is_some() {
-            self.left_index += 1;
+        match (self.left.get(self.left_index), self.right.get(self.right_index)) {
+            (Some(l), Some(r)) => match l.relative_path.cmp(&r.relative_path) {
+                std::cmp::Ordering::Less => {
+                    self.left_index += 1;
+                    Some((l.relative_path.as_str(), Some(l), None))
+                }
+                std::cmp::Ordering::Greater => {
+                    self.right_index += 1;
+                    Some((r.relative_path.as_str(), None, Some(r)))
+                }
+                std::cmp::Ordering::Equal => {
+                    self.left_index += 1;
+                    self.right_index += 1;
+                    Some((l.relative_path.as_str(), Some(l), Some(r)))
+                }
+            },
+            (Some(l), None) => {
+                self.left_index += 1;
+                Some((l.relative_path.as_str(), Some(l), None))
+            }
+            (None, Some(r)) => {
+                self.right_index += 1;
+                Some((r.relative_path.as_str(), None, Some(r)))
+            }
+            (None, None) => None,
         }
-        if right.is_some() {
-            self.right_index += 1;
-        }
-        if snapshot.is_some() {
-            self.snapshot_index += 1;
-        }
-        Some((path, left, right, snapshot))
     }
 }
 
-fn entries_differ(
-    a: &FileEntry,
+fn entries_differ<'a>(
+    a: &'a FileEntry,
     a_side: EntrySide,
-    b: &FileEntry,
+    b: &'a FileEntry,
     b_side: EntrySide,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) -> bool {
     if a.is_dir != b.is_dir {
         return true;
@@ -692,22 +719,15 @@ fn entries_differ(
     content_differs_if_enabled(a, a_side, b, b_side, ctx)
 }
 
-fn content_differs_if_enabled(
-    a: &FileEntry,
+fn content_differs_if_enabled<'a>(
+    a: &'a FileEntry,
     a_side: EntrySide,
-    b: &FileEntry,
+    b: &'a FileEntry,
     b_side: EntrySide,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) -> bool {
     let opts = ctx.options;
     if !opts.content_hash_compare || a.size >= opts.content_hash_max_bytes {
-        return false;
-    }
-    // Metadata-only snapshots have no physical path or content hash. Metadata is
-    // the documented comparison semantics; never infer a snapshot path.
-    if (a_side == EntrySide::Snapshot && a.hash.is_none())
-        || (b_side == EntrySide::Snapshot && b.hash.is_none())
-    {
         return false;
     }
     let left_hash = hash_entry(a, a_side, ctx);
@@ -719,10 +739,10 @@ fn content_differs_if_enabled(
     }
 }
 
-fn hash_entry(
-    entry: &FileEntry,
+fn hash_entry<'a>(
+    entry: &'a FileEntry,
     side: EntrySide,
-    ctx: &DiffContext<'_>,
+    ctx: &DiffContext<'a>,
 ) -> Option<Result<String, String>> {
     if let Some(hash) = &entry.hash {
         return Some(Ok(hash.clone()));
@@ -730,11 +750,10 @@ fn hash_entry(
     let root = match side {
         EntrySide::Left => ctx.options.left_root.as_ref(),
         EntrySide::Right => ctx.options.right_root.as_ref(),
-        EntrySide::Snapshot => return None,
     }?;
     let key = HashKey {
         side,
-        relative_path: entry.relative_path.clone(),
+        relative_path: entry.relative_path.as_str(),
         size: entry.size,
         modified_secs: entry.modified_secs,
         modified_nanos: entry.modified_nanos,
@@ -755,7 +774,6 @@ fn hash_entry(
     let disk_rel = match side {
         EntrySide::Left => ctx.options.left_disk_paths.and_then(|m| m.get(&entry.relative_path)),
         EntrySide::Right => ctx.options.right_disk_paths.and_then(|m| m.get(&entry.relative_path)),
-        EntrySide::Snapshot => None,
     }
     .map(String::as_str)
     .unwrap_or(&entry.relative_path);
@@ -763,15 +781,25 @@ fn hash_entry(
     let result = hashing::hash_file_with_progress(&path, |_, _| !ctx.options.cancelled())
         .map_err(|error| format!("{}: content hash failed: {error}", entry.relative_path));
     if let Err(error) = &result {
-        ctx.hash_warnings.borrow_mut().push(error.clone());
+        push_hash_warning(&mut ctx.hash_warnings.borrow_mut(), error.clone());
     }
     ctx.hashes.borrow_mut().insert(key, result.clone());
     Some(result)
 }
 
+const MAX_HASH_WARNINGS: usize = 50;
+
+fn push_hash_warning(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < MAX_HASH_WARNINGS {
+        warnings.push(message);
+    } else if warnings.len() == MAX_HASH_WARNINGS {
+        warnings
+            .push(format!("Additional hash warnings omitted after {MAX_HASH_WARNINGS} entries"));
+    }
+}
+
 fn join_relative(base: &std::path::Path, relative: &str) -> PathBuf {
-    let rel = relative.replace('/', std::path::MAIN_SEPARATOR_STR);
-    base.join(rel)
+    crate::engine::join_relative(base, relative)
 }
 
 pub fn resolve_conflict_action(
