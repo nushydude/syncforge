@@ -51,12 +51,33 @@ impl DerefMut for SnifferDbGuard<'_> {
 fn configure_sniffer_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA journal_size_limit=67108864;
          PRAGMA synchronous=NORMAL;
          PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=ON;
          PRAGMA cache_size=-2000;
          PRAGMA busy_timeout=5000;",
     )
+}
+
+fn reclaim_sniffer_pages(conn: &Connection, max_pages: usize) {
+    if !conn.is_autocommit() {
+        return;
+    }
+    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
+    if freelist > 0 && max_pages > 0 {
+        if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
+            if let Ok(mut rows) = stmt.query([]) {
+                for _ in 0..max_pages {
+                    match rows.next() {
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
 }
 
 impl SnifferDb {
@@ -547,6 +568,15 @@ impl SnifferService {
             "DELETE FROM pending_directories WHERE scan_id NOT IN (SELECT id FROM scans)",
             [],
         )?;
+        let auto_vacuum: i64 =
+            conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
+        if auto_vacuum != 2 {
+            let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(u64::MAX);
+            if db_bytes <= 256 * 1024 * 1024 {
+                let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+            }
+        }
+        reclaim_sniffer_pages(&conn, 16_384);
         let has_scans: bool =
             conn.query_row("SELECT EXISTS(SELECT 1 FROM scans)", [], |row| row.get(0))?;
         let db = SnifferDb::new(db_path.clone(), Some(conn));
@@ -843,20 +873,12 @@ impl SnifferService {
                     count -= 1;
                 }
             }
-            if !removed.is_empty() {
-                let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                if let Ok(mut stmt) = db.prepare("PRAGMA incremental_vacuum") {
-                    if let Ok(mut rows) = stmt.query([]) {
-                        for _ in 0..4096 {
-                            match rows.next() {
-                                Ok(Some(_)) => {}
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                let _ = db.execute_batch("PRAGMA shrink_memory;");
+            let freelist: i64 =
+                db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
+            if !removed.is_empty() || freelist > 0 {
+                reclaim_sniffer_pages(&db, 16_384);
             }
+            self.has_scans.store(count > 0, Ordering::Release);
             removed
         };
         let mut jobs = self.jobs.lock().map_err(|e| sql_error("retention", e))?;

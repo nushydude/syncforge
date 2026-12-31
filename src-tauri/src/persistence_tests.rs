@@ -1255,3 +1255,232 @@ fn release_idle_memory_drains_reader_pool_and_reopens_cleanly() {
     assert_eq!(manager.list_pairs().expect("reopened list_pairs").len(), 0);
     assert_eq!(manager.readers.lock().expect("readers lock").len(), 1);
 }
+
+#[test]
+fn database_manager_save_run_prunes_beyond_retention_cap() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let manager = DatabaseManager::open(&dir.path().join("syncforge.db")).expect("open manager");
+    let pair = FolderPair {
+        id: new_pair_id(),
+        name: "Echo Retention".into(),
+        left_path: "/a".into(),
+        right_path: "/b".into(),
+        mode: SyncMode::Echo,
+        filters: Filters::default(),
+        conflict_policy: ConflictPolicy::Left,
+        enabled: true,
+        continue_on_error: true,
+        watch_enabled: false,
+        schedule_enabled: false,
+        schedule_cron: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    manager.save_pair(&pair).expect("save pair");
+
+    for i in 0..(RUN_RETAIN_PER_PAIR + 15) {
+        let report = RunReport {
+            run_id: format!("echo-run-{i:04}"),
+            pair_id: pair.id.clone(),
+            started_at: 1000 + i,
+            finished_at: Some(1001 + i),
+            status: RunStatus::Completed,
+            files_copied: 1,
+            files_deleted: 0,
+            bytes_transferred: 10,
+            errors: vec![],
+        };
+        DatabaseHandle::save_run(&manager, &report).expect("save run via manager");
+    }
+
+    let count: i64 = manager
+        .read(|db| {
+            db.conn
+                .query_row("SELECT COUNT(*) FROM runs WHERE pair_id = ?1", params![pair.id], |r| {
+                    r.get(0)
+                })
+                .map_err(Into::into)
+        })
+        .expect("count runs");
+    assert_eq!(count, RUN_RETAIN_PER_PAIR);
+}
+
+#[test]
+fn prune_excess_run_items_preserves_running_and_newest_run_and_summaries() {
+    let (_dir, db) = temp_db();
+    let pair = FolderPair {
+        id: new_pair_id(),
+        name: "Items Cap".into(),
+        left_path: "/a".into(),
+        right_path: "/b".into(),
+        mode: SyncMode::Echo,
+        filters: Filters::default(),
+        conflict_policy: ConflictPolicy::Left,
+        enabled: true,
+        continue_on_error: true,
+        watch_enabled: false,
+        schedule_enabled: false,
+        schedule_cron: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    db.save_pair(&pair).expect("save pair");
+
+    for (run_id, started_at, status) in [
+        ("oldest", 10, RunStatus::Completed),
+        ("middle", 20, RunStatus::Completed),
+        ("newest", 30, RunStatus::Completed),
+        ("active", 40, RunStatus::Running),
+    ] {
+        db.save_run(&RunReport {
+            run_id: run_id.into(),
+            pair_id: pair.id.clone(),
+            started_at,
+            finished_at: (status != RunStatus::Running).then_some(started_at + 1),
+            status,
+            files_copied: 3,
+            files_deleted: 0,
+            bytes_transferred: 30,
+            errors: vec![],
+        })
+        .expect("save run");
+        let items: Vec<RunItem> = (0..3)
+            .map(|n| RunItem {
+                id: format!("{run_id}-item-{n}"),
+                run_id: run_id.into(),
+                path: format!("f{n}.txt"),
+                action: "copyLeftToRight".into(),
+                status: "completed".into(),
+                message: None,
+                bytes: Some(10),
+            })
+            .collect();
+        db.insert_run_items(&items).expect("insert items");
+    }
+
+    assert!(Database::prune_excess_run_items_in_tx(&db.conn, 6).expect("prune"));
+    // Oldest + middle items pruned, newest + active preserved, and all 4 summary rows retained.
+    assert_eq!(db.list_run_items("oldest").unwrap().len(), 0);
+    assert_eq!(db.list_run_items("middle").unwrap().len(), 0);
+    assert_eq!(db.list_run_items("newest").unwrap().len(), 3);
+    assert_eq!(db.list_run_items("active").unwrap().len(), 3);
+    assert!(db.get_run("oldest").unwrap().is_some());
+    assert!(db.get_run("middle").unwrap().is_some());
+}
+
+#[test]
+fn duplicate_rescan_prunes_superseded_revisions() {
+    let (_dir, db) = temp_db();
+    let fixtures = tempfile::TempDir::new().unwrap();
+    std::fs::write(fixtures.path().join("a"), b"same").unwrap();
+    std::fs::write(fixtures.path().join("b"), b"same").unwrap();
+    let mut res1 = duplicates::find_duplicates(fixtures.path(), DuplicateMatchMode::Hash).unwrap();
+    res1.revision = Some("rev-1".into());
+    let mut res2 = res1.clone();
+    res2.revision = Some("rev-2".into());
+
+    let mut job = DuplicateScanJob {
+        attempt: 1,
+        sequence: 0,
+        id: "superseded".into(),
+        root: res1.root.clone(),
+        mode: res1.mode,
+        status: DuplicateScanStatus::Running,
+        phase: None,
+        files_found: 2,
+        total_files: None,
+        hashed_files: 2,
+        hash_total: None,
+        bytes_processed: 0,
+        bytes_total: None,
+        current_path: None,
+        cancel_requested: false,
+        result: None,
+        error: None,
+        started_at: 1,
+        updated_at: 1,
+    };
+    db.save_duplicate_scan(&job).unwrap();
+    job.status = DuplicateScanStatus::Completed;
+    job.result = Some(res1);
+    db.save_duplicate_scan(&job).unwrap();
+
+    // Resume into attempt 2 with rev-2.
+    job.attempt = 2;
+    job.status = DuplicateScanStatus::Running;
+    job.result = None;
+    db.save_duplicate_scan(&job).unwrap();
+    job.status = DuplicateScanStatus::Completed;
+    job.result = Some(res2);
+    db.save_duplicate_scan(&job).unwrap();
+
+    let rev1_members: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM duplicate_member_index WHERE job_id='superseded' AND revision='rev-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rev2_members: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM duplicate_member_index WHERE job_id='superseded' AND revision='rev-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev1_members, 0);
+    assert_eq!(rev2_members, 2);
+}
+
+#[test]
+fn migration_v2_purges_legacy_snapshots_and_upgrades_auto_vacuum() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy.db");
+    {
+        // Simulate a v1 database created in auto_vacuum=NONE with legacy snapshots.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum = NONE;").unwrap();
+        drop(conn);
+        let db = Database::open(&db_path).unwrap();
+        let pair = FolderPair {
+            id: "p1".into(),
+            name: "Legacy".into(),
+            left_path: "/a".into(),
+            right_path: "/b".into(),
+            mode: SyncMode::Echo,
+            filters: Filters::default(),
+            conflict_policy: ConflictPolicy::Left,
+            enabled: true,
+            continue_on_error: true,
+            watch_enabled: false,
+            schedule_enabled: false,
+            schedule_cron: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.save_pair(&pair).unwrap();
+        db.save_snapshot(&Snapshot {
+            id: "snap-1".into(),
+            pair_id: "p1".into(),
+            captured_at: 1,
+            entries: vec![],
+        })
+        .unwrap();
+        // Force back to v1 and NONE to exercise upgrade path.
+        db.conn
+            .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM; PRAGMA user_version = 1;")
+            .unwrap();
+    }
+
+    let upgraded = Database::open(&db_path).unwrap();
+    let snap_count: i64 =
+        upgraded.conn.query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0)).unwrap();
+    let auto_vacuum: i64 = upgraded.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+    let user_version: i64 =
+        upgraded.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(snap_count, 0);
+    assert_eq!(auto_vacuum, 2);
+    assert_eq!(user_version, 2);
+}

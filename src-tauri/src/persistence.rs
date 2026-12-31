@@ -52,12 +52,22 @@ pub type Result<T> = std::result::Result<T, PersistenceError>;
 const SNAPSHOT_RETAIN_COUNT: usize = 3;
 /// Maximum terminal run reports retained per folder pair.
 const RUN_RETAIN_PER_PAIR: i64 = 200;
+/// Soft global cap on retained `run_items` rows across historical runs.
+/// Running runs and the newest terminal run per pair are always preserved.
+const RUN_ITEMS_RETAIN_MAX: i64 = 500_000;
 /// Maximum terminal duplicate scans retained in the primary database.
-const DUPLICATE_SCAN_RETAIN_COUNT: i64 = 10;
+const DUPLICATE_SCAN_RETAIN_COUNT: i64 = 3;
 /// Maximum persistent read-only SQLite connections pooled by `DatabaseManager`.
 const MAX_READ_POOL: usize = 2;
 /// Schema version stored in `PRAGMA user_version` to skip redundant startup DDL.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Largest database file size (256 MiB) eligible for automatic one-time `VACUUM`
+/// when upgrading `auto_vacuum` from `NONE` to `INCREMENTAL` on startup.
+const AUTO_VACUUM_MIGRATION_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default page budget per incremental reclamation pass (8,192 × 4 KiB = 32 MiB).
+const RECLAIM_PAGE_BUDGET: usize = 8_192;
+/// Larger page budget used during startup migration and idle reclamation (64 MiB).
+const IDLE_RECLAIM_PAGE_BUDGET: usize = 16_384;
 
 /// Default cap for history list queries (newest runs first).
 const HISTORY_RUNS_LIMIT: i64 = 100;
@@ -117,7 +127,7 @@ impl Database {
         }
         let conn = Self::open_connection(path)?;
         let db = Self { conn };
-        db.migrate()?;
+        db.migrate(path)?;
         Ok(db)
     }
 
@@ -127,6 +137,7 @@ impl Database {
             "PRAGMA foreign_keys = ON;
              PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
+             PRAGMA journal_size_limit = 67108864;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
@@ -149,109 +160,213 @@ impl Database {
         Ok(conn)
     }
 
-    fn migrate(&self) -> Result<()> {
+    /// Reclaim free pages outside any open transaction, then truncate WAL.
+    fn reclaim_sqlite_pages(conn: &Connection, max_pages: usize) {
+        if !conn.is_autocommit() {
+            return;
+        }
+        let freelist: i64 =
+            conn.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
+        if freelist > 0 && max_pages > 0 {
+            if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    for _ in 0..max_pages {
+                        match rows.next() {
+                            Ok(Some(_)) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+    }
+
+    fn migrate(&self, path: &Path) -> Result<()> {
         let current_version: i64 =
             self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if current_version >= SCHEMA_VERSION {
             return Ok(());
         }
 
-        let initialized: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pairs'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false);
+        if current_version < 1 {
+            let initialized: bool = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pairs'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| count > 0)
+                .unwrap_or(false);
 
-        if !initialized {
+            if !initialized {
+                self.conn.execute_batch(
+                    r"
+                    CREATE TABLE IF NOT EXISTS pairs (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        left_path TEXT NOT NULL,
+                        right_path TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        filters_json TEXT NOT NULL,
+                        conflict_policy TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        continue_on_error INTEGER NOT NULL DEFAULT 1,
+                        watch_enabled INTEGER NOT NULL DEFAULT 0,
+                        schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                        schedule_cron TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS snapshots (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        pair_id TEXT NOT NULL,
+                        captured_at INTEGER NOT NULL,
+                        entries_json TEXT NOT NULL,
+                        FOREIGN KEY (pair_id) REFERENCES pairs(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS runs (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        pair_id TEXT NOT NULL,
+                        started_at INTEGER NOT NULL,
+                        finished_at INTEGER,
+                        status TEXT NOT NULL,
+                        summary_json TEXT NOT NULL,
+                        FOREIGN KEY (pair_id) REFERENCES pairs(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS run_items (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        run_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        message TEXT,
+                        bytes INTEGER,
+                        FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_snapshots_pair_id ON snapshots(pair_id);
+                    CREATE INDEX IF NOT EXISTS idx_snapshots_pair_captured
+                        ON snapshots(pair_id, captured_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_runs_pair_id ON runs(pair_id);
+                    CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_runs_pair_started
+                        ON runs(pair_id, started_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_run_items_run_id ON run_items(run_id);
+                    CREATE INDEX IF NOT EXISTS idx_run_items_run_path
+                        ON run_items(run_id, path COLLATE NOCASE, id);
+                    ",
+                )?;
+            }
+
             self.conn.execute_batch(
-                r"
-                CREATE TABLE IF NOT EXISTS pairs (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    name TEXT NOT NULL,
-                    left_path TEXT NOT NULL,
-                    right_path TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    filters_json TEXT NOT NULL,
-                    conflict_policy TEXT NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    continue_on_error INTEGER NOT NULL DEFAULT 1,
-                    watch_enabled INTEGER NOT NULL DEFAULT 0,
-                    schedule_enabled INTEGER NOT NULL DEFAULT 0,
-                    schedule_cron TEXT,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS snapshots (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    pair_id TEXT NOT NULL,
-                    captured_at INTEGER NOT NULL,
-                    entries_json TEXT NOT NULL,
-                    FOREIGN KEY (pair_id) REFERENCES pairs(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS runs (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    pair_id TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    finished_at INTEGER,
-                    status TEXT NOT NULL,
-                    summary_json TEXT NOT NULL,
-                    FOREIGN KEY (pair_id) REFERENCES pairs(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS run_items (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    run_id TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    message TEXT,
-                    bytes INTEGER,
-                    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_snapshots_pair_id ON snapshots(pair_id);
-                CREATE INDEX IF NOT EXISTS idx_snapshots_pair_captured
-                    ON snapshots(pair_id, captured_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_runs_pair_id ON runs(pair_id);
-                CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_runs_pair_started
-                    ON runs(pair_id, started_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_run_items_run_id ON run_items(run_id);
-                CREATE INDEX IF NOT EXISTS idx_run_items_run_path
-                    ON run_items(run_id, path COLLATE NOCASE, id);
-                ",
+                "CREATE INDEX IF NOT EXISTS idx_snapshots_pair_captured
+                     ON snapshots(pair_id, captured_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_runs_pair_started
+                     ON runs(pair_id, started_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_run_items_run_path
+                     ON run_items(run_id, path COLLATE NOCASE, id);
+                 CREATE INDEX IF NOT EXISTS idx_run_items_run_action_path
+                     ON run_items(run_id, action, path COLLATE NOCASE, id);",
             )?;
+
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_baselines (
+                pair_id TEXT PRIMARY KEY NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,
+                generation TEXT NOT NULL, root_keys_json TEXT, revision TEXT, entries_json TEXT
+            );",
+            )?;
+            self.migrate_watch_enabled()?;
+            self.migrate_schedule_fields()?;
+            self.migrate_continue_on_error()?;
+            self.migrate_duplicate_scans()?;
         }
 
-        self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_snapshots_pair_captured
-                 ON snapshots(pair_id, captured_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_runs_pair_started
-                 ON runs(pair_id, started_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_run_items_run_path
-                 ON run_items(run_id, path COLLATE NOCASE, id);
-             CREATE INDEX IF NOT EXISTS idx_run_items_run_action_path
-                 ON run_items(run_id, action, path COLLATE NOCASE, id);",
-        )?;
+        if current_version < 2 {
+            self.migrate_v2_storage_hygiene(path)?;
+        }
 
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_baselines (
-            pair_id TEXT PRIMARY KEY NOT NULL REFERENCES pairs(id) ON DELETE CASCADE,
-            generation TEXT NOT NULL, root_keys_json TEXT, revision TEXT, entries_json TEXT
-        );",
-        )?;
-        self.migrate_watch_enabled()?;
-        self.migrate_schedule_fields()?;
-        self.migrate_continue_on_error()?;
-        self.migrate_duplicate_scans()?;
+        Ok(())
+    }
 
+    fn migrate_v2_storage_hygiene(&self, path: &Path) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // Purge obsolete legacy sync snapshots (superseded by sync_baselines).
+        tx.execute("DELETE FROM snapshots", [])?;
+        // Remove orphaned duplicate index rows and superseded revisions.
+        tx.execute(
+            "DELETE FROM duplicate_member_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM duplicate_group_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM duplicate_result_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
+            [],
+        )?;
+        let active_revisions: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, summary_json FROM duplicate_scans WHERE summary_json IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, summary_json) = row?;
+                if let Ok(summary) =
+                    serde_json::from_str::<duplicates::DuplicateResultSummary>(&summary_json)
+                {
+                    list.push((id, summary.revision));
+                }
+            }
+            list
+        };
+        for (job_id, revision) in &active_revisions {
+            tx.execute(
+                "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
+                params![job_id, revision],
+            )?;
+            tx.execute(
+                "DELETE FROM duplicate_group_index WHERE job_id = ?1 AND revision <> ?2",
+                params![job_id, revision],
+            )?;
+            tx.execute(
+                "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
+                params![job_id, revision],
+            )?;
+        }
+        // Clear duplicate raw JSON blobs once the normalized index summary exists.
+        tx.execute(
+            "UPDATE duplicate_scans SET result_json = NULL WHERE summary_json IS NOT NULL AND result_json IS NOT NULL",
+            [],
+        )?;
+        Self::prune_duplicate_scans(&tx)?;
+        Self::prune_excess_run_items_in_tx(&tx, RUN_ITEMS_RETAIN_MAX)?;
+        tx.commit()?;
+
+        self.conn.execute_batch("PRAGMA user_version = 2;")?;
+
+        // Convert small/medium pre-0.16.2 databases from auto_vacuum=NONE to INCREMENTAL.
+        // Larger databases skip blocking startup VACUUM and reclaim via WAL truncation + explicit compaction.
+        let auto_vacuum: i64 =
+            self.conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
+        if auto_vacuum != 2 {
+            let db_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+            if db_bytes <= AUTO_VACUUM_MIGRATION_MAX_BYTES {
+                let _ = self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+            }
+        }
+        Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET);
         Ok(())
     }
 
@@ -568,38 +683,39 @@ impl Database {
         };
         tx.commit()?;
         if pruned_dups {
-            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
         }
         Ok(sequence as u64)
     }
 
     fn prune_duplicate_scans(tx: &rusqlite::Transaction<'_>) -> Result<bool> {
-        let deleted = tx.execute(
-            "DELETE FROM duplicate_scans
-             WHERE status <> 'running'
-               AND id IN (
-                   SELECT id FROM duplicate_scans
-                   WHERE status <> 'running'
-                   ORDER BY sequence DESC
-                   LIMIT -1 OFFSET ?1
-               )",
-            params![DUPLICATE_SCAN_RETAIN_COUNT],
-        )?;
-        if deleted > 0 {
-            tx.execute(
-                "DELETE FROM duplicate_member_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-                [],
+        let doomed: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM duplicate_scans
+                 WHERE status <> 'running'
+                 ORDER BY sequence DESC
+                 LIMIT -1 OFFSET ?1",
             )?;
-            tx.execute(
-                "DELETE FROM duplicate_group_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM duplicate_result_index WHERE job_id NOT IN (SELECT id FROM duplicate_scans)",
-                [],
-            )?;
+            let rows = stmt.query_map(params![DUPLICATE_SCAN_RETAIN_COUNT], |row| row.get(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if doomed.is_empty() {
+            return Ok(false);
         }
-        Ok(deleted > 0)
+        let mut del_members =
+            tx.prepare_cached("DELETE FROM duplicate_member_index WHERE job_id = ?1")?;
+        let mut del_groups =
+            tx.prepare_cached("DELETE FROM duplicate_group_index WHERE job_id = ?1")?;
+        let mut del_results =
+            tx.prepare_cached("DELETE FROM duplicate_result_index WHERE job_id = ?1")?;
+        let mut del_scan = tx.prepare_cached("DELETE FROM duplicate_scans WHERE id = ?1")?;
+        for id in &doomed {
+            del_members.execute(params![id])?;
+            del_groups.execute(params![id])?;
+            del_results.execute(params![id])?;
+            del_scan.execute(params![id])?;
+        }
+        Ok(true)
     }
 
     /// Build an additive index exactly once, including for historical JSON rows.
@@ -664,9 +780,21 @@ impl Database {
                 params![job_id, revision],
             )?;
         }
+        tx.execute(
+            "DELETE FROM duplicate_member_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, revision],
+        )?;
+        tx.execute(
+            "DELETE FROM duplicate_group_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, revision],
+        )?;
+        tx.execute(
+            "DELETE FROM duplicate_result_index WHERE job_id = ?1 AND revision <> ?2",
+            params![job_id, revision],
+        )?;
         let summary = duplicates::DuplicateResultSummary::from_result(job_id, result);
         tx.execute(
-            "UPDATE duplicate_scans SET summary_json=?1 WHERE id=?2",
+            "UPDATE duplicate_scans SET summary_json=?1, result_json=NULL WHERE id=?2",
             params![serde_json::to_string(&summary)?, job_id],
         )?;
         Ok(revision)
@@ -867,8 +995,8 @@ impl Database {
         Ok(())
     }
 
-    fn save_run_json(&self, report: &RunReport, summary_json: &str) -> Result<()> {
-        self.conn.execute(
+    fn save_run_in_tx(conn: &Connection, report: &RunReport, summary_json: &str) -> Result<bool> {
+        conn.execute(
             "INSERT INTO runs (id, pair_id, started_at, finished_at, status, summary_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET finished_at = excluded.finished_at,
@@ -882,6 +1010,74 @@ impl Database {
                 summary_json
             ],
         )?;
+        if report.status != RunStatus::Running {
+            let deleted = conn.execute(
+                "DELETE FROM runs
+                 WHERE pair_id = ?1
+                   AND status <> 'running'
+                   AND id IN (
+                       SELECT id FROM runs
+                       WHERE pair_id = ?1 AND status <> 'running'
+                       ORDER BY started_at DESC
+                       LIMIT -1 OFFSET ?2
+                   )",
+                params![report.pair_id, RUN_RETAIN_PER_PAIR],
+            )?;
+            let trimmed_items = Self::prune_excess_run_items_in_tx(conn, RUN_ITEMS_RETAIN_MAX)?;
+            return Ok(deleted > 0 || trimmed_items);
+        }
+        Ok(false)
+    }
+
+    /// Prunes `run_items` from the oldest non-running runs when total rows exceed
+    /// `max_items`, always keeping `run_items` for running runs and each pair's newest
+    /// terminal run, and always keeping the `runs` summary rows intact.
+    fn prune_excess_run_items_in_tx(conn: &Connection, max_items: i64) -> Result<bool> {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM run_items", [], |r| r.get(0))?;
+        if total <= max_items {
+            return Ok(false);
+        }
+        // Protect every running run and the newest terminal run per pair.
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT r.id, COUNT(i.id) AS item_count
+                 FROM runs r
+                 JOIN run_items i ON i.run_id = r.id
+                 WHERE r.status <> 'running'
+                   AND r.id NOT IN (
+                       SELECT id FROM (
+                           SELECT id, ROW_NUMBER() OVER (PARTITION BY pair_id ORDER BY started_at DESC) AS rn
+                           FROM runs
+                           WHERE status <> 'running'
+                       ) WHERE rn = 1
+                   )
+                 GROUP BY r.id
+                 ORDER BY r.started_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut remaining = total;
+        let mut pruned = false;
+        let mut del_stmt = conn.prepare_cached("DELETE FROM run_items WHERE run_id = ?1")?;
+        for (run_id, count) in candidates {
+            if remaining <= max_items {
+                break;
+            }
+            let removed = del_stmt.execute(params![run_id])?;
+            if removed > 0 {
+                pruned = true;
+                remaining = remaining.saturating_sub(count);
+            }
+        }
+        Ok(pruned)
+    }
+
+    fn save_run_json(&self, report: &RunReport, summary_json: &str) -> Result<()> {
+        let pruned = Self::save_run_in_tx(&self.conn, report, summary_json)?;
+        if pruned && self.conn.is_autocommit() {
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+        }
         Ok(())
     }
 
@@ -961,25 +1157,66 @@ impl Database {
         self.get_pair(&pair.id)?.ok_or_else(|| PersistenceError::PairNotFound(pair.id.clone()))
     }
 
+    fn try_read_sync_baseline_raw(
+        &self,
+        pair: &FolderPair,
+        roots_json: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
+        if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
+            return Ok(None);
+        }
+        type BaselineRow = (String, Option<String>, Option<String>, Option<String>);
+        let row: Option<BaselineRow> = self
+            .conn
+            .query_row(
+                "SELECT generation, root_keys_json, revision, entries_json FROM sync_baselines WHERE pair_id = ?1",
+                params![pair.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((generation, Some(old_roots), revision, entries)) if old_roots == roots_json => {
+                Ok(Some((generation, revision, entries)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn load_sync_baseline(
         &self,
         pair: &FolderPair,
         root_keys: &[String; 2],
     ) -> Result<SyncBaselineView> {
+        let roots = serde_json::to_string(root_keys)?;
+        let (generation, revision, entries) = match self.load_sync_baseline_raw(pair, &roots)? {
+            Some(row) => row,
+            None => return Ok(SyncBaselineView { generation: None, baseline: None }),
+        };
+        Self::decode_sync_baseline(generation, revision, entries)
+    }
+
+    fn load_sync_baseline_raw(
+        &self,
+        pair: &FolderPair,
+        roots: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         if !self.get_pair(&pair.id)?.as_ref().is_some_and(|saved| same_sync_scope(saved, pair)) {
             tx.commit()?;
-            return Ok(SyncBaselineView { generation: None, baseline: None });
+            return Ok(None);
         }
-        let roots = serde_json::to_string(root_keys)?;
         type BaselineRow = (String, Option<String>, Option<String>, Option<String>);
-        let row: Option<BaselineRow> = tx.query_row(
-            "SELECT generation, root_keys_json, revision, entries_json FROM sync_baselines WHERE pair_id = ?1",
-            params![pair.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-        let (generation, revision, entries) = match row {
+        let row: Option<BaselineRow> = tx
+            .query_row(
+                "SELECT generation, root_keys_json, revision, entries_json FROM sync_baselines WHERE pair_id = ?1",
+                params![pair.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let result = match row {
             Some((generation, Some(old_roots), revision, entries)) if old_roots == roots => {
                 (generation, revision, entries)
             }
@@ -988,13 +1225,23 @@ impl Database {
                     Some((generation, None, _, _)) => generation,
                     _ => Uuid::new_v4().to_string(),
                 };
-                tx.execute("INSERT INTO sync_baselines (pair_id, generation, root_keys_json) VALUES (?1, ?2, ?3)
-                    ON CONFLICT(pair_id) DO UPDATE SET generation=excluded.generation, root_keys_json=excluded.root_keys_json, revision=NULL, entries_json=NULL",
-                    params![pair.id, generation, roots])?;
+                tx.execute(
+                    "INSERT INTO sync_baselines (pair_id, generation, root_keys_json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(pair_id) DO UPDATE SET generation=excluded.generation, root_keys_json=excluded.root_keys_json, revision=NULL, entries_json=NULL",
+                    params![pair.id, generation, roots],
+                )?;
                 (generation, None, None)
             }
         };
         tx.commit()?;
+        Ok(Some(result))
+    }
+
+    fn decode_sync_baseline(
+        generation: String,
+        revision: Option<String>,
+        entries: Option<String>,
+    ) -> Result<SyncBaselineView> {
         let baseline = match (revision, entries) {
             (Some(revision), Some(entries)) => {
                 Some(SyncBaseline { revision, entries: serde_json::from_str(&entries)? })
@@ -1002,6 +1249,48 @@ impl Database {
             _ => None,
         };
         Ok(SyncBaselineView { generation: Some(generation), baseline })
+    }
+
+    fn update_baseline_if_changed_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        pair_id: &str,
+        expected_generation: &str,
+        roots: &str,
+        expected_revision: Option<&str>,
+        json: &str,
+    ) -> Result<bool> {
+        let existing: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT revision, entries_json FROM sync_baselines
+                 WHERE pair_id = ?1 AND generation = ?2 AND root_keys_json = ?3",
+                params![pair_id, expected_generation, roots],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((current_rev, current_entries)) = existing else {
+            return Ok(false);
+        };
+        if current_rev.as_deref() != expected_revision {
+            return Ok(false);
+        }
+        // Skip rewriting multi-MB overflow pages into the WAL when baseline content is unchanged
+        // and already carries a revision.
+        if current_rev.is_some() && current_entries.as_deref() == Some(json) {
+            return Ok(true);
+        }
+        let changed = tx.execute(
+            "UPDATE sync_baselines SET revision = ?1, entries_json = ?2
+             WHERE pair_id = ?3 AND generation = ?4 AND root_keys_json = ?5 AND revision IS ?6",
+            params![
+                Uuid::new_v4().to_string(),
+                json,
+                pair_id,
+                expected_generation,
+                roots,
+                expected_revision
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn save_sync_baseline(
@@ -1014,6 +1303,17 @@ impl Database {
     ) -> Result<bool> {
         let roots = serde_json::to_string(root_keys)?;
         let json = serde_json::to_string(entries)?;
+        self.save_sync_baseline_json(pair, &roots, expected_generation, expected_revision, &json)
+    }
+
+    fn save_sync_baseline_json(
+        &self,
+        pair: &FolderPair,
+        roots: &str,
+        expected_generation: &str,
+        expected_revision: Option<&str>,
+        json: &str,
+    ) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
@@ -1022,20 +1322,16 @@ impl Database {
             tx.commit()?;
             return Ok(false);
         }
-        let changed = tx.execute(
-            "UPDATE sync_baselines SET revision=CASE WHEN entries_json=?2 THEN revision ELSE ?1 END, entries_json=?2
-            WHERE pair_id=?3 AND generation=?4 AND root_keys_json=?5 AND revision IS ?6",
-            params![
-                Uuid::new_v4().to_string(),
-                json,
-                pair.id,
-                expected_generation,
-                roots,
-                expected_revision
-            ],
+        let updated = Self::update_baseline_if_changed_in_tx(
+            &tx,
+            &pair.id,
+            expected_generation,
+            roots,
+            expected_revision,
+            json,
         )?;
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(updated)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1048,14 +1344,37 @@ impl Database {
         entries: &[(FileEntry, FileEntry)],
         report: &RunReport,
     ) -> Result<bool> {
+        let roots = serde_json::to_string(root_keys)?;
+        let json = serde_json::to_string(entries)?;
+        let summary_json = serde_json::to_string(report)?;
+        self.save_sync_baseline_and_run_json(
+            pair,
+            &roots,
+            expected_generation,
+            expected_revision,
+            &json,
+            report,
+            &summary_json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_sync_baseline_and_run_json(
+        &self,
+        pair: &FolderPair,
+        roots: &str,
+        expected_generation: &str,
+        expected_revision: Option<&str>,
+        json: &str,
+        report: &RunReport,
+        summary_json: &str,
+    ) -> Result<bool> {
         if report.pair_id != pair.id
             || report.status != RunStatus::Completed
             || report.finished_at.is_none()
         {
             return Err(rusqlite::Error::InvalidQuery.into());
         }
-        let roots = serde_json::to_string(root_keys)?;
-        let json = serde_json::to_string(entries)?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
@@ -1064,16 +1383,22 @@ impl Database {
             tx.commit()?;
             return Ok(false);
         }
-        let changed = tx.execute(
-            "UPDATE sync_baselines SET revision=CASE WHEN entries_json=?2 THEN revision ELSE ?1 END, entries_json=?2 WHERE pair_id=?3 AND generation=?4 AND root_keys_json=?5 AND revision IS ?6",
-            params![Uuid::new_v4().to_string(), json, pair.id, expected_generation, roots, expected_revision],
-        )?;
-        if changed != 1 {
+        if !Self::update_baseline_if_changed_in_tx(
+            &tx,
+            &pair.id,
+            expected_generation,
+            roots,
+            expected_revision,
+            json,
+        )? {
             tx.commit()?;
             return Ok(false);
         }
-        self.save_run(report)?;
+        let pruned = Self::save_run_in_tx(&tx, report, summary_json)?;
         tx.commit()?;
+        if pruned {
+            Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
+        }
         Ok(true)
     }
 
@@ -1082,6 +1407,7 @@ impl Database {
         if changed == 0 {
             return Err(PersistenceError::PairNotFound(id.to_string()));
         }
+        Self::reclaim_sqlite_pages(&self.conn, RECLAIM_PAGE_BUDGET);
         Ok(())
     }
 
@@ -1186,41 +1512,7 @@ impl Database {
 
     pub fn save_run(&self, report: &RunReport) -> Result<()> {
         let summary_json = serde_json::to_string(report)?;
-        self.conn.execute(
-            "INSERT INTO runs (id, pair_id, started_at, finished_at, status, summary_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
-                finished_at = excluded.finished_at,
-                status = excluded.status,
-                summary_json = excluded.summary_json",
-            params![
-                report.run_id,
-                report.pair_id,
-                report.started_at,
-                report.finished_at,
-                run_status_to_str(report.status),
-                summary_json,
-            ],
-        )?;
-        if report.status != RunStatus::Running {
-            let deleted = self.conn.execute(
-                "DELETE FROM runs
-                 WHERE pair_id = ?1
-                   AND status <> 'running'
-                   AND id IN (
-                       SELECT id FROM runs
-                       WHERE pair_id = ?1 AND status <> 'running'
-                       ORDER BY started_at DESC
-                       LIMIT -1 OFFSET ?2
-                   )",
-                params![report.pair_id, RUN_RETAIN_PER_PAIR],
-            )?;
-            if deleted > 0 {
-                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
-            }
-        }
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
-        Ok(())
+        self.save_run_json(report, &summary_json)
     }
 
     /// Runs left as `running` after an app/process interruption are not active anymore.
@@ -1315,6 +1607,7 @@ impl Database {
         &self,
         pair_id: Option<&str>,
         hide_unchanged: bool,
+        count_all_hidden: bool,
     ) -> Result<(Vec<RunReport>, u64)> {
         let mut stmt = match pair_id {
             Some(_) => self.conn.prepare(
@@ -1337,7 +1630,7 @@ impl Database {
             if reports.len() < limit {
                 reports.push(report);
             }
-            Ok(!hide_unchanged && reports.len() >= limit)
+            Ok((!hide_unchanged || !count_all_hidden) && reports.len() >= limit)
         };
         match pair_id {
             Some(id) => {
@@ -1537,7 +1830,6 @@ impl DatabaseManager {
         };
         let db = Database { conn };
         let result = f(&db);
-        let _ = db.conn.execute_batch("PRAGMA shrink_memory;");
         if let Ok(mut pool) = self.readers.lock() {
             if pool.len() < MAX_READ_POOL {
                 pool.push(db.conn);
@@ -1551,7 +1843,7 @@ impl DatabaseManager {
             pool.clear();
         }
         if let Ok(db) = self.writer.lock() {
-            let _ = db.conn.execute_batch("PRAGMA shrink_memory;");
+            Database::reclaim_sqlite_pages(&db.conn, IDLE_RECLAIM_PAGE_BUDGET);
         }
     }
 
@@ -1665,12 +1957,43 @@ impl DatabaseManager {
         let json = self.read(|db| db.list_run_json(pair_id))?;
         json.into_iter().map(|value| serde_json::from_str(&value).map_err(Into::into)).collect()
     }
+    #[allow(dead_code)]
     pub fn list_runs_filtered(
         &self,
         pair_id: Option<&str>,
         hide_unchanged: bool,
     ) -> Result<(Vec<RunReport>, u64)> {
-        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged))
+        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged, true))
+    }
+    pub fn list_runs_filtered_only(
+        &self,
+        pair_id: Option<&str>,
+        hide_unchanged: bool,
+    ) -> Result<Vec<RunReport>> {
+        self.read(|db| db.list_run_json_filtered(pair_id, hide_unchanged, false))
+            .map(|(runs, _)| runs)
+    }
+    pub fn get_run_detail_snapshot(
+        &self,
+        run_id: &str,
+        cursor: usize,
+        limit: usize,
+        action_filter: Option<&str>,
+    ) -> Result<Option<(RunReport, Vec<RunItem>, bool)>> {
+        self.read(|db| {
+            db.conn.execute_batch("BEGIN DEFERRED")?;
+            let result = (|| -> Result<Option<(RunReport, Vec<RunItem>, bool)>> {
+                let Some(json) = db.get_run_json(run_id)? else {
+                    return Ok(None);
+                };
+                let report: RunReport = serde_json::from_str(&json)?;
+                let (items, has_more) =
+                    db.list_run_items_page_filtered(run_id, cursor, limit, action_filter)?;
+                Ok(Some((report, items, has_more)))
+            })();
+            let _ = db.conn.execute_batch("COMMIT");
+            result
+        })
     }
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunReport>> {
         self.read(|db| db.get_run_json(run_id))?
@@ -1683,52 +2006,60 @@ impl DatabaseManager {
             .transpose()
     }
     /// Visit one immutable report in browse order without materializing its rows.
-    /// The dedicated read connection keeps a single SQLite snapshot and index cursor.
+    /// The dedicated read-only connection keeps a single SQLite snapshot and index cursor
+    /// and explicitly ends its transaction on exit so WAL checkpoints are not blocked.
     pub fn visit_run_items(
         &self,
         expected: &RunReport,
         mut visit: impl FnMut(RunItem) -> std::result::Result<(), String>,
     ) -> std::result::Result<(), String> {
-        let conn = Database::open_connection(&self.path).map_err(|e| e.to_string())?;
-        conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-        let summary: Option<String> = conn
-            .query_row(
-                "SELECT summary_json FROM runs WHERE id = ?1",
-                params![expected.run_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let actual: RunReport =
-            serde_json::from_str(summary.as_deref().ok_or("Run no longer exists")?)
+        let conn = Database::open_reader_connection(&self.path).map_err(|e| e.to_string())?;
+        conn.execute_batch("BEGIN DEFERRED").map_err(|e| e.to_string())?;
+        let outcome = (|| -> std::result::Result<(), String> {
+            let summary: Option<String> = conn
+                .query_row(
+                    "SELECT summary_json FROM runs WHERE id = ?1",
+                    params![expected.run_id],
+                    |row| row.get(0),
+                )
+                .optional()
                 .map_err(|e| e.to_string())?;
-        if actual != *expected || actual.status == RunStatus::Running {
-            return Err("Run changed while preparing export; try again after it finishes".into());
-        }
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, run_id, path, action, status, message, bytes
-             FROM run_items INDEXED BY idx_run_items_run_path WHERE run_id = ?1
-             ORDER BY path COLLATE NOCASE, id",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![expected.run_id]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let bytes: Option<i64> = row.get(6).map_err(|e| e.to_string())?;
-            let item = RunItem {
-                id: row.get(0).map_err(|e| e.to_string())?,
-                run_id: row.get(1).map_err(|e| e.to_string())?,
-                path: row.get(2).map_err(|e| e.to_string())?,
-                action: row.get(3).map_err(|e| e.to_string())?,
-                status: row.get(4).map_err(|e| e.to_string())?,
-                message: row.get(5).map_err(|e| e.to_string())?,
-                bytes: bytes.map(|b| b as u64),
-            };
-            visit(item)?;
-        }
-        Ok(())
+            let actual: RunReport =
+                serde_json::from_str(summary.as_deref().ok_or("Run no longer exists")?)
+                    .map_err(|e| e.to_string())?;
+            if actual != *expected || actual.status == RunStatus::Running {
+                return Err(
+                    "Run changed while preparing export; try again after it finishes".into()
+                );
+            }
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, run_id, path, action, status, message, bytes
+                 FROM run_items INDEXED BY idx_run_items_run_path WHERE run_id = ?1
+                 ORDER BY path COLLATE NOCASE, id",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![expected.run_id]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let bytes: Option<i64> = row.get(6).map_err(|e| e.to_string())?;
+                let item = RunItem {
+                    id: row.get(0).map_err(|e| e.to_string())?,
+                    run_id: row.get(1).map_err(|e| e.to_string())?,
+                    path: row.get(2).map_err(|e| e.to_string())?,
+                    action: row.get(3).map_err(|e| e.to_string())?,
+                    status: row.get(4).map_err(|e| e.to_string())?,
+                    message: row.get(5).map_err(|e| e.to_string())?,
+                    bytes: bytes.map(|b| b as u64),
+                };
+                visit(item)?;
+            }
+            Ok(())
+        })();
+        let _ = conn.execute_batch("COMMIT");
+        outcome
     }
 
+    #[cfg(test)]
     pub fn list_run_items_page(
         &self,
         run_id: &str,
@@ -1737,6 +2068,7 @@ impl DatabaseManager {
     ) -> Result<(Vec<RunItem>, bool)> {
         self.read(|db| db.list_run_items_page_filtered(run_id, cursor, limit, None))
     }
+    #[cfg(test)]
     pub fn list_run_items_page_filtered(
         &self,
         run_id: &str,
@@ -1819,7 +2151,18 @@ impl DatabaseHandle for DatabaseManager {
         pair: &FolderPair,
         root_keys: &[String; 2],
     ) -> Result<SyncBaselineView> {
-        self.write(|db| db.load_sync_baseline(pair, root_keys))
+        let roots = serde_json::to_string(root_keys)?;
+        if let Some((generation, revision, entries)) =
+            self.read(|db| db.try_read_sync_baseline_raw(pair, &roots))?
+        {
+            return Database::decode_sync_baseline(generation, revision, entries);
+        }
+        match self.write(|db| db.load_sync_baseline_raw(pair, &roots))? {
+            Some((generation, revision, entries)) => {
+                Database::decode_sync_baseline(generation, revision, entries)
+            }
+            None => Ok(SyncBaselineView { generation: None, baseline: None }),
+        }
     }
     fn save_sync_baseline(
         &self,
@@ -1829,8 +2172,10 @@ impl DatabaseHandle for DatabaseManager {
         expected_revision: Option<&str>,
         entries: &[(FileEntry, FileEntry)],
     ) -> Result<bool> {
+        let roots = serde_json::to_string(root_keys)?;
+        let json = serde_json::to_string(entries)?;
         self.write(|db| {
-            db.save_sync_baseline(pair, root_keys, expected_generation, expected_revision, entries)
+            db.save_sync_baseline_json(pair, &roots, expected_generation, expected_revision, &json)
         })
     }
     fn save_sync_baseline_and_run(
@@ -1842,14 +2187,18 @@ impl DatabaseHandle for DatabaseManager {
         entries: &[(FileEntry, FileEntry)],
         report: &RunReport,
     ) -> Result<bool> {
+        let roots = serde_json::to_string(root_keys)?;
+        let json = serde_json::to_string(entries)?;
+        let summary_json = serde_json::to_string(report)?;
         self.write(|db| {
-            db.save_sync_baseline_and_run(
+            db.save_sync_baseline_and_run_json(
                 pair,
-                root_keys,
+                &roots,
                 expected_generation,
                 expected_revision,
-                entries,
+                &json,
                 report,
+                &summary_json,
             )
         })
     }

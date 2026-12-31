@@ -24,9 +24,7 @@ pub async fn get_history(
     let hide = hide_unchanged.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         if hide {
-            db.list_runs_filtered(pair_id.as_deref(), true)
-                .map(|(runs, _)| runs)
-                .map_err(|e| e.to_string())
+            db.list_runs_filtered_only(pair_id.as_deref(), true).map_err(|e| e.to_string())
         } else {
             db.list_runs(pair_id.as_deref()).map_err(|e| e.to_string())
         }
@@ -50,15 +48,12 @@ pub async fn get_run_detail(
         return Err("history page limit must be greater than zero".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(report) = db.get_run(&run_id).map_err(|e| e.to_string())? else {
+        let Some((report, items, has_more)) = db
+            .get_run_detail_snapshot(&run_id, cursor, limit, action_filter.as_deref())
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(None);
         };
-        let (items, has_more) = if action_filter.is_none() {
-            db.list_run_items_page(&run_id, cursor, limit)
-        } else {
-            db.list_run_items_page_filtered(&run_id, cursor, limit, action_filter.as_deref())
-        }
-        .map_err(|e| e.to_string())?;
         let next_cursor = has_more.then_some(
             cursor.checked_add(items.len()).ok_or_else(|| "history cursor overflow".to_string())?,
         );
