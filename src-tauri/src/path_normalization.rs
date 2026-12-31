@@ -6,7 +6,7 @@
 const MAX_PATH: usize = 260;
 
 /// Returns true when `path` is a UNC path (`\\server\share\...`).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub fn is_unc(path: &str) -> bool {
     let path = path.trim();
     if path.starts_with(r"\\?\UNC\") {
