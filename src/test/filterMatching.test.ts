@@ -4,7 +4,7 @@ import {
   normalizePattern,
   pathMatchesFilters,
   pathMatchesPattern,
-} from "../lib/filterMatching";
+} from "../lib/filterPatterns";
 
 describe("filterMatching", () => {
   it("normalizes bare patterns to any depth", () => {

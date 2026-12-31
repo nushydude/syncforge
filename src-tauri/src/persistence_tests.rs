@@ -1,6 +1,6 @@
 use super::*;
 use crate::duplicates::{
-    DuplicateMatchMode, DuplicateScanJob, DuplicateScanPhase, DuplicateScanStatus,
+    self, DuplicateMatchMode, DuplicateScanJob, DuplicateScanPhase, DuplicateScanStatus,
 };
 use crate::models::Filters;
 use std::sync::{Arc, Barrier};

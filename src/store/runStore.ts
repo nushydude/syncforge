@@ -30,95 +30,48 @@ import type {
   WatchPairHealth,
 } from "../types";
 import { getAppSettings } from "./settingsStore";
+import {
+  emptyRunStoreState,
+  type PairRunState,
+  type PairRunStatus,
+  type PendingConflicts,
+  type QueuedJob,
+  type QueueJobKind,
+  type RunStoreState,
+} from "./run/types";
+import {
+  getBackgroundActivePairIds,
+  getPairRun,
+  isPairBusy,
+  isPreviewQueued,
+  isQueueActive,
+  isRunExecuting,
+  isRunStatusBusy,
+  queuePosition,
+} from "./run/selectors";
 
-export interface PendingConflicts {
-  pair: FolderPair;
-  conflicts: ConflictAction[];
-  planId: string;
-  cursor: number;
-  nextCursor?: number | null;
-  total: number;
-  loading: boolean;
-  pageError?: { cursor: number; message: string; stale: boolean };
-}
-
-/**
- * Lifecycle of one queued sync. `awaitingInput` means the run reached the front
- * of the queue but needs conflict choices before it can execute.
- */
-export type PairRunStatus =
-  | "queued"
-  | "running"
-  | "awaitingInput"
-  | "completed"
-  | "completedWithErrors"
-  | "failed"
-  | "cancelled";
-
-export interface PairRunState {
-  pairId: string;
-  pairName: string;
-  status: PairRunStatus;
-  progress: SyncProgress | null;
-  report: RunReport | null;
-  error: string | null;
-  queuedAt: number;
-  startedAt: number | null;
-  finishedAt: number | null;
-}
-
-/**
- * Previews and syncs share one queue: both walk both folders, and running two
- * at once thrashes spinning disks. One job touches the disk at a time.
- */
-export type QueueJobKind = "preview" | "sync";
-
-export interface QueuedJob {
-  pairId: string;
-  pairName: string;
-  kind: QueueJobKind;
-}
-
-export interface RunStoreState {
-  /** Latest run record per pair — kept after completion so results stay per pair. */
-  runsByPair: Record<string, PairRunState>;
-  /** Jobs waiting their turn, in FIFO order. Excludes the active job. */
-  queue: QueuedJob[];
-  /** Pair currently executing (or awaiting conflict input). */
-  activePairId: string | null;
-  /** Display name of the active pair — scans have no run record to read it from. */
-  activePairName: string | null;
-  /** What the active pair is doing — a scan or a sync. */
-  activeKind: QueueJobKind | null;
-  pendingConflicts: PendingConflicts | null;
-  conflictResolutions: Record<string, ConflictChoice>;
-  watchSkipped: WatchSkippedNotice | null;
-  watchHealth: Record<string, WatchPairHealth>;
-  /** Pair IDs currently holding a sync slot in the backend (includes tray/watch/schedule). */
-  backendActivePairIds: string[];
-  /** Latest progress events for backend-initiated syncs not owned by the UI queue. */
-  backendProgressByPair: Record<string, SyncProgress | null>;
-}
+export type {
+  PairRunState,
+  PairRunStatus,
+  PendingConflicts,
+  QueuedJob,
+  QueueJobKind,
+  RunStoreState,
+};
+export {
+  getBackgroundActivePairIds,
+  getPairRun,
+  isPairBusy,
+  isPreviewQueued,
+  isQueueActive,
+  isRunExecuting,
+  isRunStatusBusy,
+  queuePosition,
+};
 
 type Listener = () => void;
 
-function emptyState(): RunStoreState {
-  return {
-    runsByPair: {},
-    queue: [],
-    activePairId: null,
-    activePairName: null,
-    activeKind: null,
-    pendingConflicts: null,
-    conflictResolutions: {},
-    watchSkipped: null,
-    watchHealth: {},
-    backendActivePairIds: [],
-    backendProgressByPair: {},
-  };
-}
-
-let state: RunStoreState = emptyState();
+let state: RunStoreState = emptyRunStoreState();
 
 const listeners = new Set<Listener>();
 
@@ -156,88 +109,6 @@ export function getRunState(): RunStoreState {
 export function subscribeRun(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
-}
-
-export function getPairRun(
-  runState: RunStoreState,
-  pairId: string | null | undefined,
-): PairRunState | null {
-  if (!pairId) return null;
-  return runState.runsByPair[pairId] ?? null;
-}
-
-/** True while a pair is queued, executing, or waiting on conflict choices. */
-export function isPairBusy(
-  runState: RunStoreState,
-  pairId: string | null | undefined,
-): boolean {
-  const run = getPairRun(runState, pairId);
-  return (
-    run !== null &&
-    (run.status === "queued" ||
-      run.status === "running" ||
-      run.status === "awaitingInput")
-  );
-}
-
-/** True while anything is executing or waiting in the queue. */
-export function isQueueActive(runState: RunStoreState): boolean {
-  return runState.activePairId !== null || runState.queue.length > 0;
-}
-
-/**
- * True only while a pair is actually being scanned or synced. A queue parked on
- * a conflict prompt is not "executing" — it must not lock the user out of the
- * rest of the app while it waits for them.
- */
-export function isRunExecuting(runState: RunStoreState): boolean {
-  if (runState.activePairId === null) return false;
-  if (runState.activeKind === "preview") return true;
-  return getPairRun(runState, runState.activePairId)?.status === "running";
-}
-
-/** True when a scan for this pair is queued or running. */
-export function isPreviewQueued(
-  runState: RunStoreState,
-  pairId: string | null | undefined,
-): boolean {
-  if (!pairId) return false;
-  return (
-    (runState.activePairId === pairId && runState.activeKind === "preview") ||
-    runState.queue.some(
-      (job) => job.pairId === pairId && job.kind === "preview",
-    )
-  );
-}
-
-/** Returns backend-active pair IDs not currently owned by an executing UI sync. */
-export function getBackgroundActivePairIds(runState: RunStoreState): string[] {
-  const uiRunningPairId =
-    runState.activeKind === "sync" &&
-    runState.activePairId &&
-    runState.runsByPair[runState.activePairId]?.status === "running"
-      ? runState.activePairId
-      : null;
-  return runState.backendActivePairIds.filter((id) => id !== uiRunningPairId);
-}
-
-/** True when a pair run record is in an active (non-settled) state. */
-export function isRunStatusBusy(status: PairRunStatus | undefined): boolean {
-  return (
-    status === "queued" || status === "running" || status === "awaitingInput"
-  );
-}
-
-/** Position of a pair's job in the waiting list, or -1 when not waiting. */
-export function queuePosition(
-  runState: RunStoreState,
-  pairId: string | null | undefined,
-  kind: QueueJobKind,
-): number {
-  if (!pairId) return -1;
-  return runState.queue.findIndex(
-    (job) => job.pairId === pairId && job.kind === kind,
-  );
 }
 
 function patchRun(pairId: string, patch: Partial<PairRunState>): void {
@@ -1215,6 +1086,6 @@ export function resetRunStoreForTests(): void {
   abortRequested.clear();
   busyRequeues.clear();
   conflictPageRequestId = 0;
-  state = emptyState();
+  state = emptyRunStoreState();
   emit();
 }

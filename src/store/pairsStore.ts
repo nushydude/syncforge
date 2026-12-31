@@ -7,31 +7,18 @@ import {
   describeCronExpression,
 } from "../lib/scheduleParsing";
 import { createEventSubscription } from "../lib/tauriEvents";
-import type {
-  ConflictPolicy,
-  FolderPair,
-  PreviewSummary,
-  SyncMode,
-} from "../types";
+import type { ConflictPolicy, FolderPair, SyncMode } from "../types";
 import { defaultFilters } from "../types";
+import {
+  emptyPairPreview,
+  isCancelledScan,
+  isPreviewRefreshRequired,
+  pruneIdlePreviews,
+  type PairPreviewState,
+} from "./pairPreviewHelpers";
 import { getAppSettings } from "./settingsStore";
 
-/** Scan/preview result for a single pair — kept per pair so views stay independent. */
-export interface PairPreviewState {
-  plan: PreviewSummary | null;
-  reviewRequired?: boolean;
-  /** Waiting in the shared work queue, not scanning yet. */
-  queued: boolean;
-  loading: boolean;
-  error: string | null;
-  /** Epoch ms the scan started — kept in the store so the timer survives
-   * navigating away and back, which would reset component-local state. */
-  startedAt: number | null;
-  /** Live heartbeat from the backend walk. */
-  scannedEntries: number;
-  scanSide: string | null;
-  scanPath: string | null;
-}
+export { emptyPairPreview, isPreviewRefreshRequired, type PairPreviewState };
 
 export interface PairsStoreState {
   pairs: FolderPair[];
@@ -51,18 +38,6 @@ export interface PairsStoreState {
   scheduleError: string | null;
   scheduleDescription: string | null;
 }
-
-/** Stable identity so selectors comparing snapshots stay referentially equal. */
-export const emptyPairPreview: PairPreviewState = {
-  plan: null,
-  queued: false,
-  loading: false,
-  error: null,
-  startedAt: null,
-  scannedEntries: 0,
-  scanSide: null,
-  scanPath: null,
-};
 
 type Listener = () => void;
 
@@ -115,8 +90,6 @@ const WATCH_INACTIVE_MSG =
 
 const listeners = new Set<Listener>();
 
-const MAX_RETAINED_PREVIEWS = 4;
-
 /** Monotonic token per pair — stale preview responses are ignored when it changes. */
 const previewRequestIds = new Map<string, number>();
 const pairEditRevisions = new Map<string, number>();
@@ -127,39 +100,6 @@ function touchPreviewOrder(pairId: string): void {
     ...previewAccessOrder.filter((id) => id !== pairId),
     pairId,
   ];
-}
-
-function pruneIdlePreviews(
-  previews: Record<string, PairPreviewState>,
-  selectedId: string | null,
-): Record<string, PairPreviewState> {
-  const retainedCount = Object.values(previews).filter(
-    (entry) => entry.plan !== null,
-  ).length;
-  if (retainedCount <= MAX_RETAINED_PREVIEWS) {
-    return previews;
-  }
-  const next = { ...previews };
-  let remaining = retainedCount;
-  for (const id of previewAccessOrder) {
-    if (remaining <= MAX_RETAINED_PREVIEWS) break;
-    const entry = next[id];
-    if (
-      !entry ||
-      entry.plan === null ||
-      id === selectedId ||
-      entry.loading ||
-      entry.queued ||
-      entry.reviewRequired
-    ) {
-      continue;
-    }
-    delete next[id];
-    previewRequestIds.set(id, (previewRequestIds.get(id) ?? 0) + 1);
-    remaining -= 1;
-  }
-  previewAccessOrder = previewAccessOrder.filter((id) => id in next);
-  return next;
 }
 
 export function getPairEditRevision(pairId: string): number {
@@ -180,7 +120,14 @@ function setPreview(pairId: string, patch: Partial<PairPreviewState>): void {
   };
   if (patch.plan !== undefined && patch.plan !== null) {
     touchPreviewOrder(pairId);
-    previews = pruneIdlePreviews(previews, state.selectedId);
+    const pruned = pruneIdlePreviews(
+      previews,
+      previewAccessOrder,
+      state.selectedId,
+      (evictedId) => bumpPreviewRequest(evictedId),
+    );
+    previews = pruned.previews;
+    previewAccessOrder = pruned.accessOrder;
   }
   state = {
     ...state,
@@ -213,14 +160,6 @@ export function isPreviewLoadingForPair(
 export function setPreviewError(pairId: string, message: string): void {
   setPreview(pairId, { error: message });
   emit();
-}
-
-export function isPreviewRefreshRequired(message?: string | null): boolean {
-  return !!(
-    message?.startsWith("Preview needs refreshing:") ||
-    message?.includes("preview plan expired or not found") ||
-    message?.includes("preview plan no longer matches")
-  );
 }
 
 export function requireFreshPreview(pairId: string, message: string): void {
@@ -535,10 +474,6 @@ export async function previewPairById(pair: FolderPair): Promise<void> {
     });
   }
   emit();
-}
-
-function isCancelledScan(message: string): boolean {
-  return message.includes("cancelled");
 }
 
 export function updateEditing(patch: Partial<FolderPair>): void {

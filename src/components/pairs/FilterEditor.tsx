@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { pathMatchesFilters } from "../../lib/filterMatching";
 import {
   addFilterPattern,
   filtersToText,
   parseFilterLines,
+  pathMatchesFilters,
   removeFilterPattern,
-} from "../../lib/filters";
+} from "../../lib/filterPatterns";
 import type { Filters } from "../../types";
 
 interface FilterEditorProps {

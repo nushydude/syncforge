@@ -1,0 +1,244 @@
+.duplicates-view {
+  flex: 1;
+  width: 100%;
+  overflow-x: hidden;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1.5rem;
+}
+
+.duplicates-controls {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(20rem, 1.4fr) minmax(16rem, 1fr) auto;
+  align-items: end;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.duplicates-controls .field {
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.duplicates-controls select {
+  font: inherit;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.375rem;
+  background: #fff;
+}
+
+.duplicates-actions {
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.duplicate-summary {
+  width: 100%;
+  max-width: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0;
+}
+
+.duplicate-summary div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.375rem;
+  background: #fff;
+}
+
+.duplicate-summary strong {
+  font-size: 1.15rem;
+}
+
+.duplicate-summary span {
+  color: #64748b;
+  font-size: 0.75rem;
+}
+
+.duplicate-progress {
+  width: 100%;
+  max-width: none;
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 0.375rem;
+  background: #eff6ff;
+}
+
+.duplicate-progress-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.duplicate-progress-header h3,
+.duplicate-progress-eyebrow {
+  margin: 0;
+}
+
+.duplicate-progress-header h3 {
+  font-size: 1rem;
+}
+
+.duplicate-progress-eyebrow {
+  color: #1d4ed8;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.duplicate-progress-header > span {
+  color: #1d4ed8;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.duplicate-progress progress {
+  display: block;
+  width: 100%;
+  height: 0.75rem;
+  accent-color: #2563eb;
+}
+
+.duplicate-progress-stats {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 0.625rem;
+  color: #475569;
+  font-size: 0.8rem;
+}
+
+.duplicate-progress-path {
+  margin: 0.625rem 0 0;
+  overflow: hidden;
+  color: #334155;
+  font-family: var(--sf-font-mono);
+  font-size: 0.8rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.duplicate-warnings {
+  width: 100%;
+  max-width: none;
+  margin: 0.75rem 0 1rem;
+  color: #92400e;
+  font-size: 0.8rem;
+}
+
+.duplicate-warnings ul {
+  max-height: 8rem;
+  overflow-y: auto;
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.duplicates-empty {
+  width: 100%;
+  max-width: none;
+  padding: 1.25rem;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.375rem;
+  color: #64748b;
+  background: #fff;
+}
+
+.duplicate-groups {
+  width: 100%;
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-bottom: 5rem;
+}
+
+.duplicate-groups nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.duplicate-groups nav button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.duplicate-groups nav button[aria-pressed="true"] {
+  border-color: #3b82f6;
+  box-shadow: inset 0 0 0 1px #3b82f6;
+}
+
+.duplicate-group {
+  border: 1px solid #e2e8f0;
+  border-radius: 0.375rem;
+  background: #fff;
+}
+
+.duplicate-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.duplicate-file-list li + li {
+  border-top: 1px solid #f1f5f9;
+}
+
+.duplicate-file-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.625rem 1rem;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.duplicate-file-row:hover {
+  background: #f8fafc;
+}
+
+.duplicate-file-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--sf-font-mono);
+}
+
+.duplicate-file-size {
+  color: #64748b;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.duplicate-selection-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  width: 100%;
+  max-width: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 0.375rem;
+  background: #eff6ff;
+  box-shadow: 0 -0.5rem 1rem rgba(15, 23, 42, 0.08);
+  font-size: 0.875rem;
+}
