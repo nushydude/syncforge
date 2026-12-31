@@ -345,7 +345,8 @@ fn plan_synchronize(
                         .ok()
                         .map(|d| d.as_secs() as i64);
                     let racy_clean = now_secs.is_some_and(|now| {
-                        (now - l.modified_secs).abs() <= 2 || (now - r.modified_secs).abs() <= 2
+                        now.saturating_sub(l.modified_secs).unsigned_abs() <= 2
+                            || now.saturating_sub(r.modified_secs).unsigned_abs() <= 2
                     });
                     if l_meta_same && r_meta_same && !racy_clean {
                         return;

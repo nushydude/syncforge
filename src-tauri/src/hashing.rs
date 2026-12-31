@@ -183,16 +183,28 @@ pub(crate) fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
         ))]
         const OPEN_FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-        const OPEN_FLAGS: i32 = 0x10000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
-        const OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW | O_NONBLOCK
+        const OPEN_FLAGS: i32 = 0x8000 | 0x0800; // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000)
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        const OPEN_FLAGS: i32 = 0x20000 | 0x0800; // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000)
         #[cfg(not(any(
             target_os = "macos",
             target_os = "ios",
             target_os = "freebsd",
             target_os = "openbsd",
             target_os = "netbsd",
-            target_os = "linux"
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64"
+                )
+            )
         )))]
         const OPEN_FLAGS: i32 = 0;
 

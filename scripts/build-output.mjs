@@ -100,7 +100,7 @@ function run(script, args) {
   const spawnArgs = isNodeScript
     ? [pnpm, ...pnpmArgs]
     : isCmdShim
-      ? ["/d", "/s", "/c", [pnpm, ...pnpmArgs].map(quoteCmd).join(" ")]
+      ? ["/d", "/s", "/c", `"${[pnpm, ...pnpmArgs].map(quoteCmd).join(" ")}"`]
       : pnpmArgs;
   const result = spawnSync(executable, spawnArgs, {
     cwd: repo,
