@@ -835,3 +835,63 @@ fn echo_does_not_duplicate_create_dir_when_new_directory_contains_files() {
     assert_eq!(mkdir_count, 1);
     assert!(has_copy_ltr(&plan, "folder/nested.txt"));
 }
+
+#[test]
+fn case_only_folder_rename_preserves_deletion_on_opposite_side() {
+    let file_hashed = |path: &str, size: u64, modified: i64, hash: &str| {
+        let mut entry = file(path, size, modified);
+        entry.hash = Some(hash.into());
+        entry
+    };
+    // Baseline had Done/a.txt and Done/b.txt.
+    // Left renamed Done -> done (keeping both files); Right deleted Done/a.txt (keeping Done/b.txt).
+    // Projected right entries contain only `done/b.txt`; right_renames contains ("Done", "done").
+    let left = vec![
+        dir("done"),
+        file_hashed("done/a.txt", 10, 100, "hash-a"),
+        file_hashed("done/b.txt", 10, 100, "hash-b"),
+    ];
+    let right = vec![dir("done"), file_hashed("done/b.txt", 10, 100, "hash-b")];
+    let baseline = SyncBaseline {
+        revision: "rev-1".into(),
+        entries: vec![
+            (dir("Done"), dir("Done")),
+            (
+                file_hashed("Done/a.txt", 10, 100, "hash-a"),
+                file_hashed("Done/a.txt", 10, 100, "hash-a"),
+            ),
+            (
+                file_hashed("Done/b.txt", 10, 100, "hash-b"),
+                file_hashed("Done/b.txt", 10, 100, "hash-b"),
+            ),
+        ],
+    };
+    let right_renames = vec![("Done".to_string(), "done".to_string())];
+    let plan = build_sync_plan(
+        "p1",
+        SyncMode::Synchronize,
+        ConflictPolicy::Ask,
+        &left,
+        &right,
+        Some(&baseline),
+        ScanIntegrity::default(),
+        DiffOptions { right_renames: Some(&right_renames), ..DiffOptions::default() },
+    );
+
+    // Must propagate the deletion to left (DeleteLeft), NOT resurrect `done/a.txt` onto right!
+    assert!(
+        plan.actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DeleteLeft { path } if path == "done/a.txt")),
+        "expected DeleteLeft for done/a.txt, got: {:?}",
+        plan.actions
+    );
+    assert!(
+        !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::CopyLeftToRight { path } if path == "done/a.txt")),
+        "deleted file must not be resurrected: {:?}",
+        plan.actions
+    );
+}

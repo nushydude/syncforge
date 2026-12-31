@@ -35,6 +35,10 @@ pub struct DiffOptions<'a> {
     pub left_disk_paths: Option<&'a HashMap<String, String>>,
     /// Maps projected relative path -> actual pre-rename on-disk relative path (right side).
     pub right_disk_paths: Option<&'a HashMap<String, String>>,
+    /// Planned case-only renames `(from, to)` on the left side, used to project deleted baseline entries.
+    pub left_renames: Option<&'a [(String, String)]>,
+    /// Planned case-only renames `(from, to)` on the right side, used to project deleted baseline entries.
+    pub right_renames: Option<&'a [(String, String)]>,
 }
 
 impl std::fmt::Debug for DiffOptions<'_> {
@@ -63,6 +67,8 @@ impl Default for DiffOptions<'_> {
             hash_progress: None,
             left_disk_paths: None,
             right_disk_paths: None,
+            left_renames: None,
+            right_renames: None,
         }
     }
 }
@@ -119,7 +125,7 @@ pub fn build_sync_plan(
         hash_progress: RefCell::new(hash_progress),
     };
     let mut actions = Vec::new();
-    let mut evidence: HashMap<&str, &(FileEntry, FileEntry)> = HashMap::new();
+    let mut evidence: HashMap<String, &(FileEntry, FileEntry)> = HashMap::new();
     let orig_to_proj_left: HashMap<&str, &str> = diff_options
         .left_disk_paths
         .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
@@ -128,17 +134,36 @@ pub fn build_sync_plan(
         .right_disk_paths
         .map(|m| m.iter().map(|(proj, orig)| (orig.as_str(), proj.as_str())).collect())
         .unwrap_or_default();
+    let left_renames = diff_options.left_renames.unwrap_or(&[]);
+    let right_renames = diff_options.right_renames.unwrap_or(&[]);
     if let Some(baseline) = baseline {
         for entry in &baseline.entries {
             if ctx.options.cancelled() {
                 break;
             }
-            evidence.insert(entry.0.relative_path.as_str(), entry);
+            evidence.insert(entry.0.relative_path.clone(), entry);
             if let Some(&proj) = orig_to_proj_left.get(entry.0.relative_path.as_str()) {
-                evidence.entry(proj).or_insert(entry);
+                evidence.entry(proj.to_string()).or_insert(entry);
             }
             if let Some(&proj) = orig_to_proj_right.get(entry.1.relative_path.as_str()) {
-                evidence.entry(proj).or_insert(entry);
+                evidence.entry(proj.to_string()).or_insert(entry);
+            }
+            // Project baseline entries through planned folder/file renames even when one
+            // side deleted the child file, so deletion detection and conflict checks still
+            // find the baseline record under the new casing.
+            if !left_renames.is_empty() {
+                let proj =
+                    crate::scanner::apply_renames_to_path(&entry.0.relative_path, left_renames);
+                if proj != entry.0.relative_path {
+                    evidence.entry(proj).or_insert(entry);
+                }
+            }
+            if !right_renames.is_empty() {
+                let proj =
+                    crate::scanner::apply_renames_to_path(&entry.1.relative_path, right_renames);
+                if proj != entry.1.relative_path {
+                    evidence.entry(proj).or_insert(entry);
+                }
             }
         }
     }
@@ -229,7 +254,11 @@ fn plan_echo(
             actions.push(SyncAction::CopyLeftToRight { path: path.to_string() });
         }
         (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.to_string() });
+            actions.push(SyncAction::Skip {
+                path: path.to_string(),
+                reason: "folder on left conflicts with file on right; rename or remove one side"
+                    .into(),
+            });
         }
         (None, Some(_)) => {
             actions.push(SyncAction::DeleteRight { path: path.to_string() });
@@ -258,7 +287,11 @@ fn plan_contribute(
             actions.push(SyncAction::CopyLeftToRight { path: path.to_string() });
         }
         (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.to_string() });
+            actions.push(SyncAction::Skip {
+                path: path.to_string(),
+                reason: "folder on left conflicts with file on right; rename or remove one side"
+                    .into(),
+            });
         }
         (None, Some(_)) => {
             actions.push(SyncAction::Skip {
@@ -329,10 +362,18 @@ fn plan_synchronize(
             }
         }
         (Some(l), Some(r)) if l.is_dir && !r.is_dir => {
-            actions.push(SyncAction::CreateDirRight { path: path.into() })
+            actions.push(SyncAction::Skip {
+                path: path.into(),
+                reason: "folder on left conflicts with file on right; rename or remove one side"
+                    .into(),
+            });
         }
         (Some(l), Some(r)) if !l.is_dir && r.is_dir => {
-            actions.push(SyncAction::CreateDirLeft { path: path.into() })
+            actions.push(SyncAction::Skip {
+                path: path.into(),
+                reason: "file on left conflicts with folder on right; rename or remove one side"
+                    .into(),
+            });
         }
         _ => {}
     }

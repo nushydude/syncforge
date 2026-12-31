@@ -319,7 +319,10 @@ fn windows_file_id(file: &std::fs::File) -> std::io::Result<String> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    Ok(format!(
+        "{:x}:{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    ))
 }
 #[cfg(unix)]
 fn identity(path: &Path) -> std::io::Result<String> {
@@ -546,10 +549,22 @@ fn group_key(file: &CandidateFile, mode: DuplicateMatchMode) -> GroupKey {
 }
 
 fn physical_file_identity(fp: &str) -> Option<&str> {
-    let mut colons = fp.match_indices(':');
-    let _first = colons.next()?;
-    let (second_idx, _) = colons.next()?;
-    Some(&fp[..second_idx])
+    // Strip the fixed trailing metadata fields (`:len:mtime:ctime` on Windows,
+    // `:len:mtime:mtime_nsec:ctime:ctime_nsec` on Unix) so both 1-colon (`vol:id`)
+    // and legacy 2-colon (`vol:high:low`) file IDs preserve the full file identifier.
+    #[cfg(windows)]
+    const TRAILING_FIELDS: usize = 3;
+    #[cfg(not(windows))]
+    const TRAILING_FIELDS: usize = 5;
+
+    let mut cut = fp.len();
+    for _ in 0..TRAILING_FIELDS {
+        cut = fp[..cut].rfind(':')?;
+    }
+    if cut == 0 || !fp[..cut].contains(':') {
+        return None;
+    }
+    Some(&fp[..cut])
 }
 
 fn deduplicate_hardlinks<'a>(
@@ -1285,5 +1300,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("Scan again"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_file_identity_preserves_full_id_for_fallback_and_file_id_info() {
+        // FileIdInfo format: `vol:id:len:mtime:ctime`
+        assert_eq!(
+            physical_file_identity("1a2b:[01, 02, 03]:4096:100:200"),
+            Some("1a2b:[01, 02, 03]")
+        );
+        // New single-colon BY_HANDLE_FILE_INFORMATION fallback: `vol:highlow:len:mtime:ctime`
+        let a = physical_file_identity("deadbeef:0000000000000001:4096:100:200");
+        let b = physical_file_identity("deadbeef:0000000000000002:4096:100:200");
+        assert_eq!(a, Some("deadbeef:0000000000000001"));
+        assert_eq!(b, Some("deadbeef:0000000000000002"));
+        assert_ne!(a, b);
+        // Legacy 2-colon fallback (`vol:high:low:len:mtime:ctime`) must also preserve `low`
+        let leg_a = physical_file_identity("12345:0:101:4096:100:200");
+        let leg_b = physical_file_identity("12345:0:202:4096:100:200");
+        assert_eq!(leg_a, Some("12345:0:101"));
+        assert_eq!(leg_b, Some("12345:0:202"));
+        assert_ne!(leg_a, leg_b);
     }
 }

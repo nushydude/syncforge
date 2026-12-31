@@ -212,6 +212,18 @@ fn build_preview_inner(
 
     let scan = ScanIntegrity::from_sides(&left_scan, &right_scan);
 
+    let left_renames_planned: Vec<(String, String)> = reconciled
+        .renames
+        .iter()
+        .filter(|r| r.side == CaseRenameSide::Left)
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect();
+    let right_renames_planned: Vec<(String, String)> = reconciled
+        .renames
+        .iter()
+        .filter(|r| r.side == CaseRenameSide::Right)
+        .map(|r| (r.from.clone(), r.to.clone()))
+        .collect();
     let mut plan = build_sync_plan(
         &pair.id,
         pair.mode,
@@ -225,6 +237,10 @@ fn build_preview_inner(
             right_root: Some(Path::new(&right_path).to_path_buf()),
             left_disk_paths: Some(&reconciled.left_disk_paths),
             right_disk_paths: Some(&reconciled.right_disk_paths),
+            left_renames: (!left_renames_planned.is_empty())
+                .then_some(left_renames_planned.as_slice()),
+            right_renames: (!right_renames_planned.is_empty())
+                .then_some(right_renames_planned.as_slice()),
             cancel: Some(cancel),
             hash_progress: Some(Box::new(|files, path: &str| {
                 on_scan("comparing", files, path);

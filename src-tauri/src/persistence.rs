@@ -2058,26 +2058,6 @@ impl DatabaseManager {
         let _ = conn.execute_batch("COMMIT");
         outcome
     }
-
-    #[cfg(test)]
-    pub fn list_run_items_page(
-        &self,
-        run_id: &str,
-        cursor: usize,
-        limit: usize,
-    ) -> Result<(Vec<RunItem>, bool)> {
-        self.read(|db| db.list_run_items_page_filtered(run_id, cursor, limit, None))
-    }
-    #[cfg(test)]
-    pub fn list_run_items_page_filtered(
-        &self,
-        run_id: &str,
-        cursor: usize,
-        limit: usize,
-        action_filter: Option<&str>,
-    ) -> Result<(Vec<RunItem>, bool)> {
-        self.read(|db| db.list_run_items_page_filtered(run_id, cursor, limit, action_filter))
-    }
 }
 
 fn same_sync_scope(a: &FolderPair, b: &FolderPair) -> bool {

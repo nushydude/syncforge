@@ -357,16 +357,29 @@ impl WatchService {
                         let mut watcher = RecommendedWatcher::new(
                             move |result: Result<notify::Event, notify::Error>| match result {
                                 Ok(event)
-                                    if matches!(
-                                        event.kind,
-                                        EventKind::Create(_)
-                                            | EventKind::Modify(_)
-                                            | EventKind::Remove(_)
-                                    ) =>
+                                    if event.need_rescan()
+                                        || matches!(
+                                            event.kind,
+                                            EventKind::Create(_)
+                                                | EventKind::Modify(_)
+                                                | EventKind::Remove(_)
+                                                | EventKind::Any
+                                        ) =>
                                 {
-                                    if let Ok(mut dirty) = dirty_callback.lock() {
-                                        if dirty.insert(key_callback.pair_id.clone()) {
-                                            let _ = control_callback.send(Control::Wake);
+                                    // Ignore pure SyncForge staging/temp file churn so copy stages
+                                    // do not self-trigger redundant watch cycles.
+                                    let only_temp_files = !event.need_rescan()
+                                        && !event.paths.is_empty()
+                                        && event.paths.iter().all(|p| {
+                                            p.file_name()
+                                                .and_then(|n| n.to_str())
+                                                .is_some_and(crate::scanner::is_syncforge_temp_file)
+                                        });
+                                    if !only_temp_files {
+                                        if let Ok(mut dirty) = dirty_callback.lock() {
+                                            if dirty.insert(key_callback.pair_id.clone()) {
+                                                let _ = control_callback.send(Control::Wake);
+                                            }
                                         }
                                     }
                                 }

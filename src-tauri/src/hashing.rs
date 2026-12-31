@@ -31,6 +31,58 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
     hash_file_with_progress(path, &mut noop)
 }
 
+/// Opens a regular file without following symbolic links or Windows name-surrogate reparse points.
+fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other("refusing to hash symbolic link"));
+        }
+        // Reject Windows name-surrogate reparse points (symlinks/junctions) while
+        // permitting cloud placeholder files (e.g. OneDrive / Google Drive).
+        if meta.file_attributes() & 0x400 != 0 && crate::scanner::is_reparse_link(path, &meta) {
+            return Err(io::Error::other("refusing to hash reparse point link"));
+        }
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let link_meta = std::fs::symlink_metadata(path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(io::Error::other("refusing to hash non-regular file or symlink"));
+        }
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.dev() != link_meta.dev()
+            || meta.ino() != link_meta.ino()
+        {
+            return Err(io::Error::other("refusing to hash changed or symlinked file"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::other("refusing to hash non-regular file or symlink"));
+        }
+        File::open(path)
+    }
+}
+
 pub fn hash_file_with_progress(
     path: &Path,
     mut on_progress: impl FnMut(u64, u64) -> bool,
@@ -40,7 +92,7 @@ pub fn hash_file_with_progress(
     if !on_progress(0, 0) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_no_follow(path)?;
     let mut hasher = blake3::Hasher::new();
     let total = file.metadata()?.len();
     let mut processed = 0;
@@ -71,13 +123,14 @@ pub fn hash_file_with_progress(
 /// same-size duplicate candidates before committing to a full-file hash.
 pub fn hash_file_partial(
     path: &Path,
-    size: u64,
+    _expected_size: u64,
     mut on_progress: impl FnMut() -> bool,
 ) -> io::Result<String> {
     if !on_progress() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let mut file = File::open(path)?;
+    let mut file = open_regular_file_no_follow(path)?;
+    let size = file.metadata()?.len();
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; PARTIAL_HASH_WINDOW as usize];
     if size <= PARTIAL_HASH_WINDOW * 2 {

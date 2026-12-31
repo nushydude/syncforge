@@ -64,6 +64,24 @@ pub async fn save_pair(
     pair.updated_at = now;
 
     validate_pair_paths(&pair.left_path, &pair.right_path)?;
+    // Validate filters atomically before persisting so invalid globs never save.
+    crate::scanner::build_glob_set(&pair.filters.include)
+        .map_err(|e| format!("Invalid include filter: {e}"))?;
+    crate::scanner::build_glob_set(&pair.filters.exclude)
+        .map_err(|e| format!("Invalid exclude filter: {e}"))?;
+    // Normalize and validate schedule atomically inside save_pair.
+    if pair.schedule_enabled {
+        let cron = pair.schedule_cron.as_deref().map(str::trim).unwrap_or("");
+        crate::scheduler::validate_cron_expression(cron)?;
+        pair.schedule_cron = Some(cron.to_string());
+    } else {
+        pair.schedule_cron = pair
+            .schedule_cron
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
@@ -94,6 +112,9 @@ pub async fn delete_pair(
         })?;
         if let Ok(mut fingerprints) = state.watch_failed_fingerprints.lock() {
             fingerprints.remove(&id);
+        }
+        if let Ok(mut plans) = state.preview_plans.lock() {
+            plans.remove_pair(&id);
         }
         let _ = refresh_watch_service(&app, &state);
         refresh_schedule_service(&app, &state)?;

@@ -575,8 +575,14 @@ fn save_post_run_snapshot(
         for (root, expected, label) in
             [(left_root, &l, "post-run left"), (right_root, &r, "post-run right")]
         {
-            let meta = fs::symlink_metadata(join_relative(root, &expected.relative_path))
+            let entry_path = join_relative(root, &expected.relative_path);
+            let meta = fs::symlink_metadata(&entry_path)
                 .map_err(|e| format!("Post-run verification failed ({label}): {e}"))?;
+            if crate::scanner::is_reparse_link(&entry_path, &meta) {
+                return Err(format!(
+                    "Post-run verification failed: {label} became a link during verification"
+                ));
+            }
             let (secs, nanos) = meta
                 .modified()
                 .ok()

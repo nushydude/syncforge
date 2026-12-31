@@ -651,27 +651,28 @@ export async function saveEditing(): Promise<boolean> {
       return false;
     }
 
-    const saved = await pairsApi.savePair(editing);
-    const scheduled = await pairsApi.setSchedule(
-      saved.id,
-      editing.scheduleEnabled,
-      editing.scheduleEnabled ? (editing.scheduleCron?.trim() ?? null) : null,
-    );
-    const exists = state.pairs.some((p) => p.id === scheduled.id);
+    const payload: FolderPair = {
+      ...editing,
+      scheduleCron: editing.scheduleEnabled
+        ? (editing.scheduleCron?.trim() ?? null)
+        : null,
+    };
+    const saved = await pairsApi.savePair(payload);
+    const exists = state.pairs.some((p) => p.id === saved.id);
     const pairs = exists
-      ? state.pairs.map((p) => (p.id === scheduled.id ? scheduled : p))
-      : [...state.pairs, scheduled];
+      ? state.pairs.map((p) => (p.id === saved.id ? saved : p))
+      : [...state.pairs, saved];
     state = {
       ...state,
       pairs,
-      selectedId: scheduled.id,
-      editing: { ...scheduled, filters: { ...scheduled.filters } },
+      selectedId: saved.id,
+      editing: { ...saved, filters: { ...saved.filters } },
       editorOpen: false,
       saving: false,
       validationErrors: [],
     };
     // Config changes invalidate the stored plan's fingerprint on the backend.
-    clearPairPreview(scheduled.id);
+    clearPairPreview(saved.id);
     emit();
     refreshWatchWarning(state.editing);
     refreshScheduleDescription(state.editing);

@@ -263,7 +263,11 @@ fn suppress_unchanged_failures(
     suppressed
 }
 
-fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
+fn remove_equivalent_watch_copies(
+    prepared: &mut crate::engine::PreparedPlan,
+    roots: Option<(&std::path::Path, &std::path::Path)>,
+    cancel: &AtomicBool,
+) {
     let left_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, true);
     let right_renames = crate::scanner::rename_pairs_for_side(&prepared.plan.actions, false);
     let left: std::collections::HashMap<_, _> = prepared
@@ -293,6 +297,9 @@ fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
         })
         .collect();
     prepared.plan.actions.retain(|action| {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let path = match action {
             SyncAction::CopyLeftToRight { path } | SyncAction::CopyRightToLeft { path } => path,
             _ => return true,
@@ -302,7 +309,34 @@ fn remove_equivalent_watch_copies(prepared: &mut crate::engine::PreparedPlan) {
         }
         match (left.get(path.as_str()), right.get(path.as_str())) {
             (Some(l), Some(r)) if !l.is_dir && !r.is_dir && l.size == r.size => {
-                !(l.size == 0 || matches!((&l.hash, &r.hash), (Some(a), Some(b)) if a == b))
+                if l.size == 0 {
+                    return false;
+                }
+                if let (Some(a), Some(b)) = (&l.hash, &r.hash) {
+                    return a != b;
+                }
+                // Fresh watch plans skip eager action hashing, so compute hashes lazily for
+                // same-size copy candidates to break mtime-granularity feedback loops.
+                if let Some((left_root, right_root)) = roots {
+                    let lh = l.hash.clone().or_else(|| {
+                        let p = crate::engine::join_relative(left_root, &l.relative_path);
+                        crate::hashing::hash_file_with_progress(&p, |_, _| {
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .ok()
+                    });
+                    let rh = r.hash.clone().or_else(|| {
+                        let p = crate::engine::join_relative(right_root, &r.relative_path);
+                        crate::hashing::hash_file_with_progress(&p, |_, _| {
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .ok()
+                    });
+                    if let (Some(a), Some(b)) = (lh, rh) {
+                        return a != b;
+                    }
+                }
+                true
             }
             _ => true,
         }
@@ -431,7 +465,16 @@ pub(crate) fn run_watch_sync(app: AppHandle, state: Arc<AppState>, pair_id: Stri
             let mut prepared =
                 build_background_prepared_plan(db.as_ref(), &app_emit, &pair, &cancel)?;
 
-            remove_equivalent_watch_copies(&mut prepared);
+            let left_root = crate::path_normalization::to_long_path(&pair.left_path);
+            let right_root = crate::path_normalization::to_long_path(&pair.right_path);
+            remove_equivalent_watch_copies(
+                &mut prepared,
+                Some((std::path::Path::new(&left_root), std::path::Path::new(&right_root))),
+                &cancel,
+            );
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
             let fingerprint = watch_plan_fingerprint(&pair, &prepared);
             let evidence = watch_action_evidence(&pair, &prepared);
             let known = state
@@ -787,7 +830,28 @@ mod tests {
     #[test]
     fn watch_equivalent_content_does_not_repeat_copy_on_different_timestamps() {
         let (_, mut prepared) = prepared_copy();
-        remove_equivalent_watch_copies(&mut prepared);
+        remove_equivalent_watch_copies(&mut prepared, None, &AtomicBool::new(false));
+        assert!(prepared.plan.actions.is_empty());
+    }
+
+    #[test]
+    fn watch_equivalent_content_hashes_from_disk_when_fresh_plan_has_no_hashes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let left_dir = temp.path().join("left");
+        let right_dir = temp.path().join("right");
+        std::fs::create_dir_all(&left_dir).unwrap();
+        std::fs::create_dir_all(&right_dir).unwrap();
+        std::fs::write(left_dir.join("item"), b"same").unwrap();
+        std::fs::write(right_dir.join("item"), b"same").unwrap();
+
+        let (_, mut prepared) = prepared_copy();
+        prepared.preconditions.left[0].hash = None;
+        prepared.preconditions.right[0].hash = None;
+        remove_equivalent_watch_copies(
+            &mut prepared,
+            Some((&left_dir, &right_dir)),
+            &AtomicBool::new(false),
+        );
         assert!(prepared.plan.actions.is_empty());
     }
 

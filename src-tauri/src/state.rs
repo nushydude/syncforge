@@ -249,6 +249,19 @@ impl PreviewPlanStore {
         before.saturating_sub(self.plans.len())
     }
 
+    pub fn remove_pair(&mut self, pair_id: &str) -> usize {
+        let before = self.plans.len();
+        self.plans.retain(|plan| {
+            if plan.pair_id == pair_id {
+                self.bytes = self.bytes.saturating_sub(plan.estimated_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        before.saturating_sub(self.plans.len())
+    }
+
     pub fn clear(&mut self) -> usize {
         let cleared = self.plans.len();
         self.plans.clear();

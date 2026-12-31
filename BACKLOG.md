@@ -40,8 +40,7 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID  | Priority | Category | Area | Effort | Status | Title | Ref / Notes |
 | --- | -------- | -------- | ---- | ------ | ------ | ----- | ----------- |
-| BL-002 | P0 | bug | sync-engine | M | in-progress | Wave 2: Fix Duplicates SMB fallback, symlink safety, case-rename resurrection, Watch loop, and cron/DST scheduling | src-tauri/src/duplicates.rs, src-tauri/src/scanner.rs, src-tauri/src/diff.rs, src-tauri/src/scheduler.rs, src-tauri/src/run_coordinator.rs |
-| BL-003 | P1 | perf | sync-engine | M | open | Wave 3: Harden staged copy publication, Windows MAX_PATH, Synchronize 4x hashing, and per-action root checks | src-tauri/src/engine.rs, src-tauri/src/path_normalization.rs, src-tauri/src/commands/preview.rs |
+| BL-003 | P1 | perf | sync-engine | M | in-progress | Wave 3: Harden staged copy publication, Windows MAX_PATH, Synchronize 4x hashing, and per-action root checks | src-tauri/src/engine.rs, src-tauri/src/path_normalization.rs, src-tauri/src/commands/preview.rs |
 | BL-004 | P1 | arch | coordination | M | open | Wave 4: Harden Tauri CSP/opener capability, relaunch lock, Sniffer/Duplicates races, and coordination | src-tauri/capabilities/default.json, src-tauri/src/sniffer.rs, src-tauri/src/duplicates.rs, src-tauri/src/state.rs, src-tauri/src/tray.rs |
 | BL-005 | P1 | ux | ui | M | open | Wave 5: Fix React UI/store races, CSS grid/dark-mode regressions, filter parity, and orchestrator/build scripts | src/App.tsx, src/App.css, src/store/runStore.ts, src/store/pairsStore.ts, orchestrator/Run-All.ps1 |
 
@@ -49,4 +48,5 @@ Follow this lifecycle whenever asked to work one or more `BL-###` items (from an
 
 | ID  | Priority | Category | Area | Effort | Status | Title | Closed / Notes |
 | --- | -------- | -------- | ---- | ------ | ------ | ----- | -------------- |
+| BL-002 | P0 | bug | sync-engine | M | done | Wave 2: Fix Duplicates SMB fallback, symlink safety, case-rename resurrection, Watch loop, and cron/DST scheduling | 2026-12-31: Fixed Duplicates SMB/exFAT/FAT32 file identity fallback, symlink/reparse scan & hash safety, case-only folder rename deletion preservation, exact-name dir/file skip, POSIX cron weekday & DST fall-back scheduling, atomic save_pair, and Watch echo/contribute hash-dedup & temp filtering |
 | BL-001 | P0 | perf | persistence | M | done | Wave 1: Fix SQLite run retention, WAL checkpointing, auto_vacuum, legacy snapshots, and Sniffer reclaim | 2026-12-31: Fixed DatabaseManager::save_run retention, run_items cap, auto_vacuum/incremental_vacuum/WAL truncation, legacy snapshot v2 purge, baseline WAL skip, hide_unchanged fast path, and Sniffer reclaim |
