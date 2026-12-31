@@ -33,6 +33,10 @@ Apply throughout the repository. Follow stricter nested instructions.
 
 Before using the local story runner, read its [guide](orchestrator/README.md) and role prompt. Repository PR, CI, and release rules still apply.
 
+## Backlog
+
+Record deferred improvements, audit findings, and future feature or cleanup items in [`BACKLOG.md`](BACKLOG.md) via `node scripts/backlog.mjs add` rather than creating standalone backlog markdown files. When implementing a `BL-###` item, follow the **Agent Execution Contract** in [`BACKLOG.md`](BACKLOG.md): mark it `in-progress` before editing, verify with the area's tests and `pnpm run ci:local` where appropriate, close it via `node scripts/backlog.mjs status BL-NNN done --note "..."`, and verify with `pnpm run check:backlog`.
+
 ## Agent Message Board
 
 Follow [`board.md`](board.md) for all Agent Message Board coordination on project `syncforge` (including proactive milestone/PR/blocker updates to `owner`).

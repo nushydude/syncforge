@@ -41,6 +41,9 @@ jobs:
       - name: Check version consistency
         run: pnpm run check:version
 
+      - name: Check backlog
+        run: pnpm run check:backlog
+
       - name: Check formatting
         run: pnpm run format:check
 
