@@ -68,10 +68,9 @@ where
 
 #[cfg(windows)]
 fn publish_new_file(stage: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let source: Vec<u16> = stage.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let source = crate::fs_identity::to_wide_nul(stage);
+    let target = crate::fs_identity::to_wide_nul(destination);
     // No replacement or cross-volume copy flags. The stage is beside the destination.
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 {
         Ok(())

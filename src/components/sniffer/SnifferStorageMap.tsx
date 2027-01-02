@@ -1,6 +1,6 @@
 import type { SnifferMapTile } from "../../types";
 
-export interface SnifferTileView {
+interface SnifferTileView {
   tile: SnifferMapTile;
   weight: number;
   formattedSize: string;

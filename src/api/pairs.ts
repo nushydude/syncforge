@@ -20,15 +20,3 @@ export function savePair(pair: FolderPair): Promise<FolderPair> {
 export function deletePair(id: string): Promise<void> {
   return invoke("delete_pair", { id });
 }
-
-export function pickFolder(): Promise<string | null> {
-  return invoke<string | null>("pick_folder");
-}
-
-export function pathExists(path: string): Promise<boolean> {
-  return invoke<boolean>("path_exists", { path });
-}
-
-export function pathsEqual(a: string, b: string): Promise<boolean> {
-  return invoke<boolean>("paths_equal", { a, b });
-}

@@ -1,6 +1,6 @@
 import type { SyncAction, SyncPlan } from "../types";
 
-export interface FormattedAction {
+interface FormattedAction {
   path: string;
   label: string;
   detail: string;
@@ -41,7 +41,7 @@ export function actionLabel(action: SyncAction): string {
   }
 }
 
-export function actionTone(action: SyncAction): FormattedAction["tone"] {
+function actionTone(action: SyncAction): FormattedAction["tone"] {
   switch (action.kind) {
     case "copyLeftToRight":
     case "copyRightToLeft":
@@ -64,7 +64,7 @@ export function actionTone(action: SyncAction): FormattedAction["tone"] {
   }
 }
 
-export function actionDetail(action: SyncAction): string {
+function actionDetail(action: SyncAction): string {
   if (action.kind === "renameLeft" || action.kind === "renameRight") {
     return `from ${action.from}`;
   }

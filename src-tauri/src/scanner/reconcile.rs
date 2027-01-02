@@ -98,10 +98,7 @@ pub fn validate_name_mapping<'a>(
     right: &'a [FileEntry],
 ) -> Result<ReconciledMapping<'a>, String> {
     reconcile_name_mapping_cancellable(
-        left_root,
-        right_root,
-        left,
-        right,
+        ReconcileSides { left_root, right_root, left, right },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &Filters::default(),
@@ -110,20 +107,25 @@ pub fn validate_name_mapping<'a>(
     )
 }
 
+/// Roots and scanned entry slices for both sides of a sync pair.
+pub struct ReconcileSides<'r, 'a> {
+    pub left_root: &'r Path,
+    pub right_root: &'r Path,
+    pub left: &'a [FileEntry],
+    pub right: &'a [FileEntry],
+}
+
 /// Reconciles case-only path mismatches between `left` and `right` and verifies
 /// that no scanned entry maps to an existing unscanned or linked entry on the opposite volume.
-#[allow(clippy::too_many_arguments)]
 pub fn reconcile_name_mapping_cancellable<'a>(
-    left_root: &Path,
-    right_root: &Path,
-    left: &'a [FileEntry],
-    right: &'a [FileEntry],
+    sides: ReconcileSides<'_, 'a>,
     mode: SyncMode,
     conflict_policy: ConflictPolicy,
     filters: &Filters,
     baseline: Option<&SyncBaseline>,
     cancel: &AtomicBool,
 ) -> Result<ReconciledMapping<'a>, String> {
+    let ReconcileSides { left_root, right_root, left, right } = sides;
     if cancel.load(Ordering::Relaxed) {
         return Err("scan cancelled".into());
     }
@@ -250,10 +252,12 @@ pub fn reconcile_name_mapping_cancellable<'a>(
             conflict_policy,
             l,
             r,
-            &left_renames,
-            &right_renames,
-            &baseline_left,
-            &baseline_right,
+            &RenameHistory {
+                left_renames: &left_renames,
+                right_renames: &right_renames,
+                baseline_left: &baseline_left,
+                baseline_right: &baseline_right,
+            },
         );
 
         let (
@@ -391,16 +395,19 @@ fn path_exists_or_symlink(path: &Path, display_rel: &str) -> Result<bool, String
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RenameHistory<'a> {
+    left_renames: &'a [(String, String)],
+    right_renames: &'a [(String, String)],
+    baseline_left: &'a HashSet<&'a str>,
+    baseline_right: &'a HashSet<&'a str>,
+}
+
 fn choose_rename_side(
     mode: SyncMode,
     conflict_policy: ConflictPolicy,
     left: &FileEntry,
     right: &FileEntry,
-    left_renames: &[(String, String)],
-    right_renames: &[(String, String)],
-    baseline_left: &HashSet<&str>,
-    baseline_right: &HashSet<&str>,
+    history: &RenameHistory<'_>,
 ) -> CaseRenameSide {
     match mode {
         SyncMode::Echo | SyncMode::Contribute => CaseRenameSide::Right,
@@ -408,12 +415,12 @@ fn choose_rename_side(
             // Check exact baseline paths first; if an ancestor folder was already renamed
             // on one side, also check the path with that ancestor inverted back to its
             // original baseline casing so a child file's own basename change is detected.
-            let l_inv = invert_renames_on_path(&left.relative_path, right_renames);
-            let r_inv = invert_renames_on_path(&right.relative_path, left_renames);
-            let in_base_l = baseline_left.contains(left.relative_path.as_str())
-                || baseline_left.contains(l_inv.as_str());
-            let in_base_r = baseline_right.contains(right.relative_path.as_str())
-                || baseline_right.contains(r_inv.as_str());
+            let l_inv = invert_renames_on_path(&left.relative_path, history.right_renames);
+            let r_inv = invert_renames_on_path(&right.relative_path, history.left_renames);
+            let in_base_l = history.baseline_left.contains(left.relative_path.as_str())
+                || history.baseline_left.contains(l_inv.as_str());
+            let in_base_r = history.baseline_right.contains(right.relative_path.as_str())
+                || history.baseline_right.contains(r_inv.as_str());
             match (in_base_l, in_base_r) {
                 (true, false) => CaseRenameSide::Left,
                 (false, true) => CaseRenameSide::Right,

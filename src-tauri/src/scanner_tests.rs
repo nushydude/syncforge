@@ -246,10 +246,12 @@ fn reconcile_folder_case_mismatch_emits_single_folder_rename_and_projects_childr
     let l = scan_directory(&left, &Filters::default()).unwrap();
     let r = scan_directory(&right, &Filters::default()).unwrap();
     let reconciled = reconcile_name_mapping_cancellable(
-        &left,
-        &right,
-        &l.entries,
-        &r.entries,
+        ReconcileSides {
+            left_root: &left,
+            right_root: &right,
+            left: &l.entries,
+            right: &r.entries,
+        },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &Filters::default(),
@@ -292,10 +294,12 @@ fn reconcile_nested_multilevel_case_mismatch_orders_shallowest_first() {
     let l = scan_directory(&left, &Filters::default()).unwrap();
     let r = scan_directory(&right, &Filters::default()).unwrap();
     let reconciled = reconcile_name_mapping_cancellable(
-        &left,
-        &right,
-        &l.entries,
-        &r.entries,
+        ReconcileSides {
+            left_root: &left,
+            right_root: &right,
+            left: &l.entries,
+            right: &r.entries,
+        },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &Filters::default(),
@@ -352,10 +356,12 @@ fn reconcile_file_vs_folder_case_collision_returns_clear_error() {
     let l = scan_directory(&left, &Filters::default()).unwrap();
     let r = scan_directory(&right, &Filters::default()).unwrap();
     let res = reconcile_name_mapping_cancellable(
-        &left,
-        &right,
-        &l.entries,
-        &r.entries,
+        ReconcileSides {
+            left_root: &left,
+            right_root: &right,
+            left: &l.entries,
+            right: &r.entries,
+        },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &Filters::default(),
@@ -387,10 +393,12 @@ fn reconcile_unscanned_filtered_collision_reports_side_and_disk_spelling() {
     assert!(r.entries.is_empty());
 
     let res = reconcile_name_mapping_cancellable(
-        &left,
-        &right,
-        &l.entries,
-        &r.entries,
+        ReconcileSides {
+            left_root: &left,
+            right_root: &right,
+            left: &l.entries,
+            right: &r.entries,
+        },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &right_filters,
@@ -418,10 +426,12 @@ fn reconcile_borrows_entries_when_no_renames_needed() {
     let l = scan_directory(&left, &Filters::default()).unwrap();
     let r = scan_directory(&right, &Filters::default()).unwrap();
     let reconciled = reconcile_name_mapping_cancellable(
-        &left,
-        &right,
-        &l.entries,
-        &r.entries,
+        ReconcileSides {
+            left_root: &left,
+            right_root: &right,
+            left: &l.entries,
+            right: &r.entries,
+        },
         SyncMode::Echo,
         ConflictPolicy::Left,
         &Filters::default(),

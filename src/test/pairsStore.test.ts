@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as dialogApi from "../api/dialog";
 import * as pairsApi from "../api/pairs";
 import * as previewApi from "../api/preview";
 import type { FolderPair, SyncPlan } from "../types";
@@ -17,14 +18,17 @@ import {
   updateEditing,
 } from "../store/pairsStore";
 
+vi.mock("../api/dialog", () => ({
+  pickFolder: vi.fn(),
+  pathExists: vi.fn(),
+  pathsEqual: vi.fn(),
+}));
+
 vi.mock("../api/pairs", () => ({
   listPairs: vi.fn(),
   getLastSyncedAtByPair: vi.fn(),
   savePair: vi.fn(),
   deletePair: vi.fn(),
-  pickFolder: vi.fn(),
-  pathExists: vi.fn(),
-  pathsEqual: vi.fn(),
 }));
 
 vi.mock("../api/preview", () => ({
@@ -82,8 +86,8 @@ describe("pairsStore", () => {
 
     selectPair("pair-1");
     beginEdit();
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
-    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathsEqual).mockResolvedValue(false);
     vi.mocked(pairsApi.savePair).mockRejectedValueOnce(
       new Error("invalid cron"),
     );
@@ -122,8 +126,8 @@ describe("pairsStore", () => {
       leftPath: "C:\\missing",
       rightPath: "D:\\missing",
     });
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(false);
-    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathsEqual).mockResolvedValue(false);
 
     const ok = await saveEditing();
     expect(ok).toBe(false);
@@ -135,7 +139,7 @@ describe("pairsStore", () => {
     vi.mocked(pairsApi.listPairs).mockResolvedValue([
       { ...samplePair, watchEnabled: true },
     ]);
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(false);
     await loadPairs();
     selectPair("pair-1");
     await vi.waitFor(() => {
@@ -151,8 +155,8 @@ describe("pairsStore", () => {
       rightPath: "D:\\right",
       watchEnabled: true,
     });
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
-    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathsEqual).mockResolvedValue(false);
     vi.mocked(pairsApi.savePair).mockResolvedValue({
       ...samplePair,
       id: "new-id",
@@ -172,8 +176,8 @@ describe("pairsStore", () => {
       leftPath: "C:\\left",
       rightPath: "D:\\right",
     });
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
-    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(false);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathsEqual).mockResolvedValue(false);
     vi.mocked(pairsApi.savePair).mockResolvedValue({
       ...samplePair,
       id: "new-id",
@@ -306,7 +310,7 @@ describe("pairsStore", () => {
 
   it("debounces path-exists checks for watch warning", async () => {
     vi.useFakeTimers();
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(true);
 
     startNewPair();
     updateEditing({
@@ -318,10 +322,10 @@ describe("pairsStore", () => {
     updateEditing({ leftPath: "C:\\left2" });
     updateEditing({ leftPath: "C:\\left3" });
 
-    expect(pairsApi.pathExists).not.toHaveBeenCalled();
+    expect(dialogApi.pathExists).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(300);
     await vi.waitFor(() => {
-      expect(pairsApi.pathExists).toHaveBeenCalledTimes(2);
+      expect(dialogApi.pathExists).toHaveBeenCalledTimes(2);
     });
     vi.useRealTimers();
   });
@@ -345,8 +349,8 @@ describe("pairsStore", () => {
       leftPath: "C:\\folder",
       rightPath: "c:\\folder",
     });
-    vi.mocked(pairsApi.pathExists).mockResolvedValue(true);
-    vi.mocked(pairsApi.pathsEqual).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathExists).mockResolvedValue(true);
+    vi.mocked(dialogApi.pathsEqual).mockResolvedValue(true);
 
     const ok = await saveEditing();
     expect(ok).toBe(false);

@@ -13,7 +13,6 @@ fn synchronize_one_sided_directories_are_created_on_the_other_side() {
             &left,
             &right,
             None,
-            ScanIntegrity::default(),
             DiffOptions::default(),
         );
         assert_eq!(plan.actions.len(), 1);
@@ -39,7 +38,6 @@ fn echo_retains_directory_but_plans_visible_leaf_deletion() {
         &[],
         &right,
         None,
-        ScanIntegrity::default(),
         DiffOptions::default(),
     );
     assert!(plan
@@ -165,16 +163,7 @@ fn plan(
             e
         })
         .collect();
-    build_sync_plan(
-        "p1",
-        mode,
-        policy,
-        &left,
-        &right,
-        baseline.as_ref(),
-        ScanIntegrity::default(),
-        DiffOptions::default(),
-    )
+    build_sync_plan("p1", mode, policy, &left, &right, baseline.as_ref(), DiffOptions::default())
 }
 
 #[test]
@@ -297,7 +286,6 @@ fn synchronize_first_plan_compares_contents_even_when_metadata_matches() {
         std::slice::from_ref(&entry),
         std::slice::from_ref(&entry),
         None,
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
             right_root: Some(right_root),
@@ -325,7 +313,6 @@ fn synchronize_equal_changed_content_ignores_different_timestamps() {
         &[left],
         &[right],
         Some(&baseline),
-        ScanIntegrity::default(),
         DiffOptions::default(),
     );
     assert!(plan.actions.is_empty());
@@ -342,7 +329,6 @@ fn synchronize_unreadable_live_content_requires_attention() {
         std::slice::from_ref(&entry),
         std::slice::from_ref(&entry),
         None,
-        ScanIntegrity::default(),
         DiffOptions::default(),
     );
     assert!(plan.requires_attention);
@@ -368,7 +354,6 @@ fn synchronize_uses_changed_side_even_when_its_clock_is_older() {
         &[changed],
         &[old_right],
         Some(&baseline),
-        ScanIntegrity::default(),
         DiffOptions::default(),
     );
     assert!(has_copy_ltr(&plan, "clock.txt"));
@@ -386,7 +371,6 @@ fn unverified_survivor_cannot_trigger_deletion() {
         &[file("doc.txt", 5, 50)],
         &[],
         Some(&baseline),
-        ScanIntegrity::default(),
         DiffOptions::default(),
     );
     assert!(plan.requires_attention);
@@ -555,12 +539,14 @@ fn plan_includes_scan_counts() {
         &[file("a.txt", 1, 1)],
         &[file("b.txt", 1, 1)],
         None,
-        ScanIntegrity {
-            warnings: vec!["left: 2 paths skipped".into()],
-            skipped_left: 2,
-            ..ScanIntegrity::default()
+        DiffOptions {
+            scan: ScanIntegrity {
+                warnings: vec!["left: 2 paths skipped".into()],
+                skipped_left: 2,
+                ..ScanIntegrity::default()
+            },
+            ..DiffOptions::default()
         },
-        DiffOptions::default(),
     );
     assert_eq!(plan.pair_id, "pair-99");
     assert_eq!(plan.scanned_left, 1);
@@ -604,7 +590,6 @@ fn same_sec_different_content_detected_with_hash_compare() {
         &left,
         &right,
         None,
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root.clone()),
             right_root: Some(right_root.clone()),
@@ -622,7 +607,6 @@ fn same_sec_different_content_detected_with_hash_compare() {
         &left,
         &right,
         None,
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
             right_root: Some(right_root),
@@ -661,7 +645,6 @@ fn identical_metadata_does_not_read_file_contents_by_default() {
         &left,
         &right,
         None,
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
             right_root: Some(right_root),
@@ -705,7 +688,6 @@ fn equal_metadata_hashes_each_current_side_once_per_plan() {
         &left,
         &right,
         Some(&snapshot),
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
             cancel: None,
@@ -750,7 +732,6 @@ fn untrusted_metadata_baseline_does_not_trigger_physical_hashing() {
         &left,
         &[],
         Some(&snapshot),
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(left_root),
             cancel: None,
@@ -781,7 +762,6 @@ fn hash_failure_marks_plan_as_needing_attention() {
         &left,
         &right,
         None,
-        ScanIntegrity::default(),
         DiffOptions {
             left_root: Some(dir.path().join("left")),
             right_root: Some(dir.path().join("right")),
@@ -874,7 +854,6 @@ fn case_only_folder_rename_preserves_deletion_on_opposite_side() {
         &left,
         &right,
         Some(&baseline),
-        ScanIntegrity::default(),
         DiffOptions { right_renames: Some(&right_renames), ..DiffOptions::default() },
     );
 

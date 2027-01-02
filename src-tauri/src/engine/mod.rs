@@ -17,7 +17,9 @@ use crate::models::{
 };
 use crate::path_normalization;
 use crate::persistence::DatabaseHandle;
-use crate::scanner::{assert_destructive_scan_allowed, reconcile_name_mapping_cancellable};
+use crate::scanner::{
+    assert_destructive_scan_allowed, reconcile_name_mapping_cancellable, ReconcileSides,
+};
 
 #[cfg(all(test, windows))]
 pub(crate) use fs_ops::commit_temp_file;
@@ -253,9 +255,7 @@ where
             cancel,
             &mut report,
             &mut counted_emit,
-            &run_id,
-            &left_root,
-            &right_root,
+            RunRoots { run_id: &run_id, left_root: &left_root, right_root: &right_root },
         )
     });
 
@@ -271,7 +271,12 @@ where
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RunRoots<'a> {
+    run_id: &'a str,
+    left_root: &'a Path,
+    right_root: &'a Path,
+}
+
 fn run_pair_impl_inner<F>(
     db: &dyn DatabaseHandle,
     pair: &FolderPair,
@@ -279,13 +284,12 @@ fn run_pair_impl_inner<F>(
     cancel: &AtomicBool,
     report: &mut RunReport,
     emit: &mut F,
-    run_id: &str,
-    left_root: &Path,
-    right_root: &Path,
+    roots: RunRoots<'_>,
 ) -> Result<RunReport, String>
 where
     F: FnMut(ProgressEvent<'_>),
 {
+    let RunRoots { run_id, left_root, right_root } = roots;
     let RunOptions {
         verify_hashes,
         use_recycle_bin,
@@ -371,10 +375,12 @@ where
             let reconciling_msg = format_scan_progress_message("reconciling", 0);
             progress("scanning", 0, 0, None, Some(&reconciling_msg));
             let reconciled = reconcile_name_mapping_cancellable(
-                left_root,
-                right_root,
-                &left.entries,
-                &right.entries,
+                ReconcileSides {
+                    left_root,
+                    right_root,
+                    left: &left.entries,
+                    right: &right.entries,
+                },
                 pair.mode,
                 pair.conflict_policy,
                 &pair.filters,
@@ -972,5 +978,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "../engine_tests.rs"]
+#[path = "../engine_tests/mod.rs"]
 mod tests;

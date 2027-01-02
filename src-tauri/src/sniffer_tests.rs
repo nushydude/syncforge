@@ -377,9 +377,7 @@ fn cancelled_batch_rolls_back_rows_and_counters() {
     let mut batch = vec![Ok(path.clone())];
     let error = service
         .publish_batch(
-            "scan",
-            1,
-            1,
+            scan::BatchParent { scan_id: "scan", parent: 1, depth: 1 },
             path.parent().unwrap(),
             &mut batch,
             &AtomicBool::new(true),

@@ -183,15 +183,11 @@ async fn check_update_for_app(
     }
 }
 
-fn set_tray_update_status(app: &AppHandle, state: &AppState, status: TrayUpdateStatus) {
-    if let Ok(mut guard) = state.tray_update_status.lock() {
-        *guard = status;
-    }
-    refresh_tray(app);
+fn current_update_channel(state: &AppState) -> UpdateChannel {
+    state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable)
 }
 
-#[tauri::command]
-pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'_, Arc<AppState>>) {
+fn persist_channel_change(state: &AppState, channel: UpdateChannel) -> bool {
     let changed = state
         .update_channel
         .lock()
@@ -205,15 +201,46 @@ pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'
         })
         .unwrap_or(false);
     if changed {
-        state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         save_update_channel(&state.data_dir, channel);
+    }
+    changed
+}
+
+fn set_tray_update_status(app: &AppHandle, state: &AppState, status: TrayUpdateStatus) {
+    if let Ok(mut guard) = state.tray_update_status.lock() {
+        *guard = status;
+    }
+    refresh_tray(app);
+}
+
+fn set_tray_status_if_current(
+    app: &AppHandle,
+    state: &AppState,
+    check_gen: u64,
+    status: TrayUpdateStatus,
+) -> bool {
+    if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+        return false;
+    }
+    set_tray_update_status(app, state, status);
+    true
+}
+
+fn show_notification(app: &AppHandle, title: &str, body: impl Into<String>) {
+    let _ = app.notification().builder().title(title).body(body.into()).show();
+}
+
+#[tauri::command]
+pub fn set_update_channel(channel: UpdateChannel, app: AppHandle, state: State<'_, Arc<AppState>>) {
+    if persist_channel_change(&state, channel) {
+        state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         set_tray_update_status(&app, &state, TrayUpdateStatus::Unknown);
     }
 }
 
 #[tauri::command]
 pub fn get_tray_update_status(state: State<'_, Arc<AppState>>) -> Option<TrayUpdateEvent> {
-    let channel = state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+    let channel = current_update_channel(&state);
     let status = state.tray_update_status.lock().map(|g| g.clone()).unwrap_or_default();
     match status {
         TrayUpdateStatus::Available { version, channel: available_channel } => {
@@ -242,34 +269,19 @@ pub async fn check_update_channel(
     channel: UpdateChannel,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<ChannelUpdateMetadata>, String> {
-    let changed = state
-        .update_channel
-        .lock()
-        .map(|mut current| {
-            if *current != channel {
-                *current = channel;
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-    if changed {
-        save_update_channel(&state.data_dir, channel);
-    }
+    persist_channel_change(&state, channel);
     let check_gen = state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let app = webview.app_handle().clone();
     set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
 
     match check_update_for_app(&app, channel).await {
         Ok(Some(update)) => {
-            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
-                set_tray_update_status(
-                    &app,
-                    &state,
-                    TrayUpdateStatus::Available { version: update.version.clone(), channel },
-                );
-            }
+            set_tray_status_if_current(
+                &app,
+                &state,
+                check_gen,
+                TrayUpdateStatus::Available { version: update.version.clone(), channel },
+            );
             Ok(Some(ChannelUpdateMetadata {
                 current_version: update.current_version.clone(),
                 version: update.version.clone(),
@@ -280,22 +292,23 @@ pub async fn check_update_channel(
             }))
         }
         Ok(None) => {
-            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
-                set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
-            }
+            set_tray_status_if_current(&app, &state, check_gen, TrayUpdateStatus::UpToDate);
             Ok(None)
         }
         Err(error) => {
-            if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) == check_gen {
-                set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
-            }
+            set_tray_status_if_current(
+                &app,
+                &state,
+                check_gen,
+                TrayUpdateStatus::Error(error.clone()),
+            );
             Err(error)
         }
     }
 }
 
 pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
-    let channel = state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+    let channel = current_update_channel(&state);
     let check_gen = state.update_check_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     set_tray_update_status(&app, &state, TrayUpdateStatus::Checking);
 
@@ -305,38 +318,36 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
 
         match check_update_for_app(&app, channel).await {
             Ok(Some(update)) => {
-                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
-                    return;
-                }
                 let version = update.version.clone();
-                let body = update.body.clone();
-                set_tray_update_status(
+                if !set_tray_status_if_current(
                     &app,
                     &state,
+                    check_gen,
                     TrayUpdateStatus::Available { version: version.clone(), channel },
-                );
+                ) {
+                    return;
+                }
                 let _ = app.emit(
                     "tray://update-status",
                     TrayUpdateEvent {
                         status: "available",
                         channel,
                         version: Some(version.clone()),
-                        body,
+                        body: update.body,
                         error: None,
                     },
                 );
-                let _ = app
-                    .notification()
-                    .builder()
-                    .title("SyncForge update available")
-                    .body(format!("Version v{version} is ready to install."))
-                    .show();
+                show_notification(
+                    &app,
+                    "SyncForge update available",
+                    format!("Version v{version} is ready to install."),
+                );
             }
             Ok(None) => {
-                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+                if !set_tray_status_if_current(&app, &state, check_gen, TrayUpdateStatus::UpToDate)
+                {
                     return;
                 }
-                set_tray_update_status(&app, &state, TrayUpdateStatus::UpToDate);
                 let _ = app.emit(
                     "tray://update-status",
                     TrayUpdateEvent {
@@ -348,19 +359,22 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
                     },
                 );
                 if window_hidden {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title("SyncForge is up to date")
-                        .body(format!("You are running v{}.", app.package_info().version))
-                        .show();
+                    show_notification(
+                        &app,
+                        "SyncForge is up to date",
+                        format!("You are running v{}.", app.package_info().version),
+                    );
                 }
             }
             Err(error) => {
-                if state.update_check_gen.load(std::sync::atomic::Ordering::Acquire) != check_gen {
+                if !set_tray_status_if_current(
+                    &app,
+                    &state,
+                    check_gen,
+                    TrayUpdateStatus::Error(error.clone()),
+                ) {
                     return;
                 }
-                set_tray_update_status(&app, &state, TrayUpdateStatus::Error(error.clone()));
                 let _ = app.emit(
                     "tray://update-status",
                     TrayUpdateEvent {
@@ -372,12 +386,7 @@ pub fn check_updates_from_tray(app: AppHandle, state: Arc<AppState>) {
                     },
                 );
                 if window_hidden {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title("Update check failed")
-                        .body(error)
-                        .show();
+                    show_notification(&app, "Update check failed", error);
                 }
             }
         }
@@ -390,8 +399,7 @@ pub fn start_background_update_checker(app: AppHandle, state: Arc<AppState>) {
         tokio::time::sleep(BACKGROUND_INITIAL_DELAY).await;
         loop {
             if app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL).is_none() {
-                let channel =
-                    state.update_channel.lock().map(|g| *g).unwrap_or(UpdateChannel::Stable);
+                let channel = current_update_channel(&state);
                 match check_update_for_app(&app, channel).await {
                     Ok(Some(update)) => {
                         let version = update.version.clone();
@@ -403,12 +411,11 @@ pub fn start_background_update_checker(app: AppHandle, state: Arc<AppState>) {
                         let key = (channel, version.clone());
                         if last_notified.as_ref() != Some(&key) {
                             last_notified = Some(key);
-                            let _ = app
-                                .notification()
-                                .builder()
-                                .title("SyncForge update available")
-                                .body(format!("Version v{version} is ready to install."))
-                                .show();
+                            show_notification(
+                                &app,
+                                "SyncForge update available",
+                                format!("Version v{version} is ready to install."),
+                            );
                         }
                     }
                     Ok(None) => {

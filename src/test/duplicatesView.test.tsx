@@ -25,7 +25,7 @@ vi.mock("../api/duplicates", () => ({
   getDuplicateGroupsPage: vi.fn(),
   getDuplicateMembersPage: vi.fn(),
 }));
-vi.mock("../api/pairs", () => ({ pickFolder: vi.fn() }));
+vi.mock("../api/dialog", () => ({ pickFolder: vi.fn() }));
 
 function job(sequence: number, revision = "r1"): DuplicateScanJob {
   return {

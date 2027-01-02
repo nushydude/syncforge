@@ -1,4 +1,7 @@
+import { formatBytes } from "../../lib/formatBytes";
 import type { SnifferError } from "../../types";
+
+export { formatBytes };
 
 export type SizeUnit = "B" | "KB" | "MB" | "GB";
 
@@ -13,22 +16,6 @@ export function toByteString(raw: string, unit: SizeUnit): string | undefined {
   const digits = raw.replace(/\D/g, "");
   if (!digits) return undefined;
   return (BigInt(digits) * UNIT_MULTIPLIER[unit]).toString();
-}
-
-export function formatBytes(value: string): string {
-  const bytes = BigInt(value);
-  if (bytes < 1024n) return `${bytes.toLocaleString()} B`;
-  const units = ["KB", "MB", "GB", "TB", "PB", "EB"];
-  let divisor = 1024n;
-  let unit = 0;
-  while (bytes >= divisor * 1024n && unit < units.length - 1) {
-    divisor *= 1024n;
-    unit += 1;
-  }
-  const tenths = (bytes * 10n) / divisor;
-  return tenths >= 100n
-    ? `${(tenths / 10n).toLocaleString()} ${units[unit]}`
-    : `${tenths / 10n}.${tenths % 10n} ${units[unit]}`;
 }
 
 export const formatCount = (value: string | null): string =>

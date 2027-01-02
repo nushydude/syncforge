@@ -42,37 +42,7 @@ pub(super) fn identity(path: &Path) -> std::io::Result<String> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    windows_file_id(&file)
-}
-
-#[cfg(windows)]
-fn windows_file_id(file: &std::fs::File) -> std::io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
-    };
-    let mut info = FILE_ID_INFO::default();
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0
-    {
-        // Preserve the full identifier on volumes that provide 128-bit file IDs.
-        return Ok(format!("{:x}:{:02x?}", info.VolumeSerialNumber, info.FileId.Identifier));
-    }
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(format!(
-        "{:x}:{:08x}{:08x}",
-        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-    ))
+    crate::fs_identity::windows_file_id_string(&file)
 }
 #[cfg(unix)]
 pub(super) fn identity(path: &Path) -> std::io::Result<String> {
@@ -110,7 +80,7 @@ pub(super) fn fingerprint(path: &Path) -> std::io::Result<String> {
     }
     Ok(format!(
         "{}:{}:{}:{}",
-        windows_file_id(&file)?,
+        crate::fs_identity::windows_file_id_string(&file)?,
         meta.len(),
         basic.LastWriteTime,
         basic.ChangeTime

@@ -32,38 +32,6 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(windows)]
-fn windows_handle_file_id(file: &File) -> Option<(u64, [u8; 16])> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
-    };
-    let mut id_info = FILE_ID_INFO::default();
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&mut id_info as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0
-        && id_info.FileId.Identifier.iter().any(|&b| b != 0)
-    {
-        return Some((id_info.VolumeSerialNumber, id_info.FileId.Identifier));
-    }
-    let mut basic = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut basic) } != 0
-        && (basic.nFileIndexHigh != 0 || basic.nFileIndexLow != 0)
-    {
-        let mut bytes = [0u8; 16];
-        bytes[..4].copy_from_slice(&basic.nFileIndexHigh.to_le_bytes());
-        bytes[4..8].copy_from_slice(&basic.nFileIndexLow.to_le_bytes());
-        return Some((basic.dwVolumeSerialNumber as u64, bytes));
-    }
-    None
-}
-
-#[cfg(windows)]
 fn file_attribute_tag(
     file: &File,
 ) -> Option<windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO> {
@@ -88,7 +56,7 @@ fn reopen_cloud_placeholder(path: &Path, probe: File, tag_supported: bool) -> io
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
-    let expected_id = windows_handle_file_id(&probe);
+    let expected_id = crate::fs_identity::windows_file_id_raw(&probe);
     drop(probe);
     let hydrated = File::open(path)?;
     if tag_supported {
@@ -108,7 +76,7 @@ fn reopen_cloud_placeholder(path: &Path, probe: File, tag_supported: bool) -> io
         return Err(io::Error::other("not a regular file"));
     }
     if let Some(expected) = expected_id {
-        if windows_handle_file_id(&hydrated) != Some(expected) {
+        if crate::fs_identity::windows_file_id_raw(&hydrated) != Some(expected) {
             return Err(io::Error::other(
                 "file identity changed while reopening cloud placeholder",
             ));

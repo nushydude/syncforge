@@ -382,19 +382,23 @@ pub(super) fn validate_action_precondition(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SideCheck<'a> {
+    root: &'a Path,
+    expected: Option<&'a FileEntry>,
+    renames: &'a [(String, String)],
+    explicit_disk: Option<&'a str>,
+}
+
 fn validate_side_precondition(
-    root: &Path,
-    expected: Option<&FileEntry>,
-    renames: &[(String, String)],
+    side: SideCheck<'_>,
     phase: PreconditionPhase,
-    explicit_disk: Option<&str>,
     path: &str,
     label: &str,
     budget: &mut ValidationBudget<'_>,
 ) -> Result<(), PreconditionError> {
-    let disk = disk_path_for_validation(path, expected, renames, phase, explicit_disk);
-    validate_precondition_at_disk_path(root, expected, &disk, path, label, budget)
+    let disk =
+        disk_path_for_validation(path, side.expected, side.renames, phase, side.explicit_disk);
+    validate_precondition_at_disk_path(side.root, side.expected, &disk, path, label, budget)
 }
 
 pub(super) fn validate_action_precondition_in_phase(
@@ -430,21 +434,25 @@ pub(super) fn validate_action_precondition_in_phase(
                 )
             };
             validate_side_precondition(
-                src_root,
-                src_map.get(path).copied(),
-                src_renames,
+                SideCheck {
+                    root: src_root,
+                    expected: src_map.get(path).copied(),
+                    renames: src_renames,
+                    explicit_disk: None,
+                },
                 phase,
-                None,
                 path,
                 "source",
                 budget,
             )?;
             validate_side_precondition(
-                dst_root,
-                dst_map.get(path).copied(),
-                dst_renames,
+                SideCheck {
+                    root: dst_root,
+                    expected: dst_map.get(path).copied(),
+                    renames: dst_renames,
+                    explicit_disk: None,
+                },
                 phase,
-                None,
                 path,
                 "target",
                 budget,
@@ -476,21 +484,20 @@ pub(super) fn validate_action_precondition_in_phase(
                 };
             let expected = del_map.get(path).copied();
             validate_side_precondition(
-                del_root,
-                expected,
-                del_renames,
+                SideCheck { root: del_root, expected, renames: del_renames, explicit_disk: None },
                 phase,
-                None,
                 path,
                 "delete target",
                 budget,
             )?;
             validate_side_precondition(
-                opp_root,
-                opp_map.get(path).copied(),
-                opp_renames,
+                SideCheck {
+                    root: opp_root,
+                    expected: opp_map.get(path).copied(),
+                    renames: opp_renames,
+                    explicit_disk: None,
+                },
                 phase,
-                None,
                 path,
                 "opposite side",
                 budget,
@@ -514,11 +521,8 @@ pub(super) fn validate_action_precondition_in_phase(
                 (right_root, &index.right_renames)
             };
             validate_side_precondition(
-                root,
-                None,
-                renames,
+                SideCheck { root, expected: None, renames, explicit_disk: None },
                 phase,
-                None,
                 path,
                 "directory target",
                 budget,
@@ -531,11 +535,13 @@ pub(super) fn validate_action_precondition_in_phase(
                 (right_root, &index.right, &index.right_renames)
             };
             validate_side_precondition(
-                root,
-                map.get(path.as_str()).copied(),
-                renames,
+                SideCheck {
+                    root,
+                    expected: map.get(path.as_str()).copied(),
+                    renames,
+                    explicit_disk: Some(from.as_str()),
+                },
                 phase,
-                Some(from.as_str()),
                 path,
                 "rename source",
                 budget,
@@ -543,21 +549,25 @@ pub(super) fn validate_action_precondition_in_phase(
         }
         SyncAction::Conflict { .. } => {
             validate_side_precondition(
-                left_root,
-                index.left.get(path).copied(),
-                &index.left_renames,
+                SideCheck {
+                    root: left_root,
+                    expected: index.left.get(path).copied(),
+                    renames: &index.left_renames,
+                    explicit_disk: None,
+                },
                 phase,
-                None,
                 path,
                 "conflict source",
                 budget,
             )?;
             validate_side_precondition(
-                right_root,
-                index.right.get(path).copied(),
-                &index.right_renames,
+                SideCheck {
+                    root: right_root,
+                    expected: index.right.get(path).copied(),
+                    renames: &index.right_renames,
+                    explicit_disk: None,
+                },
                 phase,
-                None,
                 path,
                 "conflict source",
                 budget,

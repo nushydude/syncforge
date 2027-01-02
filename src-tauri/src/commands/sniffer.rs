@@ -200,9 +200,8 @@ pub async fn open_sniffer_item(
 
 #[cfg(target_os = "windows")]
 fn show_properties(path: &Path) -> Result<(), SnifferError> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = crate::fs_identity::to_wide_nul(path);
     let result = unsafe {
         SHObjectProperties(
             std::ptr::null_mut(),

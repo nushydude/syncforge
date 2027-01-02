@@ -39,6 +39,25 @@ impl Database {
         let _ = conn.execute_batch(checkpoint);
     }
 
+    /// Converts a database from `auto_vacuum = NONE` to `INCREMENTAL` via one-time `VACUUM`
+    /// when its file size is within `AUTO_VACUUM_MIGRATION_MAX_BYTES`.
+    /// Returns `Ok(true)` if `auto_vacuum` is incremental (or skipped due to size),
+    /// or `Err` if `VACUUM` itself failed.
+    pub(crate) fn ensure_incremental_auto_vacuum(
+        conn: &Connection,
+        db_path: &Path,
+    ) -> std::result::Result<(), rusqlite::Error> {
+        let auto_vacuum: i64 =
+            conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
+        if auto_vacuum != 2 {
+            let db_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(u64::MAX);
+            if db_bytes <= AUTO_VACUUM_MIGRATION_MAX_BYTES {
+                conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
         let exists: bool = conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
@@ -241,21 +260,10 @@ impl Database {
         // *before* advancing user_version=2 so transient VACUUM failures (e.g. low disk)
         // retry cleanly on the next startup while the already-empty deletes stay instant.
         // Databases > 256 MiB intentionally skip startup VACUUM and reclaim via WAL truncation.
-        let auto_vacuum: i64 =
-            self.conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
-        if auto_vacuum != 2 {
-            let db_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-            if db_bytes <= AUTO_VACUUM_MIGRATION_MAX_BYTES {
-                if let Err(err) =
-                    self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-                {
-                    eprintln!(
-                        "SyncForge: deferring v2 auto_vacuum conversion after VACUUM error: {err}"
-                    );
-                    Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET, true);
-                    return Ok(());
-                }
-            }
+        if let Err(err) = Self::ensure_incremental_auto_vacuum(&self.conn, path) {
+            eprintln!("SyncForge: deferring v2 auto_vacuum conversion after VACUUM error: {err}");
+            Self::reclaim_sqlite_pages(&self.conn, IDLE_RECLAIM_PAGE_BUDGET, true);
+            return Ok(());
         }
 
         self.conn.execute_batch("PRAGMA user_version = 2;")?;

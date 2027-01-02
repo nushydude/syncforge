@@ -5,7 +5,7 @@ import { getErrorMessage } from "../../lib/errorMessage";
 import {
   downloadAndInstallChannelUpdate,
   updateChannelLabel,
-} from "../../services/updateService";
+} from "../../api/updates";
 import { updateAppSettings } from "../../store/settingsStore";
 import type { ConflictPolicy, UpdateChannel } from "../../types";
 import { checkUpdateChannelMetadata } from "../updates/updateHelpers";

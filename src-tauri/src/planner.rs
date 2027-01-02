@@ -13,7 +13,7 @@ use crate::models::{FileEntry, FolderPair, SyncAction, SyncBaseline, SyncPlan};
 use crate::path_normalization;
 use crate::scanner::{
     apply_renames_to_path, assert_destructive_scan_allowed, reconcile_name_mapping_cancellable,
-    scan_directory_observed, CaseRenameSide, ScanIntegrity,
+    scan_directory_observed, CaseRenameSide, ReconcileSides, ScanIntegrity,
 };
 use crate::state::{HeavyJobKind, HeavyJobPermit, WorkCoordinator, WorkRequest};
 
@@ -153,10 +153,12 @@ fn build_preview_inner(
     assert_destructive_scan_allowed(pair.mode, &left_scan, &right_scan)?;
     on_scan("reconciling", 0, "");
     let reconciled = reconcile_name_mapping_cancellable(
-        Path::new(&left_path),
-        Path::new(&right_path),
-        &left_scan.entries,
-        &right_scan.entries,
+        ReconcileSides {
+            left_root: Path::new(&left_path),
+            right_root: Path::new(&right_path),
+            left: &left_scan.entries,
+            right: &right_scan.entries,
+        },
         pair.mode,
         pair.conflict_policy,
         &pair.filters,
@@ -185,7 +187,6 @@ fn build_preview_inner(
         &reconciled.left_entries,
         &reconciled.right_entries,
         baseline,
-        scan,
         DiffOptions {
             left_root: Some(Path::new(&left_path).to_path_buf()),
             right_root: Some(Path::new(&right_path).to_path_buf()),
@@ -195,6 +196,7 @@ fn build_preview_inner(
                 .then_some(left_renames_planned.as_slice()),
             right_renames: (!right_renames_planned.is_empty())
                 .then_some(right_renames_planned.as_slice()),
+            scan,
             cancel: Some(cancel),
             hash_progress: Some(Box::new(|files, path: &str| {
                 on_scan("comparing", files, path);

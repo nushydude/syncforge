@@ -39,6 +39,8 @@ pub struct DiffOptions<'a> {
     pub left_renames: Option<&'a [(String, String)]>,
     /// Planned case-only renames `(from, to)` on the right side, used to project deleted baseline entries.
     pub right_renames: Option<&'a [(String, String)]>,
+    /// Scan warnings and skipped-entry counters captured during directory traversal.
+    pub scan: ScanIntegrity,
 }
 
 impl std::fmt::Debug for DiffOptions<'_> {
@@ -69,6 +71,7 @@ impl Default for DiffOptions<'_> {
             right_disk_paths: None,
             left_renames: None,
             right_renames: None,
+            scan: ScanIntegrity::default(),
         }
     }
 }
@@ -105,7 +108,6 @@ struct DiffContext<'a> {
     hash_progress: RefCell<Option<HashProgress<'a>>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_sync_plan(
     pair_id: &str,
     mode: SyncMode,
@@ -113,9 +115,9 @@ pub fn build_sync_plan(
     left: &[FileEntry],
     right: &[FileEntry],
     baseline: Option<&SyncBaseline>,
-    scan: ScanIntegrity,
     mut diff_options: DiffOptions<'_>,
 ) -> SyncPlan {
+    let scan = std::mem::take(&mut diff_options.scan);
     let hash_progress = diff_options.hash_progress.take();
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

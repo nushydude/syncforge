@@ -103,14 +103,7 @@ impl SnifferService {
             "DELETE FROM pending_directories WHERE scan_id NOT IN (SELECT id FROM scans)",
             [],
         )?;
-        let auto_vacuum: i64 =
-            conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0)).unwrap_or(0);
-        if auto_vacuum != 2 {
-            let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(u64::MAX);
-            if db_bytes <= 256 * 1024 * 1024 {
-                let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
-            }
-        }
+        let _ = crate::persistence::Database::ensure_incremental_auto_vacuum(&conn, &db_path);
         crate::persistence::Database::reclaim_sqlite_pages(&conn, 16_384, true);
         let has_scans: bool =
             conn.query_row("SELECT EXISTS(SELECT 1 FROM scans)", [], |row| row.get(0))?;
@@ -409,9 +402,12 @@ impl SnifferService {
                     count -= 1;
                 }
             }
-            let freelist: i64 =
-                db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap_or(0);
-            if !removed.is_empty() || freelist > 0 {
+            if !removed.is_empty()
+                || db
+                    .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    > 0
+            {
                 crate::persistence::Database::reclaim_sqlite_pages(&db, 16_384, true);
             }
             self.has_scans.store(count > 0, Ordering::Release);

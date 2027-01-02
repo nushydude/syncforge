@@ -1,4 +1,4 @@
-import { checkUpdateChannel } from "../../services/updateService";
+import { checkUpdateChannel } from "../../api/updates";
 import type { UpdateChannel } from "../../types";
 
 export interface UpdateChannelMetadata {

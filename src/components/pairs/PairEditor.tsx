@@ -3,15 +3,14 @@ import {
   PairPreviewResultsView,
 } from "../preview/PairPreviewPanel";
 import { PreviewScanProgress } from "../preview/PreviewScanProgress";
+import { usePairPreview } from "../preview/usePairPreview";
 import { RunProgress } from "../run/RunProgress";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useId, useState } from "react";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
 import {
   cancelEdit,
   deleteSelected,
-  emptyPairPreview,
-  isPreviewRefreshRequired,
   pickFolderForSide,
   saveEditing,
   updateEditing,
@@ -56,21 +55,24 @@ export function PairEditor({
   } = usePairsStore(selectPairEditor);
   const editingId = editing?.id ?? "";
   const {
-    plan: previewPlan,
-    reviewRequired: previewReviewRequired,
-    queued: previewQueued,
-    loading: previewLoading,
-    error: previewError,
-    startedAt: scanStartedAt,
-    scannedEntries,
-    scanSide,
-    scanPath,
-  } = usePairsStore(
-    useCallback(
-      (s: PairsStoreState) => s.previews[editingId] ?? emptyPairPreview,
-      [editingId],
-    ),
-  );
+    preview: {
+      plan: previewPlan,
+      reviewRequired: previewReviewRequired,
+      queued: previewQueued,
+      loading: previewLoading,
+      error: previewError,
+      startedAt: scanStartedAt,
+      scannedEntries,
+      scanSide,
+      scanPath,
+    },
+    showResults,
+    setShowResults,
+    resultsTitleRef,
+    resultsTriggerRef,
+    previewNeedsRefresh,
+    previewIsClean,
+  } = usePairPreview(editingId);
   const {
     busy: runInProgress,
     scanPosition,
@@ -85,30 +87,16 @@ export function PairEditor({
       [editingId],
     ),
   );
-  const [showResults, setShowResults] = useState(false);
   const [rootAttempt, setRootAttempt] = useState<{
     roots: string;
     action: "save" | "preview" | "run";
   }>();
   const rootErrorId = useId();
-  const resultsTitleRef = useRef<HTMLHeadingElement>(null);
-  const resultsTriggerRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    setShowResults(false);
-  }, [editing?.id, previewPlan]);
-
-  useEffect(() => {
-    if (showResults) {
-      window.requestAnimationFrame(() => resultsTitleRef.current?.focus());
-    }
-  }, [showResults]);
 
   if (!editing) {
     return null;
   }
 
-  const previewNeedsRefresh = isPreviewRefreshRequired(previewError);
   const isNew = !editing.id;
   const roots = JSON.stringify([
     editing.id,
@@ -126,11 +114,6 @@ export function PairEditor({
     rootAttemptError?.startsWith("Invalid folder pair:")
       ? rootAttemptError
       : undefined;
-  // Warnings still deserve a look, so only a warning-free empty plan is "clean".
-  const previewIsClean =
-    previewPlan !== null &&
-    (previewPlan.actionCount ?? previewPlan.actions.length) === 0 &&
-    (previewPlan.scanWarnings?.length ?? 0) === 0;
 
   return (
     <form
