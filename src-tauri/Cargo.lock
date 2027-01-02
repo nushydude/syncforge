@@ -3881,7 +3881,7 @@ dependencies = [
 
 [[package]]
 name = "syncforge"
-version = "0.16.6"
+version = "0.17.0"
 dependencies = [
  "blake3",
  "chrono",
