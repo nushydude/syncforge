@@ -16,13 +16,14 @@ import {
   updateEditing,
 } from "../../store/pairsStore";
 import type { PairsStoreState } from "../../store/pairsStore";
+import { requestConfirm } from "../../store/dialogStore";
 import {
-  enqueuePairRun,
   cancelPairPreview,
   enqueuePairPreview,
   getPairRun,
   isPairBusy,
   queuePosition,
+  requestPairRun,
 } from "../../store/runStore";
 import type { RunStoreState } from "../../store/runStore";
 import { ConflictPolicySelector } from "./ConflictPolicySelector";
@@ -387,9 +388,11 @@ export function PairEditor({
                 previewReviewRequired
               }
               onClick={() => {
-                if (enqueuePairRun(editing)) {
-                  setRootAttempt({ roots, action: "run" });
-                }
+                void requestPairRun(editing).then((queued) => {
+                  if (queued) {
+                    setRootAttempt({ roots, action: "run" });
+                  }
+                });
               }}
             >
               {runInProgress ? "Queued…" : "Run sync"}
@@ -416,13 +419,16 @@ export function PairEditor({
             className="btn-danger"
             disabled={saving || runInProgress}
             onClick={() => {
-              if (
-                window.confirm(
-                  `Delete pair "${editing.name}"? This cannot be undone.`,
-                )
-              ) {
-                void deleteSelected();
-              }
+              void requestConfirm({
+                title: "Delete folder pair?",
+                message: `Delete pair "${editing.name}"? This cannot be undone.`,
+                confirmLabel: "Delete pair",
+                tone: "danger",
+              }).then((accepted) => {
+                if (accepted) {
+                  void deleteSelected();
+                }
+              });
             }}
           >
             Delete

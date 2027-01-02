@@ -1,11 +1,12 @@
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { formatDisplayPath } from "../../lib/formatPath";
+import { describeCronExpression } from "../../lib/scheduleParsing";
 import { selectPair, startNewPair } from "../../store/pairsStore";
 import type { PairsStoreState } from "../../store/pairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
 import {
-  enqueuePairRuns,
   isRunStatusBusy,
+  requestPairRuns,
   type RunStoreState,
 } from "../../store/runStore";
 import type { PairRunState } from "../../store/runStore";
@@ -99,7 +100,7 @@ export function PairList() {
           type="button"
           className="pair-list-sync-all"
           disabled={queueable.length === 0}
-          onClick={() => enqueuePairRuns(queueable)}
+          onClick={() => void requestPairRuns(queueable)}
         >
           Queue sync for {queueable.length} enabled pair
           {queueable.length === 1 ? "" : "s"}
@@ -132,7 +133,12 @@ export function PairList() {
             : isBgActive
               ? "running"
               : run?.status;
-          const watchStatus = watchHealth[pair.id]?.status;
+          const watchInfo = watchHealth[pair.id];
+          const watchStatus = watchInfo?.status;
+          const scheduleSummary =
+            pair.enabled && pair.scheduleEnabled && pair.scheduleCron
+              ? describeCronExpression(pair.scheduleCron)
+              : null;
           const displayPaths = `${formatDisplayPath(pair.leftPath)} ↔ ${formatDisplayPath(pair.rightPath)}`;
           return (
             <li key={pair.id}>
@@ -152,26 +158,40 @@ export function PairList() {
                     >
                       {badge}
                     </span>
-                  ) : pair.enabled && pair.watchEnabled ? (
-                    <span
-                      className={
-                        watchStatus === "degraded"
-                          ? "sf-pill sf-pill-warn"
-                          : "sf-pill sf-pill-success"
-                      }
-                    >
-                      {watchStatus === "degraded" ? "Paused" : "Watching"}
-                    </span>
-                  ) : pair.enabled && pair.scheduleEnabled ? (
-                    <span className="sf-pill">Scheduled</span>
-                  ) : null}
+                  ) : (
+                    <>
+                      {pair.enabled && pair.watchEnabled && (
+                        <span
+                          className={
+                            watchStatus === "degraded"
+                              ? "sf-pill sf-pill-warn"
+                              : "sf-pill sf-pill-success"
+                          }
+                          title={
+                            watchStatus === "degraded"
+                              ? watchInfo?.issues.join("; ") ||
+                                "Auto-sync watch paused"
+                              : "Watching both folders for changes"
+                          }
+                        >
+                          {watchStatus === "degraded" ? "Paused" : "Watching"}
+                        </span>
+                      )}
+                      {scheduleSummary && (
+                        <span className="sf-pill" title={scheduleSummary}>
+                          Scheduled
+                        </span>
+                      )}
+                    </>
+                  )}
                 </span>
                 <span className="pair-item-paths" title={displayPaths}>
                   {displayPaths}
                 </span>
                 <span className="pair-item-meta">
                   {pair.mode}
-                  {!pair.enabled && " · disabled"} ·{" "}
+                  {!pair.enabled && " · disabled"}
+                  {scheduleSummary && ` · ${scheduleSummary}`} ·{" "}
                   <LastSyncedText timestamp={lastSyncedAtByPair[pair.id]} />
                 </span>
               </button>

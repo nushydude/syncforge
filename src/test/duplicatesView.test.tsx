@@ -12,6 +12,7 @@ import {
   getDuplicateScan,
   getDuplicateGroupsPage,
   getDuplicateMembersPage,
+  recycleDuplicate,
   revealDuplicate,
 } from "../api/duplicates";
 import type { DuplicateScanJob } from "../types";
@@ -21,6 +22,7 @@ vi.mock("../api/duplicates", () => ({
   startDuplicateScan: vi.fn(),
   resumeDuplicateScan: vi.fn(),
   cancelDuplicateScan: vi.fn(),
+  recycleDuplicate: vi.fn(),
   revealDuplicate: vi.fn(),
   getDuplicateGroupsPage: vi.fn(),
   getDuplicateMembersPage: vi.fn(),
@@ -92,7 +94,7 @@ describe("duplicate result paging", () => {
   });
   it("loads bounded pages and clears selection when switching pages", async () => {
     render(<DuplicatesView />);
-    const box = await screen.findByRole("radio", { name: /^b\s/i });
+    const box = await screen.findByRole("checkbox", { name: /^b\s/i });
     fireEvent.click(box);
     expect(box).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Next files" }));
@@ -130,8 +132,7 @@ describe("duplicate result paging", () => {
   it("sends exactly one reviewed ID to Explorer and describes the request accurately", async () => {
     vi.mocked(revealDuplicate).mockResolvedValue();
     render(<DuplicatesView />);
-    fireEvent.click(await screen.findByRole("radio", { name: /^a\s/i }));
-    fireEvent.click(screen.getByRole("radio", { name: /^b\s/i }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /^b\s/i }));
     fireEvent.click(screen.getByRole("button", { name: "Open in Explorer" }));
     await waitFor(() =>
       expect(revealDuplicate).toHaveBeenCalledWith("j1", "r1", "b"),
@@ -142,12 +143,54 @@ describe("duplicate result paging", () => {
       ),
     ).toBeInTheDocument();
   });
+  it("selects all non-keepers and batch-recycles while keeping the Keeper protected", async () => {
+    vi.mocked(recycleDuplicate).mockResolvedValue();
+    vi.mocked(getDuplicateMembersPage).mockResolvedValue({
+      revision: "r1",
+      groupId: "g1",
+      files: [
+        { id: "a", fingerprint: "v1", name: "a", relativePath: "a", size: 4 },
+        { id: "b", fingerprint: "v2", name: "b", relativePath: "b", size: 4 },
+        { id: "c", fingerprint: "v3", name: "c", relativePath: "c", size: 4 },
+      ],
+      nextCursor: null,
+    });
+    render(<DuplicatesView />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Select non-keepers \(2\)/i }),
+    );
+    expect(screen.getByRole("checkbox", { name: /^a\s/i })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /^b\s/i })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /^c\s/i })).toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "Open in Explorer" }),
+    ).toBeDisabled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move 2 to Recycle Bin" }),
+    );
+    expect(
+      screen.getByRole("dialog", { name: "Move 2 duplicates to Recycle Bin?" }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move to Recycle Bin" }),
+    );
+
+    await waitFor(() => expect(recycleDuplicate).toHaveBeenCalledTimes(2));
+    expect(recycleDuplicate).toHaveBeenNthCalledWith(1, "j1", "r1", "b", "a");
+    expect(recycleDuplicate).toHaveBeenNthCalledWith(2, "j1", "r1", "c", "a");
+    expect(
+      await screen.findByText(
+        /Moved 2 duplicate files to the Recycle Bin\. Keeper copy remains protected\./i,
+      ),
+    ).toBeInTheDocument();
+  });
   it("shows opener failure without claiming the request succeeded", async () => {
     vi.mocked(revealDuplicate).mockRejectedValue(
       "Could not send the Explorer request: unavailable",
     );
     render(<DuplicatesView />);
-    fireEvent.click(await screen.findByRole("radio", { name: /^b\s/i }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /^b\s/i }));
     fireEvent.click(screen.getByRole("button", { name: "Open in Explorer" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not send the Explorer request",

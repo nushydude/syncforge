@@ -15,9 +15,9 @@ import { beginEdit } from "../../store/pairsStore";
 import {
   cancelPairPreview,
   enqueuePairPreview,
-  enqueuePairRun,
   isPairBusy,
   queuePosition,
+  requestPairRun,
 } from "../../store/runStore";
 import type { RunStoreState } from "../../store/runStore";
 import type { FolderPair, SyncMode } from "../../types";
@@ -128,7 +128,7 @@ export function PairDetails({
               type="button"
               className="btn-primary"
               disabled={busy || previewNeedsRefresh || previewReviewRequired}
-              onClick={() => enqueuePairRun(pair)}
+              onClick={() => void requestPairRun(pair)}
             >
               {busy ? "Queued…" : "Run sync"}
             </button>

@@ -10,6 +10,7 @@ interface DuplicatesViewProps {
 
 export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
   const ctrl = useDuplicateScan(externalTarget);
+  const recycleCount = ctrl.recyclableFiles.length;
 
   return (
     <section className="duplicates-view">
@@ -17,8 +18,8 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
         <div>
           <h2>Find duplicate files</h2>
           <p>
-            Scan one folder, review duplicate candidates, and move unwanted
-            copies in Explorer.
+            Scan one folder, review duplicate candidates, and clean up unwanted
+            copies safely.
           </p>
         </div>
       </header>
@@ -69,16 +70,20 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
           cleanupAvailable={ctrl.cleanupAvailable}
           recycledIds={ctrl.recycledIds}
           activeKeeperId={ctrl.activeKeeperId}
-          activeSelectedId={ctrl.activeSelectedId}
-          selectedFile={ctrl.selectedFile}
+          activeSelectedIds={ctrl.activeSelectedIds}
+          eligibleNonKeeperCount={ctrl.eligibleNonKeeperCount}
+          recyclableCount={recycleCount}
           selectedCount={ctrl.selectedCount}
           selectedBytes={ctrl.selectedBytes}
           canRecycleSelected={ctrl.canRecycleSelected}
+          onlyKeeperSelected={ctrl.onlyKeeperSelected}
           onRetryPage={ctrl.retryCurrentPage}
           onSelectGroup={ctrl.selectGroup}
           onGroupCursorChange={ctrl.changeGroupCursor}
           onMemberCursorChange={ctrl.changeMemberCursor}
           onToggleFile={ctrl.togglePath}
+          onSelectAllNonKeepers={ctrl.selectAllNonKeepers}
+          onClearSelection={ctrl.clearSelection}
           onSetKeeper={ctrl.setKeeper}
           onOpenInExplorer={() => void ctrl.openSelectedInExplorer()}
           onRequestRecycle={ctrl.openRecycleModal}
@@ -86,19 +91,25 @@ export function DuplicatesView({ externalTarget }: DuplicatesViewProps = {}) {
       )}
 
       <RecycleConfirmModal
-        open={ctrl.recycleModalOpen && ctrl.selectedFile !== null}
-        title="Move duplicate to Recycle Bin?"
-        description="SyncForge will re-verify live file identity, BLAKE3 content hash, and your protected Keeper copy immediately before moving this duplicate to the Windows Recycle Bin."
+        open={ctrl.recycleModalOpen && recycleCount > 0}
+        title={
+          recycleCount === 1
+            ? "Move duplicate to Recycle Bin?"
+            : `Move ${recycleCount} duplicates to Recycle Bin?`
+        }
+        description="SyncForge will re-verify live file identity, BLAKE3 content hash, and your protected Keeper copy immediately before moving each duplicate to the Windows Recycle Bin."
         metaBadges={
-          ctrl.selectedFile
+          recycleCount > 0
             ? [
-                "Exact content duplicate",
-                formatBytes(ctrl.selectedFile.size),
+                recycleCount === 1
+                  ? "Exact content duplicate"
+                  : `${recycleCount} exact duplicates`,
+                formatBytes(ctrl.recyclableBytes),
                 "Keeper remains protected",
               ]
             : []
         }
-        paths={ctrl.selectedFile ? [ctrl.selectedFile.relativePath] : []}
+        paths={ctrl.recyclableFiles.map((file) => file.relativePath)}
         busy={ctrl.cleaning}
         error={ctrl.recycleError}
         onCancel={ctrl.closeRecycleModal}

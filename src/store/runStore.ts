@@ -14,6 +14,7 @@ import {
 } from "./pairsStore";
 import type { FolderPair, RunPairOptions, RunReport } from "../types";
 import { getAppSettings } from "./settingsStore";
+import { requestConfirm } from "./dialogStore";
 import {
   cancelConflictResolutionWithPump,
   confirmConflictResolutionWithRunner,
@@ -369,6 +370,59 @@ export function enqueuePairRun(pair: FolderPair, skipConfirm = false): boolean {
   runStore.emit();
   pumpQueue();
   return true;
+}
+
+/**
+ * Prompts with the styled in-app confirmation modal when `confirmBeforeRun` is enabled,
+ * then queues the pair for syncing.
+ */
+export async function requestPairRun(pair: FolderPair): Promise<boolean> {
+  if (!canQueuePairRun(pair)) return false;
+  const settings = getAppSettings();
+  if (settings.confirmBeforeRun) {
+    const state = runStore.getState();
+    const position = state.activePairId !== null ? state.queue.length + 1 : 0;
+    const message =
+      position > 0
+        ? `Queue sync for "${pair.name}"? It will start after ${position} run${
+            position === 1 ? "" : "s"
+          } ahead of it.`
+        : `Start sync for "${pair.name}"?`;
+    const accepted = await requestConfirm({
+      title: position > 0 ? "Queue sync?" : "Start sync?",
+      message,
+      confirmLabel: position > 0 ? "Queue sync" : "Start sync",
+    });
+    if (!accepted) return false;
+  }
+  return enqueuePairRun(pair, true);
+}
+
+/**
+ * Prompts once for a batch of pairs when `confirmBeforeRun` is enabled, then queues them.
+ */
+export async function requestPairRuns(pairs: FolderPair[]): Promise<number> {
+  const startable = pairs.filter(canQueuePairRun);
+  if (startable.length === 0) return 0;
+  const settings = getAppSettings();
+  if (settings.confirmBeforeRun) {
+    const names = startable.map((pair) => pair.name).join(", ");
+    const accepted = await requestConfirm({
+      title: `Queue sync for ${startable.length} pair${startable.length === 1 ? "" : "s"}?`,
+      message: `Queue sync for ${startable.length} pair${
+        startable.length === 1 ? "" : "s"
+      } (${names})? They run one at a time.`,
+      confirmLabel: "Queue all",
+    });
+    if (!accepted) return 0;
+  }
+  let queued = 0;
+  for (const pair of startable) {
+    if (enqueuePairRun(pair, true)) {
+      queued += 1;
+    }
+  }
+  return queued;
 }
 
 /**
