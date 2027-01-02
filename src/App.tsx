@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import "./App.css";
+import { AppDialogHost } from "./components/common/AppDialogHost";
 import { RunConflictDialog } from "./components/conflicts/RunConflictDialog";
 import { HistoryView } from "./components/history/HistoryView";
 import { PairsPanel } from "./components/pairs/PairsPanel";
@@ -409,6 +410,8 @@ function App() {
       <AppStatusBar />
 
       <UpdateNotification />
+
+      <AppDialogHost />
 
       {showConflict && (
         <RunConflictDialog

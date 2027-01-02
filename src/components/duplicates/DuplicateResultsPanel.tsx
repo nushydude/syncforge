@@ -1,5 +1,4 @@
 import type {
-  DuplicateFile,
   DuplicateGroupsPage,
   DuplicateMembersPage,
   DuplicateResultSummary,
@@ -18,16 +17,20 @@ interface DuplicateResultsPanelProps {
   cleanupAvailable: boolean;
   recycledIds: ReadonlySet<string>;
   activeKeeperId: string | null;
-  activeSelectedId: string | null;
-  selectedFile: DuplicateFile | null;
+  activeSelectedIds: ReadonlySet<string>;
+  eligibleNonKeeperCount: number;
+  recyclableCount: number;
   selectedCount: number;
   selectedBytes: number;
   canRecycleSelected: boolean;
+  onlyKeeperSelected: boolean;
   onRetryPage: () => void;
   onSelectGroup: (groupId: string) => void;
   onGroupCursorChange: (nextCursor: number) => void;
   onMemberCursorChange: (nextCursor: number) => void;
   onToggleFile: (itemId: string) => void;
+  onSelectAllNonKeepers: () => void;
+  onClearSelection: () => void;
   onSetKeeper: (groupId: string, itemId: string) => void;
   onOpenInExplorer: () => void;
   onRequestRecycle: () => void;
@@ -45,16 +48,20 @@ export function DuplicateResultsPanel({
   cleanupAvailable,
   recycledIds,
   activeKeeperId,
-  activeSelectedId,
-  selectedFile,
+  activeSelectedIds,
+  eligibleNonKeeperCount,
+  recyclableCount,
   selectedCount,
   selectedBytes,
   canRecycleSelected,
+  onlyKeeperSelected,
   onRetryPage,
   onSelectGroup,
   onGroupCursorChange,
   onMemberCursorChange,
   onToggleFile,
+  onSelectAllNonKeepers,
+  onClearSelection,
   onSetKeeper,
   onOpenInExplorer,
   onRequestRecycle,
@@ -154,6 +161,28 @@ export function DuplicateResultsPanel({
                     Use Open in Explorer to inspect before removing.
                   </p>
                 )}
+                {result.mode === "hash" && cleanupAvailable && (
+                  <div className="duplicate-group-toolbar">
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      disabled={cleaning || eligibleNonKeeperCount === 0}
+                      onClick={onSelectAllNonKeepers}
+                    >
+                      Select non-keepers ({eligibleNonKeeperCount})
+                    </button>
+                    {selectedCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        disabled={cleaning}
+                        onClick={onClearSelection}
+                      >
+                        Clear selection
+                      </button>
+                    )}
+                  </div>
+                )}
                 <ul className="duplicate-file-list">
                   {memberPage.files.map((file) => {
                     const isRecycled = Boolean(
@@ -168,10 +197,10 @@ export function DuplicateResultsPanel({
                       <li key={file.id ?? file.relativePath}>
                         <label className="duplicate-file-row">
                           <input
-                            type="radio"
-                            name="duplicate-file-selection"
+                            type="checkbox"
                             checked={
-                              Boolean(file.id) && activeSelectedId === file.id
+                              Boolean(file.id) &&
+                              activeSelectedIds.has(file.id!)
                             }
                             onChange={() => file.id && onToggleFile(file.id)}
                             disabled={
@@ -242,11 +271,16 @@ export function DuplicateResultsPanel({
           <span>
             {selectedCount} selected - {formatBytes(selectedBytes)}
           </span>
-          <div style={{ display: "flex", gap: "0.5rem" }}>
+          <div className="duplicate-selection-actions">
             <button
               type="button"
               onClick={onOpenInExplorer}
-              disabled={cleaning}
+              disabled={cleaning || selectedCount !== 1}
+              title={
+                selectedCount !== 1
+                  ? "Select a single file to open in Explorer"
+                  : undefined
+              }
             >
               {cleaning ? "Opening..." : "Open in Explorer"}
             </button>
@@ -256,13 +290,15 @@ export function DuplicateResultsPanel({
                 className="btn-danger-soft"
                 disabled={cleaning || !canRecycleSelected}
                 title={
-                  selectedFile?.id === activeKeeperId
+                  onlyKeeperSelected
                     ? "Protected Keeper copy cannot be recycled"
                     : undefined
                 }
                 onClick={onRequestRecycle}
               >
-                Move to Recycle Bin
+                {recyclableCount > 1
+                  ? `Move ${recyclableCount} to Recycle Bin`
+                  : "Move to Recycle Bin"}
               </button>
             )}
           </div>

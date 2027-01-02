@@ -28,7 +28,9 @@ export function useDuplicateScan(
   const lastExternalNonce = useRef<number | null>(null);
   const [mode, setMode] = useState<DuplicateMatchMode>("hash");
   const [job, setJob] = useState<DuplicateScanJob | null>(null);
-  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [selectedScope, setSelectedScope] = useState("");
   const [keeperByGroup, setKeeperByGroup] = useState<Record<string, string>>(
     {},
@@ -192,7 +194,7 @@ export function useDuplicateScan(
     !!result?.cleanupAvailable && job?.status === "completed";
 
   useEffect(() => {
-    setSelectedFileId(null);
+    setSelectedFileIds(new Set());
     setRecycledIds(new Set());
     setKeeperByGroup({});
     setRecycleModalOpen(false);
@@ -215,7 +217,7 @@ export function useDuplicateScan(
         setGroupPage(page);
         setActiveGroup(page.groups[0]?.id ?? null);
         setMemberCursor(0);
-        setSelectedFileId(null);
+        setSelectedFileIds(new Set());
       })
       .catch((e) => {
         if (active) setPageError(getErrorMessage(e));
@@ -238,7 +240,7 @@ export function useDuplicateScan(
       .then((page) => {
         if (active) {
           setMemberPage(page);
-          setSelectedFileId(null);
+          setSelectedFileIds(new Set());
         }
       })
       .catch((e) => {
@@ -260,8 +262,11 @@ export function useDuplicateScan(
   const cancelling = scanning && job.cancelRequested;
   const selectionScope = `${job?.id ?? ""}:${result?.revision ?? ""}:${activeGroup ?? ""}:${memberCursor}`;
   const selectionValid = selectedScope === selectionScope;
-  const activeSelectedId = selectionValid ? selectedFileId : null;
-  const selectedCount = activeSelectedId ? 1 : 0;
+
+  const activeSelectedIds = useMemo(
+    () => (selectionValid ? selectedFileIds : new Set<string>()),
+    [selectionValid, selectedFileIds],
+  );
 
   const activeKeeperId = useMemo(() => {
     if (!activeGroup) return null;
@@ -273,18 +278,60 @@ export function useDuplicateScan(
     return firstLive?.id ?? null;
   }, [activeGroup, keeperByGroup, memberPage, recycledIds]);
 
-  const selectedFile = useMemo(() => {
-    if (!activeSelectedId || !memberPage) return null;
-    return memberPage.files.find((f) => f.id === activeSelectedId) ?? null;
-  }, [activeSelectedId, memberPage]);
-  const selectedBytes = selectedFile?.size ?? 0;
+  const selectedFiles = useMemo(() => {
+    if (activeSelectedIds.size === 0 || !memberPage) return [];
+    return memberPage.files.filter(
+      (f) => Boolean(f.id) && activeSelectedIds.has(f.id!),
+    );
+  }, [activeSelectedIds, memberPage]);
 
-  const canRecycleSelected =
-    Boolean(result?.mode === "hash") &&
-    cleanupAvailable &&
-    Boolean(selectedFile?.id) &&
-    selectedFile?.id !== activeKeeperId &&
-    !recycledIds.has(selectedFile?.id ?? "");
+  const selectedCount = selectedFiles.length;
+  const selectedBytes = useMemo(
+    () => selectedFiles.reduce((sum, file) => sum + file.size, 0),
+    [selectedFiles],
+  );
+
+  const recyclableFiles = useMemo(() => {
+    if (result?.mode !== "hash" || !cleanupAvailable) return [];
+    return selectedFiles.filter(
+      (file) =>
+        Boolean(file.id) &&
+        file.id !== activeKeeperId &&
+        !recycledIds.has(file.id!),
+    );
+  }, [
+    result?.mode,
+    cleanupAvailable,
+    selectedFiles,
+    activeKeeperId,
+    recycledIds,
+  ]);
+
+  const recyclableBytes = useMemo(
+    () => recyclableFiles.reduce((sum, file) => sum + file.size, 0),
+    [recyclableFiles],
+  );
+
+  const eligibleNonKeeperIds = useMemo(() => {
+    if (result?.mode !== "hash" || !cleanupAvailable || !memberPage) return [];
+    return memberPage.files
+      .filter(
+        (file) =>
+          Boolean(file.id) &&
+          Boolean(file.fingerprint) &&
+          file.id !== activeKeeperId &&
+          !recycledIds.has(file.id!),
+      )
+      .map((file) => file.id!);
+  }, [result?.mode, cleanupAvailable, memberPage, activeKeeperId, recycledIds]);
+
+  const canRecycleSelected = recyclableFiles.length > 0;
+  const singleSelectedFile =
+    selectedFiles.length === 1 ? selectedFiles[0] : null;
+  const onlyKeeperSelected =
+    selectedFiles.length > 0 &&
+    recyclableFiles.length === 0 &&
+    selectedFiles.every((file) => file.id === activeKeeperId);
 
   async function scan() {
     const trimmedRoot = root.trim();
@@ -294,7 +341,7 @@ export function useDuplicateScan(
     }
     setError(null);
     setHandoffMessage(null);
-    setSelectedFileId(null);
+    setSelectedFileIds(new Set());
     try {
       const nextJob = await startDuplicateScan(trimmedRoot, mode);
       acceptJob(nextJob);
@@ -306,7 +353,7 @@ export function useDuplicateScan(
   async function resume() {
     if (!job) return;
     setError(null);
-    setSelectedFileId(null);
+    setSelectedFileIds(new Set());
     try {
       const nextJob = await resumeDuplicateScan(job.id);
       acceptJob(nextJob);
@@ -336,23 +383,46 @@ export function useDuplicateScan(
 
   function togglePath(itemId: string) {
     setSelectedScope(selectionScope);
-    setSelectedFileId((current) =>
-      selectionValid && current === itemId ? null : itemId,
-    );
+    setSelectedFileIds((current) => {
+      const base = selectionValid ? new Set(current) : new Set<string>();
+      if (result?.mode !== "hash") {
+        return base.has(itemId) ? new Set() : new Set([itemId]);
+      }
+      if (base.has(itemId)) {
+        base.delete(itemId);
+      } else {
+        base.add(itemId);
+      }
+      return base;
+    });
+  }
+
+  function selectAllNonKeepers() {
+    setSelectedScope(selectionScope);
+    setSelectedFileIds(new Set(eligibleNonKeeperIds));
+  }
+
+  function clearSelection() {
+    setSelectedFileIds(new Set());
   }
 
   async function openSelectedInExplorer() {
-    if (!result?.revision || !job || !cleanupAvailable || !activeSelectedId)
+    if (
+      !result?.revision ||
+      !job ||
+      !cleanupAvailable ||
+      !singleSelectedFile?.id
+    )
       return;
     setCleaning(true);
     setError(null);
     setHandoffMessage(null);
     try {
-      await revealDuplicate(job.id, result.revision, activeSelectedId);
+      await revealDuplicate(job.id, result.revision, singleSelectedFile.id);
       setHandoffMessage(
         "Explorer request sent. Find and review the file there before removing it.",
       );
-      setSelectedFileId(null);
+      setSelectedFileIds(new Set());
     } catch (handoffError) {
       setError(getErrorMessage(handoffError));
     } finally {
@@ -361,24 +431,45 @@ export function useDuplicateScan(
   }
 
   async function confirmRecycleSelected() {
-    if (!result?.revision || !job || !selectedFile?.id || !canRecycleSelected) {
+    if (!result?.revision || !job || recyclableFiles.length === 0) {
       return;
     }
-    const targetId = selectedFile.id;
+    const targets = [...recyclableFiles];
     setCleaning(true);
     setRecycleError(null);
     setError(null);
     setHandoffMessage(null);
+    const recycledNow: string[] = [];
     try {
-      await recycleDuplicate(job.id, result.revision, targetId, activeKeeperId);
-      setRecycledIds((prev) => new Set(prev).add(targetId));
-      setSelectedFileId(null);
+      for (const target of targets) {
+        if (!target.id) continue;
+        await recycleDuplicate(
+          job.id,
+          result.revision,
+          target.id,
+          activeKeeperId,
+        );
+        recycledNow.push(target.id);
+        setRecycledIds((prev) => new Set(prev).add(target.id!));
+        setSelectedFileIds((prev) => {
+          const next = new Set(prev);
+          next.delete(target.id!);
+          return next;
+        });
+      }
       setRecycleModalOpen(false);
       setHandoffMessage(
-        `Moved “${selectedFile.relativePath}” to the Recycle Bin. Keeper copy remains protected.`,
+        targets.length === 1
+          ? `Moved “${targets[0].relativePath}” to the Recycle Bin. Keeper copy remains protected.`
+          : `Moved ${targets.length} duplicate files to the Recycle Bin. Keeper copy remains protected.`,
       );
     } catch (err) {
-      setRecycleError(getErrorMessage(err));
+      const detail = getErrorMessage(err);
+      setRecycleError(
+        recycledNow.length > 0
+          ? `Moved ${recycledNow.length} of ${targets.length} before an error: ${detail}`
+          : detail,
+      );
     } finally {
       setCleaning(false);
     }
@@ -407,11 +498,15 @@ export function useDuplicateScan(
     pageError,
     recycledIds,
     activeKeeperId,
-    activeSelectedId,
-    selectedFile,
+    activeSelectedIds,
+    selectedFiles,
+    recyclableFiles,
+    recyclableBytes,
+    eligibleNonKeeperCount: eligibleNonKeeperIds.length,
     selectedCount,
     selectedBytes,
     canRecycleSelected,
+    onlyKeeperSelected,
     recycleModalOpen,
     recycleError,
     scan,
@@ -419,6 +514,8 @@ export function useDuplicateScan(
     cancelScan,
     chooseFolder,
     togglePath,
+    selectAllNonKeepers,
+    clearSelection,
     openSelectedInExplorer,
     confirmRecycleSelected,
     retryCurrentPage: () => setRetryPage((n) => n + 1),
@@ -426,7 +523,7 @@ export function useDuplicateScan(
       setActiveGroup(groupId);
       setMemberCursor(0);
       setMemberPage(null);
-      setSelectedFileId(null);
+      setSelectedFileIds(new Set());
     },
     changeGroupCursor: (nextCursor: number) => {
       setGroupPage(null);
@@ -435,12 +532,17 @@ export function useDuplicateScan(
     },
     changeMemberCursor: (nextCursor: number) => {
       setMemberPage(null);
-      setSelectedFileId(null);
+      setSelectedFileIds(new Set());
       setMemberCursor(nextCursor);
     },
     setKeeper: (groupId: string, itemId: string) => {
       setKeeperByGroup((prev) => ({ ...prev, [groupId]: itemId }));
-      setSelectedFileId((prev) => (prev === itemId ? null : prev));
+      setSelectedFileIds((prev) => {
+        if (!prev.has(itemId)) return prev;
+        const next = new Set(prev);
+        next.delete(itemId);
+        return next;
+      });
     },
     openRecycleModal: () => {
       setRecycleError(null);

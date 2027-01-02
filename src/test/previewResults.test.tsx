@@ -102,6 +102,37 @@ describe("PreviewResults", () => {
     expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
     expect(screen.getByText("file-50.txt")).toBeInTheDocument();
   });
+
+  it("filters preview rows by action kind and path search", () => {
+    render(
+      <PreviewResults
+        plan={{
+          pairId: "pair-1",
+          scannedLeft: 4,
+          scannedRight: 4,
+          actions: [
+            { kind: "copyLeftToRight", path: "docs/report.pdf" },
+            { kind: "deleteRight", path: "old/cache.tmp" },
+            { kind: "skip", path: "docs/ignored.log", reason: "filtered" },
+          ],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete (1)" }));
+    expect(screen.getByText("old/cache.tmp")).toBeInTheDocument();
+    expect(screen.queryByText("docs/report.pdf")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "All (3)" }));
+    fireEvent.change(screen.getByLabelText("Filter preview paths"), {
+      target: { value: "report" },
+    });
+    expect(screen.getByText("docs/report.pdf")).toBeInTheDocument();
+    expect(screen.queryByText("old/cache.tmp")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByText("old/cache.tmp")).toBeInTheDocument();
+  });
 });
 
 describe("PreviewScanProgress", () => {

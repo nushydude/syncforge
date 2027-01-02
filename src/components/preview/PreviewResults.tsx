@@ -7,6 +7,47 @@ import type { FolderPair, PreviewSummary, SyncAction } from "../../types";
 const PAGE_SIZE = 50;
 const BACKEND_PAGE_SIZE = 200;
 
+type ToneFilter =
+  | "all"
+  | "copy"
+  | "delete"
+  | "mkdir"
+  | "rename"
+  | "conflict"
+  | "skip";
+
+const TONE_LABELS: ReadonlyArray<[Exclude<ToneFilter, "all">, string]> = [
+  ["copy", "Copy"],
+  ["delete", "Delete"],
+  ["mkdir", "Folders"],
+  ["rename", "Rename"],
+  ["conflict", "Conflicts"],
+  ["skip", "Skipped"],
+];
+
+function kindToTone(kind: string): Exclude<ToneFilter, "all"> | null {
+  switch (kind) {
+    case "copyLeftToRight":
+    case "copyRightToLeft":
+      return "copy";
+    case "deleteLeft":
+    case "deleteRight":
+      return "delete";
+    case "createDirLeft":
+    case "createDirRight":
+      return "mkdir";
+    case "renameLeft":
+    case "renameRight":
+      return "rename";
+    case "conflict":
+      return "conflict";
+    case "skip":
+      return "skip";
+    default:
+      return null;
+  }
+}
+
 export function PreviewResults({
   plan,
   pair,
@@ -18,15 +59,59 @@ export function PreviewResults({
 }) {
   const [page, setPage] = useState(1);
   const [actions, setActions] = useState<SyncAction[]>(plan.actions);
+  const [toneFilter, setToneFilter] = useState<ToneFilter>("all");
+  const [pathSearch, setPathSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef(0);
-  const rows = useMemo(() => {
+
+  const pageRows = useMemo(() => {
     const visibleActions = plan.planId
       ? actions.slice(0, BACKEND_PAGE_SIZE)
       : actions.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
     return visibleActions.map(formatAction);
   }, [actions, page, plan.planId]);
+
+  const toneCounts = useMemo(() => {
+    const counts: Record<Exclude<ToneFilter, "all">, number> = {
+      copy: 0,
+      delete: 0,
+      mkdir: 0,
+      rename: 0,
+      conflict: 0,
+      skip: 0,
+    };
+    if (plan.actionCounts) {
+      for (const [kind, count] of Object.entries(plan.actionCounts)) {
+        const tone = kindToTone(kind);
+        if (tone) counts[tone] += count;
+      }
+    } else {
+      for (const action of plan.actions) {
+        const tone = kindToTone(action.kind);
+        if (tone) counts[tone] += 1;
+      }
+    }
+    return counts;
+  }, [plan.actionCounts, plan.actions]);
+
+  const trimmedSearch = pathSearch.trim().toLowerCase();
+  const filteredRows = useMemo(() => {
+    return pageRows.filter((row) => {
+      if (toneFilter !== "all" && row.tone !== toneFilter) return false;
+      if (
+        trimmedSearch &&
+        !row.path.toLowerCase().includes(trimmedSearch) &&
+        !row.detail.toLowerCase().includes(trimmedSearch) &&
+        !row.label.toLowerCase().includes(trimmedSearch)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [pageRows, toneFilter, trimmedSearch]);
+
+  const isFiltered = toneFilter !== "all" || trimmedSearch.length > 0;
   const totalActions = plan.actionCount ?? plan.actions.length;
   const pageCount = Math.max(
     1,
@@ -36,6 +121,8 @@ export function PreviewResults({
   useEffect(() => {
     setPage(1);
     setActions(plan.actions);
+    setToneFilter("all");
+    setPathSearch("");
     setLoading(false);
     setError(null);
     return () => {
@@ -114,9 +201,74 @@ export function PreviewResults({
         </p>
       )}
 
-      {rows.length === 0 ? (
+      {totalActions > 0 && (
+        <div className="preview-filter-bar">
+          <div
+            className="preview-filter-chips"
+            role="group"
+            aria-label="Filter by action type"
+          >
+            <button
+              type="button"
+              className={
+                toneFilter === "all" ? "btn-sm btn-secondary" : "btn-sm"
+              }
+              aria-pressed={toneFilter === "all"}
+              onClick={() => setToneFilter("all")}
+            >
+              All ({totalActions})
+            </button>
+            {TONE_LABELS.filter(([tone]) => toneCounts[tone] > 0).map(
+              ([tone, label]) => (
+                <button
+                  key={tone}
+                  type="button"
+                  className={
+                    toneFilter === tone ? "btn-sm btn-secondary" : "btn-sm"
+                  }
+                  aria-pressed={toneFilter === tone}
+                  onClick={() =>
+                    setToneFilter((current) =>
+                      current === tone ? "all" : tone,
+                    )
+                  }
+                >
+                  {label} ({toneCounts[tone]})
+                </button>
+              ),
+            )}
+          </div>
+          <div className="preview-filter-search">
+            <input
+              type="search"
+              aria-label="Filter preview paths"
+              placeholder="Filter paths…"
+              value={pathSearch}
+              onChange={(event) => setPathSearch(event.target.value)}
+            />
+            {isFiltered && (
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() => {
+                  setToneFilter("all");
+                  setPathSearch("");
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {pageRows.length === 0 ? (
         <p className="preview-empty">
           No changes needed — folders are in sync.
+        </p>
+      ) : filteredRows.length === 0 ? (
+        <p className="preview-empty">
+          No actions on this page match your filter.
         </p>
       ) : (
         <div className="preview-results-table-wrap">
@@ -129,7 +281,7 @@ export function PreviewResults({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row, index) => (
+              {filteredRows.map((row, index) => (
                 <tr
                   key={`${row.label}-${row.path}-${index}`}
                   className={`tone-${row.tone}`}

@@ -8,7 +8,9 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FolderSnifferView } from "../components/sniffer/FolderSnifferView";
 import {
+  executeSnifferAction,
   getSnifferSummary,
+  prepareSnifferAction,
   querySnifferEntries,
   refreshSnifferSubtree,
   startSnifferScan,
@@ -359,5 +361,82 @@ describe("FolderSnifferView", () => {
     );
     expect(screen.getByRole("button", { name: "Nested" })).toBeInTheDocument();
     expect(screen.getByText("Page 1")).toBeInTheDocument();
+  });
+
+  it("supports multi-select batch recycle with per-item verification and single refresh", async () => {
+    vi.mocked(startSnifferScan).mockResolvedValue(scan);
+    vi.mocked(querySnifferEntries).mockResolvedValue({
+      rows: rows.slice(0, 3),
+      nextCursor: null,
+      matchCount: "3",
+      matchedBytes: "0",
+      directoryBytes: "0",
+      revision: 3,
+      coverageComplete: true,
+      stale: false,
+    });
+    vi.mocked(prepareSnifferAction)
+      .mockResolvedValueOnce({
+        token: "tok-0",
+        action: "recycle",
+        kind: "file",
+        fullPath: "C:/files/file-0.txt",
+        newPath: null,
+        expiresAt: Date.now() + 60_000,
+      })
+      .mockResolvedValueOnce({
+        token: "tok-1",
+        action: "recycle",
+        kind: "file",
+        fullPath: "C:/files/file-1.txt",
+        newPath: null,
+        expiresAt: Date.now() + 60_000,
+      });
+    vi.mocked(executeSnifferAction)
+      .mockResolvedValueOnce({
+        action: "recycle",
+        path: "C:/files/file-0.txt",
+        newPath: null,
+        staleDirectoryId: "root",
+        warning: null,
+      })
+      .mockResolvedValueOnce({
+        action: "recycle",
+        path: "C:/files/file-1.txt",
+        newPath: null,
+        staleDirectoryId: "root",
+        warning: null,
+      });
+    vi.mocked(refreshSnifferSubtree).mockResolvedValue({
+      ...scan,
+      id: "refresh-2",
+      status: "scanning",
+    });
+
+    render(<FolderSnifferView />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose folder to scan" }),
+    );
+    await screen.findByText("file-0.txt");
+
+    fireEvent.click(screen.getByLabelText("Select file-0.txt"));
+    fireEvent.click(screen.getByLabelText("Select file-1.txt"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Recycle selected (2)" }),
+    );
+
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Move 2 items to Recycle Bin?",
+      }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move to Recycle Bin" }),
+    );
+
+    await waitFor(() => expect(executeSnifferAction).toHaveBeenCalledTimes(2));
+    expect(executeSnifferAction).toHaveBeenNthCalledWith(1, "tok-0");
+    expect(executeSnifferAction).toHaveBeenNthCalledWith(2, "tok-1");
+    expect(refreshSnifferSubtree).toHaveBeenCalledTimes(1);
   });
 });

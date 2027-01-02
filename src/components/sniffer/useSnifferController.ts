@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { pickFolder } from "../../api/dialog";
 import { formatDisplayPath } from "../../lib/formatPath";
+import { requestConfirm, requestPrompt } from "../../store/dialogStore";
 import {
   cancelSnifferScan,
   executeSnifferAction,
@@ -78,10 +79,10 @@ export function useSnifferController(
   const [modifiedTo, setModifiedTo] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [mapHidden, setMapHidden] = useState(false);
-  const [pendingRecycle, setPendingRecycle] = useState<{
-    review: SnifferActionReview;
-    entry: SnifferEntry;
-  } | null>(null);
+  const [pendingRecycle, setPendingRecycle] = useState<
+    Array<{ review: SnifferActionReview; entry: SnifferEntry }>
+  >([]);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [recycleError, setRecycleError] = useState<string | null>(null);
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [pageIndex, setPageIndex] = useState(0);
@@ -500,6 +501,10 @@ export function useSnifferController(
   }, [externalTarget, startScanForPath]);
 
   useEffect(() => {
+    setCheckedIds(new Set());
+  }, [scan?.id, directoryId, pageIndex, page]);
+
+  useEffect(() => {
     setIssues(null);
     setIssuesOpen(false);
     setIssueCursors([undefined]);
@@ -537,18 +542,34 @@ export function useSnifferController(
     adoptCommandScan(next);
   }
 
-  async function executeReviewedAction(
-    token: string,
+  async function executeReviewedActions(
+    items: Array<{ token: string; nodeId?: string }>,
     refreshDirectory: string | null,
+    operation: "rename" | "recycle",
   ) {
     setActionPending(true);
+    const warnings: string[] = [];
+    let succeeded = 0;
     try {
-      const result = await executeSnifferAction(token);
-      setPendingRecycle(null);
+      for (const item of items) {
+        const result = await executeSnifferAction(item.token);
+        succeeded += 1;
+        if (result.warning) warnings.push(result.warning);
+        if (item.nodeId) {
+          setCheckedIds((prev) => {
+            if (!prev.has(item.nodeId!)) return prev;
+            const next = new Set(prev);
+            next.delete(item.nodeId!);
+            return next;
+          });
+        }
+      }
+      setPendingRecycle([]);
       setRecycleError(null);
       setSelected(null);
       setError(null);
-      setMutationWarning(result.warning);
+      const combinedWarning = warnings.length > 0 ? warnings.join(" ") : null;
+      setMutationWarning(combinedWarning);
       setScan((current) =>
         current
           ? { ...current, stale: true, revision: current.revision + 1 }
@@ -561,7 +582,7 @@ export function useSnifferController(
         void startRefresh(refreshDirectory).catch((refreshError) => {
           const detail = errorDetail(refreshError);
           setMutationWarning(
-            [result.warning, `Refresh failed: ${detail.message}`]
+            [combinedWarning, `Refresh failed: ${detail.message}`]
               .filter(Boolean)
               .join(" "),
           );
@@ -569,10 +590,17 @@ export function useSnifferController(
       }
     } catch (nextError) {
       const detail = errorDetail(nextError);
-      if (pendingRecycle) {
-        setRecycleError(detail.message);
+      const msg =
+        succeeded > 0
+          ? `Moved ${succeeded} of ${items.length} before an error: ${detail.message}`
+          : detail.message;
+      if (operation === "recycle") {
+        setRecycleError(msg);
       } else {
         setError({ ...detail, operation: "rename" });
+      }
+      if (succeeded > 0 && refreshDirectory) {
+        void startRefresh(refreshDirectory).catch(() => {});
       }
     } finally {
       setActionPending(false);
@@ -581,10 +609,16 @@ export function useSnifferController(
 
   async function runAction(action: "rename" | "recycle") {
     if (!scan || !selected || actionPending) return;
-    const newName =
+    const rawName =
       action === "rename"
-        ? window.prompt("New name", selected.name)?.trim()
+        ? await requestPrompt({
+            title: "Rename item",
+            label: "New name",
+            defaultValue: selected.name,
+            confirmLabel: "Continue",
+          })
         : undefined;
+    const newName = rawName?.trim();
     if (action === "rename" && !newName) return;
     try {
       const review = await prepareSnifferAction({
@@ -596,17 +630,78 @@ export function useSnifferController(
       });
       if (action === "recycle") {
         setRecycleError(null);
-        setPendingRecycle({ review, entry: selected });
+        setPendingRecycle([{ review, entry: selected }]);
         return;
       }
       const message = `Rename this ${review.kind}?\n\n${formatDisplayPath(review.fullPath)}\n→ ${review.newPath ? formatDisplayPath(review.newPath) : ""}`;
-      if (!window.confirm(message)) return;
-      await executeReviewedAction(
-        review.token,
+      const accepted = await requestConfirm({
+        title: `Rename ${review.kind}?`,
+        message,
+        confirmLabel: "Rename",
+      });
+      if (!accepted) return;
+      await executeReviewedActions(
+        [{ token: review.token, nodeId: selected.nodeId }],
         selected.parentId ?? directoryId,
+        "rename",
       );
     } catch (nextError) {
       setError({ ...errorDetail(nextError), operation: action });
+    }
+  }
+
+  const checkedEntries = useMemo(() => {
+    if (!page || checkedIds.size === 0) return [];
+    return page.rows.filter((row) => checkedIds.has(row.nodeId));
+  }, [page, checkedIds]);
+
+  const checkedTotalBytes = useMemo(
+    () =>
+      checkedEntries
+        .reduce((sum, entry) => sum + BigInt(entry.logicalSize), 0n)
+        .toString(),
+    [checkedEntries],
+  );
+
+  function toggleChecked(nodeId: string) {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  }
+
+  function toggleAllCheckedOnPage() {
+    if (!page) return;
+    const selectable = page.rows
+      .filter((row) => row.kind === "file" || row.kind === "directory")
+      .map((row) => row.nodeId);
+    const allSelected =
+      selectable.length > 0 && selectable.every((id) => checkedIds.has(id));
+    setCheckedIds(allSelected ? new Set() : new Set(selectable));
+  }
+
+  async function prepareBatchRecycle() {
+    if (!scan || checkedEntries.length === 0 || actionPending) return;
+    try {
+      const prepared: Array<{
+        review: SnifferActionReview;
+        entry: SnifferEntry;
+      }> = [];
+      for (const entry of checkedEntries) {
+        const review = await prepareSnifferAction({
+          scanId: scan.id,
+          generationId: scan.generationId,
+          nodeId: entry.nodeId,
+          action: "recycle",
+        });
+        prepared.push({ review, entry });
+      }
+      setRecycleError(null);
+      setPendingRecycle(prepared);
+    } catch (nextError) {
+      setError({ ...errorDetail(nextError), operation: "recycle" });
     }
   }
 
@@ -750,6 +845,13 @@ export function useSnifferController(
     setMapHidden,
     pendingRecycle,
     setPendingRecycle,
+    checkedIds,
+    checkedEntries,
+    checkedTotalBytes,
+    toggleChecked,
+    toggleAllCheckedOnPage,
+    clearChecked: () => setCheckedIds(new Set()),
+    prepareBatchRecycle,
     recycleError,
     setRecycleError,
     cursors,
@@ -783,7 +885,7 @@ export function useSnifferController(
     chooseFolder,
     startRefresh,
     runAction,
-    executeReviewedAction,
+    executeReviewedActions,
     loadIssuePage,
     clearFilters,
     selectTileNode,

@@ -27,11 +27,26 @@
 
 .sniffer-table-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin: 18px 0 8px;
   color: #64748b;
+}
+
+.sniffer-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--sf-text-primary);
+}
+
+.sniffer-check-col {
+  width: 2rem;
+  text-align: center;
 }
 
 .sniffer-table-wrap {

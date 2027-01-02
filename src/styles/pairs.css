@@ -410,6 +410,57 @@
   margin-bottom: 0.75rem;
 }
 
+.filter-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.85rem;
+}
+
+.filter-presets-label {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--sf-text-secondary);
+}
+
+.filter-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.filter-tester {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--sf-border);
+}
+
+.filter-tester label {
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.filter-tester-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.filter-tester-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 0.375rem;
+  background: var(--sf-bg-surface);
+  color: var(--sf-text-primary);
+  font: inherit;
+  font-size: 0.85rem;
+}
+
 .filter-add label {
   display: flex;
   flex-direction: column;

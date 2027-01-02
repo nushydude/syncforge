@@ -399,6 +399,31 @@ html[data-resolved-theme="dark"] {
   margin-top: 0.25rem;
 }
 
+.sf-modal-message {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.sf-modal-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--sf-text-primary);
+}
+
+.sf-modal-input {
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 0.4rem;
+  background: var(--sf-bg-surface);
+  color: var(--sf-text-primary);
+  font: inherit;
+}
+
 /* Narrow-width responsive rail */
 @media (max-width: 860px) {
   .sf-nav-rail {

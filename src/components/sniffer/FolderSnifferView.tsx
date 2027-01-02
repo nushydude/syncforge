@@ -188,6 +188,10 @@ export function FolderSnifferView({
             sortBy={ctrl.sortBy}
             sortDirection={ctrl.sortDirection}
             selected={selected}
+            checkedIds={ctrl.checkedIds}
+            checkedCount={ctrl.checkedEntries.length}
+            checkedTotalBytes={ctrl.checkedTotalBytes}
+            actionPending={ctrl.actionPending}
             pageIndex={ctrl.pageIndex}
             loading={ctrl.loading}
             onRefreshProvisional={() =>
@@ -205,6 +209,10 @@ export function FolderSnifferView({
               else ctrl.setSortBy(key);
             }}
             onSelect={ctrl.setSelected}
+            onToggleChecked={ctrl.toggleChecked}
+            onToggleAllChecked={ctrl.toggleAllCheckedOnPage}
+            onClearChecked={ctrl.clearChecked}
+            onBatchRecycle={() => void ctrl.prepareBatchRecycle()}
             onNavigate={(entry) => void ctrl.navigate(entry)}
             onPrevPage={() => ctrl.setPageIndex((value) => value - 1)}
             onNextPage={() => {
@@ -254,32 +262,58 @@ export function FolderSnifferView({
       )}
 
       <RecycleConfirmModal
-        open={pendingRecycle !== null}
-        title="Move to Recycle Bin?"
-        description="SyncForge will re-verify live item identity immediately before moving this item to the Windows Recycle Bin."
+        open={pendingRecycle.length > 0}
+        title={
+          pendingRecycle.length === 1
+            ? "Move to Recycle Bin?"
+            : `Move ${pendingRecycle.length} items to Recycle Bin?`
+        }
+        description="SyncForge will re-verify live item identity immediately before moving each item to the Windows Recycle Bin."
         metaBadges={
-          pendingRecycle
+          pendingRecycle.length === 1
             ? [
-                pendingRecycle.entry.kind === "directory" ? "Folder" : "File",
-                formatBytes(pendingRecycle.entry.logicalSize),
-                ...(pendingRecycle.entry.kind === "directory"
-                  ? [`${formatCount(pendingRecycle.entry.files)} files`]
+                pendingRecycle[0].entry.kind === "directory"
+                  ? "Folder"
+                  : "File",
+                formatBytes(pendingRecycle[0].entry.logicalSize),
+                ...(pendingRecycle[0].entry.kind === "directory"
+                  ? [`${formatCount(pendingRecycle[0].entry.files)} files`]
                   : []),
               ]
-            : []
+            : pendingRecycle.length > 1
+              ? [
+                  `${pendingRecycle.length} items`,
+                  formatBytes(
+                    pendingRecycle
+                      .reduce(
+                        (sum, item) => sum + BigInt(item.entry.logicalSize),
+                        0n,
+                      )
+                      .toString(),
+                  ),
+                ]
+              : []
         }
-        paths={pendingRecycle ? [pendingRecycle.review.fullPath] : []}
+        paths={pendingRecycle.map((item) => item.review.fullPath)}
         busy={ctrl.actionPending}
         error={ctrl.recycleError}
         onCancel={() => {
-          ctrl.setPendingRecycle(null);
+          ctrl.setPendingRecycle([]);
           ctrl.setRecycleError(null);
         }}
         onConfirm={() => {
-          if (!pendingRecycle) return;
-          void ctrl.executeReviewedAction(
-            pendingRecycle.review.token,
-            pendingRecycle.entry.parentId ?? directoryId,
+          if (pendingRecycle.length === 0) return;
+          const refreshDir =
+            pendingRecycle.length === 1
+              ? (pendingRecycle[0].entry.parentId ?? directoryId)
+              : directoryId;
+          void ctrl.executeReviewedActions(
+            pendingRecycle.map((item) => ({
+              token: item.review.token,
+              nodeId: item.entry.nodeId,
+            })),
+            refreshDir,
+            "recycle",
           );
         }}
       />

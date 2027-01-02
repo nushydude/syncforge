@@ -199,3 +199,35 @@ html[data-resolved-theme="dark"] .preview-eyebrow {
 .preview-table tr.tone-skip td:first-child {
   color: #64748b;
 }
+
+.preview-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.preview-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.preview-filter-search {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.preview-filter-search input {
+  min-width: 11rem;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 0.4rem;
+  background: var(--sf-bg-surface);
+  color: var(--sf-text-primary);
+  font: inherit;
+  font-size: 0.82rem;
+}
