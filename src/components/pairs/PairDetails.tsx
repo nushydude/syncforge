@@ -1,20 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback } from "react";
 import {
   PairPreviewReadyCard,
   PairPreviewResultsView,
 } from "../preview/PairPreviewPanel";
 import { PreviewScanProgress } from "../preview/PreviewScanProgress";
+import { usePairPreview } from "../preview/usePairPreview";
 import { RunProgress } from "../run/RunProgress";
 import { usePairsStore } from "../../hooks/usePairsStore";
 import { useRunStore } from "../../hooks/useRunStore";
 import { CONFLICT_POLICY_LABELS } from "../../lib/conflictPolicy";
 import { formatDisplayPath } from "../../lib/formatPath";
 import type { PairsStoreState } from "../../store/pairsStore";
-import {
-  beginEdit,
-  emptyPairPreview,
-  isPreviewRefreshRequired,
-} from "../../store/pairsStore";
+import { beginEdit } from "../../store/pairsStore";
 import {
   cancelPairPreview,
   enqueuePairPreview,
@@ -56,25 +53,25 @@ export function PairDetails({
   onInspectInSniffer,
   onFindDuplicates,
 }: PairDetailsProps) {
-  const [showResults, setShowResults] = useState(false);
-  const resultsTitleRef = useRef<HTMLHeadingElement>(null);
-  const resultsTriggerRef = useRef<HTMLButtonElement>(null);
   const {
-    plan: previewPlan,
-    reviewRequired: previewReviewRequired,
-    queued: previewQueued,
-    loading: previewLoading,
-    error: previewError,
-    startedAt: scanStartedAt,
-    scannedEntries,
-    scanSide,
-    scanPath,
-  } = usePairsStore(
-    useCallback(
-      (s: PairsStoreState) => s.previews[pair.id] ?? emptyPairPreview,
-      [pair.id],
-    ),
-  );
+    preview: {
+      plan: previewPlan,
+      reviewRequired: previewReviewRequired,
+      queued: previewQueued,
+      loading: previewLoading,
+      error: previewError,
+      startedAt: scanStartedAt,
+      scannedEntries,
+      scanSide,
+      scanPath,
+    },
+    showResults,
+    setShowResults,
+    resultsTitleRef,
+    resultsTriggerRef,
+    previewNeedsRefresh,
+    previewIsClean,
+  } = usePairPreview(pair.id);
   const { busy, scanPosition, watchStatus } = useRunStore(
     useCallback(
       (s: RunStoreState) => ({
@@ -91,23 +88,7 @@ export function PairDetails({
       [pair.id],
     ),
   );
-  const previewNeedsRefresh = isPreviewRefreshRequired(previewError);
   const scanBusy = previewLoading || previewQueued;
-  // Warnings still deserve a look, so only a warning-free empty plan is "clean".
-  const previewIsClean =
-    previewPlan !== null &&
-    (previewPlan.actionCount ?? previewPlan.actions.length) === 0 &&
-    (previewPlan.scanWarnings?.length ?? 0) === 0;
-
-  useEffect(() => {
-    setShowResults(false);
-  }, [pair.id, previewPlan]);
-
-  useEffect(() => {
-    if (showResults) {
-      window.requestAnimationFrame(() => resultsTitleRef.current?.focus());
-    }
-  }, [showResults]);
 
   return (
     <section className="pair-details" aria-labelledby="pair-details-title">

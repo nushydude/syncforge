@@ -5,18 +5,21 @@ use crate::hashing;
 use super::scan::{candidate_abs_path, fingerprint, identity};
 use super::{DuplicateFile, DuplicateMatchMode, DuplicateMembersPage};
 
+struct ReviewedSpec<'a> {
+    root_path: &'a Path,
+    root_identity: &'a str,
+    mode: DuplicateMatchMode,
+    file: &'a DuplicateFile,
+    keeper_item_id: Option<&'a str>,
+    release_target_locks_before_act: bool,
+    stale_verb: &'static str,
+    action_err_prefix: &'static str,
+}
+
 /// Validate the reviewed item and (for exact matches) a still-matching keeper,
 /// holding no-follow handles until the non-mutating handoff has been requested.
-#[allow(clippy::too_many_arguments)]
 fn run_reviewed_with<F, P>(
-    root_path: &Path,
-    root_identity: &str,
-    mode: DuplicateMatchMode,
-    file: &DuplicateFile,
-    keeper_item_id: Option<&str>,
-    release_target_locks_before_act: bool,
-    stale_verb: &str,
-    action_err_prefix: &str,
+    spec: ReviewedSpec<'_>,
     mut page_keepers: P,
     mut act: F,
 ) -> Result<(), String>
@@ -24,23 +27,28 @@ where
     F: FnMut(&Path) -> Result<(), String>,
     P: FnMut(usize) -> Result<DuplicateMembersPage, String>,
 {
+    let stale_verb = spec.stale_verb;
+    let action_err_prefix = spec.action_err_prefix;
     let stale = |reason: String| {
         format!(
             "This file or its matching keeper changed. Scan again before {stale_verb}. ({reason})"
         )
     };
-    validate_relative_path(&file.relative_path).map_err(stale)?;
-    let root = root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
-    let path = candidate_abs_path(&root, &file.relative_path);
+    validate_relative_path(&spec.file.relative_path).map_err(stale)?;
+    let root = spec.root_path.canonicalize().map_err(|e| stale(e.to_string()))?;
+    let path = candidate_abs_path(&root, &spec.file.relative_path);
     let locks = lock_ancestors(&root, &path).map_err(stale)?;
-    if identity(&root).ok().as_deref() != Some(root_identity) {
+    if identity(&root).ok().as_deref() != Some(spec.root_identity) {
         return Err(stale("folder identity changed".into()));
     }
     let target = lock_file(&path).map_err(stale)?;
-    validate_file(&root, &path, file).map_err(stale)?;
-    if mode == DuplicateMatchMode::Hash {
-        let hash =
-            file.hash.as_deref().ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
+    validate_file(&root, &path, spec.file).map_err(stale)?;
+    if spec.mode == DuplicateMatchMode::Hash {
+        let hash = spec
+            .file
+            .hash
+            .as_deref()
+            .ok_or_else(|| stale("reviewed hash is unavailable".into()))?;
         if hashing::hash_file(&path).map_err(|e| stale(e.to_string()))? != hash {
             return Err(stale("file contents changed".into()));
         }
@@ -48,10 +56,10 @@ where
         loop {
             let page = page_keepers(cursor).map_err(stale)?;
             for keeper in page.files {
-                if keeper.id == file.id {
+                if keeper.id == spec.file.id {
                     continue;
                 }
-                if let Some(required_id) = keeper_item_id {
+                if let Some(required_id) = spec.keeper_item_id {
                     if keeper.id.as_deref() != Some(required_id) {
                         continue;
                     }
@@ -67,8 +75,8 @@ where
                         && keeper.hash.as_deref() == Some(hash)
                         && hashing::hash_file(&candidate).ok().as_deref() == Some(hash)
                     {
-                        validate_file(&root, &path, file).map_err(stale)?;
-                        if release_target_locks_before_act {
+                        validate_file(&root, &path, spec.file).map_err(stale)?;
+                        if spec.release_target_locks_before_act {
                             // Release handles on the target before invoking the OS Recycle Bin
                             // operation, while keeping the verified Keeper handle locked.
                             drop(target);
@@ -102,14 +110,16 @@ where
     P: FnMut(usize) -> Result<DuplicateMembersPage, String>,
 {
     run_reviewed_with(
-        root_path,
-        root_identity,
-        mode,
-        file,
-        None,
-        false,
-        "opening it",
-        "Could not send the Explorer request",
+        ReviewedSpec {
+            root_path,
+            root_identity,
+            mode,
+            file,
+            keeper_item_id: None,
+            release_target_locks_before_act: false,
+            stale_verb: "opening it",
+            action_err_prefix: "Could not send the Explorer request",
+        },
         page_keepers,
         reveal,
     )
@@ -142,14 +152,16 @@ where
         }
     }
     run_reviewed_with(
-        root_path,
-        root_identity,
-        mode,
-        file,
-        keeper_item_id,
-        true,
-        "recycling",
-        "Could not move file to Recycle Bin",
+        ReviewedSpec {
+            root_path,
+            root_identity,
+            mode,
+            file,
+            keeper_item_id,
+            release_target_locks_before_act: true,
+            stale_verb: "recycling",
+            action_err_prefix: "Could not move file to Recycle Bin",
+        },
         page_keepers,
         recycle,
     )

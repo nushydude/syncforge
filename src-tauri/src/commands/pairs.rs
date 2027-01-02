@@ -30,9 +30,8 @@ fn validate_pair_paths(left: &str, right: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn list_pairs(state: State<'_, Arc<AppState>>) -> Result<Vec<FolderPair>, String> {
     let state = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || state.db.list_pairs().map_err(|e| e.to_string()))
+    super::run_blocking("list_pairs", move || state.db.list_pairs().map_err(|e| e.to_string()))
         .await
-        .map_err(|e| format!("list_pairs task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -40,11 +39,10 @@ pub async fn get_last_synced_at_by_pair(
     state: State<'_, Arc<AppState>>,
 ) -> Result<HashMap<String, i64>, String> {
     let state = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("get_last_synced_at_by_pair", move || {
         state.db.last_synced_at_by_pair().map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("get_last_synced_at_by_pair task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -84,7 +82,7 @@ pub async fn save_pair(
     }
 
     let state = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("save_pair", move || {
         let saved = state.db.save_pair(&pair).map_err(|e| e.to_string())?;
         let _ = refresh_watch_service(&app, &state);
         refresh_schedule_service(&app, &state)?;
@@ -92,7 +90,6 @@ pub async fn save_pair(
         Ok(saved)
     })
     .await
-    .map_err(|e| format!("save_pair task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -102,7 +99,7 @@ pub async fn delete_pair(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     let state = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("delete_pair", move || {
         state.db.delete_pair(&id).map_err(|e| {
             if matches!(e, PersistenceError::PairNotFound(_)) {
                 format!("pair not found: {id}")
@@ -122,7 +119,6 @@ pub async fn delete_pair(
         Ok(())
     })
     .await
-    .map_err(|e| format!("delete_pair task failed: {e}"))?
 }
 
 #[cfg(test)]

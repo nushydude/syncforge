@@ -178,7 +178,6 @@ impl Database {
         Ok(updated)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn save_sync_baseline_and_run(
         &self,
         pair: &FolderPair,
@@ -194,25 +193,23 @@ impl Database {
         self.save_sync_baseline_and_run_json(
             pair,
             &roots,
-            expected_generation,
-            expected_revision,
+            (expected_generation, expected_revision),
             &json,
             report,
             &summary_json,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn save_sync_baseline_and_run_json(
         &self,
         pair: &FolderPair,
         roots: &str,
-        expected_generation: &str,
-        expected_revision: Option<&str>,
+        expected: (&str, Option<&str>),
         json: &str,
         report: &RunReport,
         summary_json: &str,
     ) -> Result<bool> {
+        let (expected_generation, expected_revision) = expected;
         if report.pair_id != pair.id
             || report.status != RunStatus::Completed
             || report.finished_at.is_none()

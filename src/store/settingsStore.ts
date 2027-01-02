@@ -1,13 +1,11 @@
+import { createStore } from "../lib/createStore";
 import {
   APP_SETTINGS_STORAGE_KEY,
   defaultAppSettings,
   type AppSettings,
 } from "../types";
 
-type Listener = () => void;
-
-let state: AppSettings = loadSettings();
-const listeners = new Set<Listener>();
+const store = createStore<AppSettings>(loadSettings());
 
 function loadSettings(): AppSettings {
   if (typeof window === "undefined") return defaultAppSettings();
@@ -69,32 +67,22 @@ function isUpdateChannel(
   return value === "stable" || value === "preview";
 }
 
-function emit() {
-  listeners.forEach((listener) => listener());
-}
-
-export function getAppSettings(): AppSettings {
-  return state;
-}
-
-export function subscribeSettings(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export const getAppSettings = store.getState;
+export const subscribeSettings = store.subscribe;
 
 export function updateAppSettings(patch: Partial<AppSettings>): void {
-  state = { ...state, ...patch };
+  store.patchState(patch);
   if (typeof window !== "undefined") {
     try {
       window.localStorage.setItem(
         APP_SETTINGS_STORAGE_KEY,
-        JSON.stringify(state),
+        JSON.stringify(store.getState()),
       );
     } catch {
       // Settings still apply for the current session if storage is unavailable.
     }
   }
-  emit();
+  store.emit();
 }
 
 export function applyThemeDocument(theme: AppSettings["theme"]): () => void {
@@ -118,11 +106,11 @@ export function applyThemeDocument(theme: AppSettings["theme"]): () => void {
 }
 
 export function resetSettingsForTests(): void {
-  state = defaultAppSettings();
-  emit();
+  store.setState(defaultAppSettings());
+  store.emit();
 }
 
 export function reloadSettingsForTests(): void {
-  state = loadSettings();
-  emit();
+  store.setState(loadSettings());
+  store.emit();
 }

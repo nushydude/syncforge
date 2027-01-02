@@ -7,7 +7,7 @@ import {
   downloadAndInstallChannelUpdate,
   syncUpdateChannel,
   updateChannelLabel,
-} from "../../services/updateService";
+} from "../../api/updates";
 import type { UpdateChannel } from "../../types";
 import {
   checkUpdateChannelMetadata,

@@ -23,14 +23,37 @@ import {
   isPairBusy,
   isQueueActive,
   resetRunStoreForTests,
-  runSelectedPair,
   setConflictResolution,
+  subscribeRun,
 } from "../store/runStore";
 import * as pairsStore from "../store/pairsStore";
 import {
   resetSettingsForTests,
   updateAppSettings,
 } from "../store/settingsStore";
+
+async function runSelectedPair(pair: FolderPair): Promise<RunReport | null> {
+  if (!enqueuePairRun(pair)) {
+    return null;
+  }
+  return await new Promise((resolve) => {
+    const settle = () => {
+      const run = getRunState().runsByPair[pair.id];
+      if (!run) {
+        unsubscribe();
+        resolve(null);
+        return;
+      }
+      if (run.status === "queued" || run.status === "running") {
+        return;
+      }
+      unsubscribe();
+      resolve(run.status === "awaitingInput" ? null : (run.report ?? null));
+    };
+    const unsubscribe = subscribeRun(settle);
+    settle();
+  });
+}
 
 const listenHandlers: Record<string, (event: { payload: unknown }) => void> =
   {};

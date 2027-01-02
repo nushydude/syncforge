@@ -1,4 +1,5 @@
 mod reviewed;
+pub(crate) mod runner;
 mod scan;
 
 use serde::{Deserialize, Serialize};

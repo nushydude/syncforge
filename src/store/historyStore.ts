@@ -1,4 +1,5 @@
 import * as historyApi from "../api/history";
+import { createStore } from "../lib/createStore";
 import { getErrorMessage } from "../lib/errorMessage";
 import type { RunActionFilter, RunDetail, RunReport } from "../types";
 
@@ -18,8 +19,6 @@ export interface HistoryStoreState {
   error: string | null;
 }
 
-type Listener = () => void;
-
 function emptyState(): HistoryStoreState {
   return {
     runs: [],
@@ -38,38 +37,26 @@ function emptyState(): HistoryStoreState {
   };
 }
 
-let state: HistoryStoreState = emptyState();
-
-const listeners = new Set<Listener>();
+const store = createStore<HistoryStoreState>(emptyState());
 
 let historyLoadRequestId = 0;
 let historyDetailRequestId = 0;
 
-function emit() {
-  listeners.forEach((l) => l());
-}
-
-export function getHistoryState(): HistoryStoreState {
-  return state;
-}
-
-export function subscribeHistory(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export const getHistoryState = store.getState;
+export const subscribeHistory = store.subscribe;
 
 export async function loadHistory(
   pairFilter?: string | null,
   hideUnchanged?: boolean,
 ): Promise<void> {
+  const current = store.getState();
   const filter =
-    pairFilter === undefined ? state.pairFilter : (pairFilter ?? null);
+    pairFilter === undefined ? current.pairFilter : (pairFilter ?? null);
   const hide =
-    hideUnchanged === undefined ? state.hideUnchanged : hideUnchanged;
+    hideUnchanged === undefined ? current.hideUnchanged : hideUnchanged;
   const requestId = ++historyLoadRequestId;
   historyDetailRequestId++;
-  state = {
-    ...state,
+  store.patchState({
     loading: true,
     error: null,
     pairFilter: filter,
@@ -82,26 +69,26 @@ export async function loadHistory(
     pageCursor: 0,
     pageError: null,
     failedPageCursor: null,
-  };
-  emit();
+  });
+  store.emit();
 
   try {
     const runs = await historyApi.getHistory(filter, hide);
     if (requestId !== historyLoadRequestId) {
       return;
     }
-    state = { ...state, runs, loading: false };
+    store.patchState({ runs, loading: false });
   } catch (e) {
     if (requestId !== historyLoadRequestId) {
       return;
     }
-    state = {
-      ...state,
+    const latest = store.getState();
+    store.patchState({
       loading: false,
-      error: state.selectedRunId ? state.error : getErrorMessage(e),
-    };
+      error: latest.selectedRunId ? latest.error : getErrorMessage(e),
+    });
   }
-  emit();
+  store.emit();
 }
 
 export function setPairFilter(pairId: string | null): void {
@@ -117,9 +104,9 @@ export async function selectRun(
   actionFilter: RunActionFilter | null = null,
 ): Promise<void> {
   const requestId = ++historyDetailRequestId;
-  const previous = state.selectedRunId === runId ? state.detail : null;
-  state = {
-    ...state,
+  const current = store.getState();
+  const previous = current.selectedRunId === runId ? current.detail : null;
+  store.patchState({
     selectedRunId: runId,
     actionFilter,
     detailLoading: true,
@@ -129,8 +116,8 @@ export async function selectRun(
     pageError: null,
     failedPageCursor: null,
     error: null,
-  };
-  emit();
+  });
+  store.emit();
 
   try {
     const detail = actionFilter
@@ -139,85 +126,82 @@ export async function selectRun(
     if (requestId !== historyDetailRequestId) {
       return;
     }
-    state = {
-      ...state,
+    store.patchState({
       detail,
       detailLoading: false,
       error: detail ? null : "Run not found",
-    };
+    });
   } catch (e) {
     if (requestId !== historyDetailRequestId) {
       return;
     }
-    state = {
-      ...state,
+    store.patchState({
       detailLoading: false,
       error: getErrorMessage(e),
-    };
+    });
   }
-  emit();
+  store.emit();
 }
 
 const PAGE_SIZE = 200;
 
 async function loadRunItemsPage(cursor: number): Promise<void> {
-  const detail = state.detail;
-  const runId = state.selectedRunId;
-  if (!detail || !runId || state.detailPageLoading) return;
+  const current = store.getState();
+  const detail = current.detail;
+  const runId = current.selectedRunId;
+  if (!detail || !runId || current.detailPageLoading) return;
   const requestId = historyDetailRequestId;
-  const filter = state.actionFilter;
-  state = {
-    ...state,
+  const filter = current.actionFilter;
+  store.patchState({
     detailPageLoading: true,
     pageError: null,
     failedPageCursor: null,
-  };
-  emit();
+  });
+  store.emit();
   try {
     const next = filter
       ? await historyApi.getRunDetail(runId, cursor, PAGE_SIZE, filter)
       : await historyApi.getRunDetail(runId, cursor, PAGE_SIZE);
     if (requestId !== historyDetailRequestId) return;
     if (!next) throw new Error("Run not found");
-    state = {
-      ...state,
+    store.patchState({
       detailPageLoading: false,
       detail: next,
       pageCursor: cursor,
-    };
+    });
   } catch (e) {
     if (requestId !== historyDetailRequestId) return;
-    state = {
-      ...state,
+    store.patchState({
       detailPageLoading: false,
       failedPageCursor: cursor,
       pageError: getErrorMessage(e),
-    };
+    });
   }
-  emit();
+  store.emit();
 }
 
 export function loadMoreRunItems(): Promise<void> {
-  const cursor = state.detail?.nextCursor;
+  const cursor = store.getState().detail?.nextCursor;
   return cursor == null ? Promise.resolve() : loadRunItemsPage(cursor);
 }
 
 export function retryRunItemsPage(): Promise<void> {
-  return state.failedPageCursor == null
+  const failedCursor = store.getState().failedPageCursor;
+  return failedCursor == null
     ? Promise.resolve()
-    : loadRunItemsPage(state.failedPageCursor);
+    : loadRunItemsPage(failedCursor);
 }
 
 export function loadPreviousRunItems(): Promise<void> {
-  return state.pageCursor === 0
+  const pageCursor = store.getState().pageCursor;
+  return pageCursor === 0
     ? Promise.resolve()
-    : loadRunItemsPage(Math.max(0, state.pageCursor - PAGE_SIZE));
+    : loadRunItemsPage(Math.max(0, pageCursor - PAGE_SIZE));
 }
 
 export function clearRunSelection(): void {
   historyDetailRequestId++;
-  state = {
-    ...state,
+  store.patchState({
     selectedRunId: null,
     actionFilter: null,
     detail: null,
@@ -226,14 +210,14 @@ export function clearRunSelection(): void {
     pageCursor: 0,
     pageError: null,
     failedPageCursor: null,
-  };
-  emit();
+  });
+  store.emit();
 }
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetHistoryStoreForTests(): void {
   historyLoadRequestId = 0;
   historyDetailRequestId = 0;
-  state = emptyState();
-  emit();
+  store.setState(emptyState());
+  store.emit();
 }

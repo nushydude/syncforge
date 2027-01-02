@@ -24,15 +24,18 @@ import {
 } from "../store/settingsStore";
 import type { FolderPair } from "../types";
 
+vi.mock("../api/dialog", () => ({
+  pickFolder: vi.fn(),
+  pathExists: vi.fn().mockResolvedValue(true),
+  pathsEqual: vi.fn().mockResolvedValue(false),
+}));
+
 vi.mock("../api/pairs", () => ({
   listPairs: vi.fn(),
   getWatchHealth: vi.fn().mockResolvedValue([]),
   getLastSyncedAtByPair: vi.fn().mockResolvedValue({}),
   savePair: vi.fn(),
   deletePair: vi.fn(),
-  pickFolder: vi.fn(),
-  pathExists: vi.fn().mockResolvedValue(true),
-  pathsEqual: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock("../api/preview", () => ({

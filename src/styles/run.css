@@ -53,16 +53,11 @@
   white-space: nowrap;
 }
 
-.run-progress-actions,
-.run-detail-items-header {
+.run-progress-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-}
-
-.run-detail-items-header {
-  justify-content: space-between;
 }
 
 .run-progress-summary {

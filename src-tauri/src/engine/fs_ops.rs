@@ -44,9 +44,8 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn move_file_ex(temp: &Path, dest: &Path, flags: u32) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dest_wide: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+    let temp_wide = fs_identity::to_wide_nul(temp);
+    let dest_wide = fs_identity::to_wide_nul(dest);
     let moved = unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileExW(
             temp_wide.as_ptr(),

@@ -19,7 +19,7 @@ pub use reconcile::validate_name_mapping;
 use reconcile::verify_no_unscanned_collisions;
 pub use reconcile::{
     apply_renames_to_path, invert_renames_on_path, reconcile_name_mapping_cancellable,
-    rename_pairs_for_side, CaseRename, CaseRenameSide, ReconciledMapping,
+    rename_pairs_for_side, CaseRename, CaseRenameSide, ReconcileSides, ReconciledMapping,
 };
 #[cfg(all(windows, test))]
 use reconcile::{validate_prospective_windows_names, windows_directory_case_sensitive};
@@ -344,10 +344,9 @@ pub fn scan_directory_observed(
 
 #[cfg(windows)]
 fn windows_reparse_tag(path: &Path) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide = crate::fs_identity::to_wide_nul(path);
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
     if handle == INVALID_HANDLE_VALUE {

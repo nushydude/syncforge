@@ -29,7 +29,7 @@ export const emptyPairPreview: PairPreviewState = {
   scanPath: null,
 };
 
-export const MAX_RETAINED_PREVIEWS = 4;
+const MAX_RETAINED_PREVIEWS = 4;
 
 export function isPreviewRefreshRequired(message?: string | null): boolean {
   return !!(

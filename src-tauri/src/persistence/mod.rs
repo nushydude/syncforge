@@ -461,8 +461,7 @@ impl DatabaseHandle for DatabaseManager {
             db.save_sync_baseline_and_run_json(
                 pair,
                 &roots,
-                expected_generation,
-                expected_revision,
+                (expected_generation, expected_revision),
                 &json,
                 report,
                 &summary_json,
@@ -514,5 +513,5 @@ impl DatabaseHandle for Mutex<Database> {
 }
 
 #[cfg(test)]
-#[path = "../persistence_tests.rs"]
+#[path = "../persistence_tests/mod.rs"]
 mod tests;

@@ -52,7 +52,7 @@ const rows = Array.from({ length: 100 }, (_, index) => ({
   status: "complete",
 }));
 
-vi.mock("../api/pairs", () => ({
+vi.mock("../api/dialog", () => ({
   pickFolder: vi.fn().mockResolvedValue("C:/files"),
 }));
 vi.mock("../api/sniffer", () => ({

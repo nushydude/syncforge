@@ -210,7 +210,6 @@ pub fn run() {
             watcher::get_watch_health,
             commands::history::get_run_detail,
             commands::history::export_history_run,
-            commands::schedule::set_schedule,
             commands::sniffer::start_sniffer_scan,
             commands::sniffer::get_sniffer_scan,
             commands::sniffer::pin_sniffer_scan,

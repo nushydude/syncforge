@@ -1,8 +1,11 @@
+import { formatBytes } from "../../lib/formatBytes";
 import type {
   DuplicateGroupSummary,
   DuplicateMatchMode,
   DuplicateScanJob,
 } from "../../types";
+
+export { formatBytes };
 
 export const DUPLICATE_PROGRESS_EVENT = "syncforge://duplicates-progress";
 
@@ -26,18 +29,6 @@ export const modeDetails: Record<
       "Groups matching names across subfolders. This is a heuristic and does not prove identical content.",
   },
 };
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = -1;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
-}
 
 export function groupTitle(
   group: DuplicateGroupSummary,

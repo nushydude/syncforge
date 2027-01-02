@@ -20,9 +20,9 @@ pub async fn get_history(
     hide_unchanged: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<RunReport>, String> {
-    let db = std::sync::Arc::clone(&state.db);
+    let db = Arc::clone(&state.db);
     let hide = hide_unchanged.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("history", move || {
         if hide {
             db.list_runs_hiding_unchanged(pair_id.as_deref()).map_err(|e| e.to_string())
         } else {
@@ -30,7 +30,6 @@ pub async fn get_history(
         }
     })
     .await
-    .map_err(|e| format!("history task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -41,13 +40,13 @@ pub async fn get_run_detail(
     action_filter: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<RunDetail>, String> {
-    let db = std::sync::Arc::clone(&state.db);
+    let db = Arc::clone(&state.db);
     let cursor = cursor.unwrap_or(0);
     let limit = limit.unwrap_or(crate::persistence::RUN_ITEMS_PAGE_MAX);
     if limit == 0 {
         return Err("history page limit must be greater than zero".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("history detail", move || {
         let Some((report, items, has_more)) = db
             .get_run_detail_snapshot(&run_id, cursor, limit, action_filter.as_deref())
             .map_err(|e| e.to_string())?
@@ -60,7 +59,6 @@ pub async fn get_run_detail(
         Ok(Some(RunDetail { report, items, next_cursor }))
     })
     .await
-    .map_err(|e| format!("history detail task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -75,7 +73,7 @@ pub async fn export_history_run(
         return Err("Unsupported history export format".into());
     }
     let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || {
+    super::run_blocking("history export", move || {
         let report = db.get_run(&run_id).map_err(|e| e.to_string())?.ok_or("Run not found")?;
         if report.status == crate::models::RunStatus::Running {
             return Err("Wait for the run to finish before exporting".into());
@@ -95,5 +93,4 @@ pub async fn export_history_run(
         Ok(true)
     })
     .await
-    .map_err(|e| format!("history export task failed: {e}"))?
 }

@@ -1,12 +1,6 @@
 import * as previewApi from "../api/preview";
 import * as runApi from "../api/run";
-import { getWatchHealth } from "../api/pairs";
-import type { ConflictAction } from "../lib/conflictPolicy";
 import { getErrorMessage } from "../lib/errorMessage";
-import {
-  createEventSubscription,
-  type EventSubscription,
-} from "../lib/tauriEvents";
 import {
   clearPairPreview,
   getPairEditRevision,
@@ -17,28 +11,27 @@ import {
   previewPairById,
   requireFreshPreview,
   setPreviewError,
-  setLastSyncedAt,
 } from "./pairsStore";
-import type {
-  ConflictChoice,
-  FolderPair,
-  PreviewSummary,
-  RunReport,
-  RunPairOptions,
-  SyncProgress,
-  WatchSkippedNotice,
-  WatchPairHealth,
-} from "../types";
+import type { FolderPair, RunPairOptions, RunReport } from "../types";
 import { getAppSettings } from "./settingsStore";
 import {
-  emptyRunStoreState,
-  type PairRunState,
-  type PairRunStatus,
-  type PendingConflicts,
-  type QueuedJob,
-  type QueueJobKind,
-  type RunStoreState,
-} from "./run/types";
+  cancelConflictResolutionWithPump,
+  confirmConflictResolutionWithRunner,
+  loadConflictPage,
+  refreshStaleConflictPreviewWithPump,
+  resolveConflictsThenRun,
+  setConflictResolution,
+} from "./run/conflicts";
+import {
+  applyBackendActiveRuns,
+  dismissWatchSkipped,
+  ensureActiveSyncRunsListener,
+  ensureProgressListener,
+  ensureRunStoreListeners,
+  ensureWatchHealthListener,
+  ensureWatchSkippedListener,
+  resetRunEventSubscriptions,
+} from "./run/events";
 import {
   getBackgroundActivePairIds,
   getPairRun,
@@ -49,6 +42,34 @@ import {
   isRunStatusBusy,
   queuePosition,
 } from "./run/selectors";
+import {
+  abortRequested,
+  activeRunIds,
+  BUSY_RETRY_DELAY_MS,
+  busyRequeues,
+  clearActiveJob,
+  consumeAbort,
+  finishRun,
+  MAX_BUSY_REQUEUES,
+  patchRun,
+  pendingPreRunScans,
+  pendingStarts,
+  queuedPairs,
+  queuedSyncs,
+  queueKey,
+  resetRunInternalState,
+  runStore,
+  statusFromReport,
+  verifyQueuedPairRevision,
+} from "./run/state";
+import type {
+  PairRunState,
+  PairRunStatus,
+  PendingConflicts,
+  QueuedJob,
+  QueueJobKind,
+  RunStoreState,
+} from "./run/types";
 
 export type {
   PairRunState,
@@ -59,6 +80,12 @@ export type {
   RunStoreState,
 };
 export {
+  dismissWatchSkipped,
+  ensureActiveSyncRunsListener,
+  ensureProgressListener,
+  ensureRunStoreListeners,
+  ensureWatchHealthListener,
+  ensureWatchSkippedListener,
   getBackgroundActivePairIds,
   getPairRun,
   isPairBusy,
@@ -66,251 +93,17 @@ export {
   isQueueActive,
   isRunExecuting,
   isRunStatusBusy,
+  loadConflictPage,
   queuePosition,
+  setConflictResolution,
 };
 
-type Listener = () => void;
-
-let state: RunStoreState = emptyRunStoreState();
-
-const listeners = new Set<Listener>();
-
-/** Full pair snapshots for queued ids — the run uses the config as queued. */
-const queuedPairs = new Map<string, FolderPair>();
-interface QueuedSync {
-  options: RunPairOptions;
-  pairEditRevision: number;
-  conflictCount?: number;
-  choicesReady?: boolean;
-}
-const queuedSyncs = new Map<string, QueuedSync>();
-/** UI-initiated run ownership — progress events must match to update state. */
-const activeRunIds = new Map<string, string | null>();
-/** Active pairs whose backend run has not started yet — cancels abort locally. */
-const pendingStarts = new Set<string>();
-/** Cancels received before the backend run existed, applied at the start gate. */
-const abortRequested = new Set<string>();
-let conflictPageRequestId = 0;
-
-/** True when a cancel arrived while the pair was still starting up. */
-function consumeAbort(pairId: string): boolean {
-  pendingStarts.delete(pairId);
-  return abortRequested.delete(pairId);
-}
-
-function emit() {
-  listeners.forEach((l) => l());
-}
-
-export function getRunState(): RunStoreState {
-  return state;
-}
-
-export function subscribeRun(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-function patchRun(pairId: string, patch: Partial<PairRunState>): void {
-  const current = state.runsByPair[pairId];
-  if (!current) return;
-  state = {
-    ...state,
-    runsByPair: { ...state.runsByPair, [pairId]: { ...current, ...patch } },
-  };
-}
-
-function recordBackendProgress(pairId: string, progress: SyncProgress): void {
-  if (!state.backendActivePairIds.includes(pairId)) {
-    return;
-  }
-  state = {
-    ...state,
-    backendProgressByPair: {
-      ...state.backendProgressByPair,
-      [pairId]: progress,
-    },
-  };
-  emit();
-}
-
-const progressSub = createEventSubscription<SyncProgress>({
-  event: "sync://progress",
-  rethrow: true,
-  onEvent(progress) {
-    const pairId = progress.pairId;
-    if (
-      progress.report?.status === "completed" &&
-      progress.report.finishedAt != null
-    ) {
-      setLastSyncedAt(pairId, progress.report.finishedAt);
-    }
-    // Only UI-owned runs drive the queue view; backend-initiated runs update background progress.
-    const isOwnedActive =
-      state.activePairId === pairId && activeRunIds.has(pairId);
-    if (!isOwnedActive) {
-      recordBackendProgress(pairId, progress);
-      return;
-    }
-    const ownedRunId = activeRunIds.get(pairId) ?? null;
-    if (ownedRunId === null) {
-      if (progress.runId.startsWith("bg-scan-")) {
-        recordBackendProgress(pairId, progress);
-        return;
-      }
-      activeRunIds.set(pairId, progress.runId);
-    } else if (progress.runId !== ownedRunId) {
-      return;
-    }
-    const current = state.runsByPair[pairId];
-    if (!current) {
-      return;
-    }
-    patchRun(pairId, {
-      progress,
-      report: progress.report ?? current.report,
-    });
-    emit();
-  },
-});
-
-const watchSkippedSub = createEventSubscription<WatchSkippedNotice>({
-  event: "sync://watch-skipped",
-  rethrow: true,
-  onEvent(payload) {
-    state = { ...state, watchSkipped: payload };
-    emit();
-  },
-});
-
-const watchHealthSub = createEventSubscription<WatchPairHealth[]>({
-  event: "watch://health",
-  onEvent: applyWatchHealth,
-  loadInitial: () => getWatchHealth(),
-});
-
-const activeSyncRunsSub = createEventSubscription<string[]>({
-  event: "sync://active-runs",
-  onEvent: applyBackendActiveRuns,
-  loadInitial: () => Promise.resolve(runApi.getActiveSyncRuns()),
-});
-
-const eventSubscriptions: readonly EventSubscription[] = [
-  progressSub,
-  watchSkippedSub,
-  watchHealthSub,
-  activeSyncRunsSub,
-];
-
-export function ensureProgressListener(): Promise<void> {
-  return progressSub.ensure();
-}
-
-/** Subscribes to backend watch-auto-sync skip events (conflicts, errors). */
-export function ensureWatchSkippedListener(): Promise<void> {
-  return watchSkippedSub.ensure();
-}
-
-export function dismissWatchSkipped(): void {
-  state = { ...state, watchSkipped: null };
-  emit();
-}
-
-function applyWatchHealth(health: WatchPairHealth[]): void {
-  state = {
-    ...state,
-    watchHealth: Object.fromEntries(
-      health.map((entry) => [entry.pairId, entry]),
-    ),
-  };
-  emit();
-}
-
-export function ensureWatchHealthListener(): Promise<void> {
-  return watchHealthSub.ensure();
-}
-
-function applyBackendActiveRuns(pairIds: string[]): void {
-  const nextProgress: Record<string, SyncProgress | null> = {};
-  for (const id of pairIds) {
-    if (id in state.backendProgressByPair) {
-      nextProgress[id] = state.backendProgressByPair[id];
-    }
-  }
-  const sameIds =
-    pairIds.length === state.backendActivePairIds.length &&
-    pairIds.every((id, index) => id === state.backendActivePairIds[index]);
-  const sameProgressKeys =
-    Object.keys(nextProgress).length ===
-    Object.keys(state.backendProgressByPair).length;
-  if (sameIds && sameProgressKeys) {
-    return;
-  }
-  state = {
-    ...state,
-    backendActivePairIds: pairIds,
-    backendProgressByPair: nextProgress,
-  };
-  emit();
-}
-
-export function ensureActiveSyncRunsListener(): Promise<void> {
-  return activeSyncRunsSub.ensure();
-}
-
-export function ensureRunStoreListeners(): void {
-  for (const sub of eventSubscriptions) {
-    void sub.ensure();
-  }
-}
-
-function finishRun(
-  pairId: string,
-  status: SettledRunStatus,
-  patch: Partial<PairRunState> = {},
-): void {
-  activeRunIds.delete(pairId);
-  queuedPairs.delete(queueKey({ pairId, kind: "sync" }));
-  queuedSyncs.delete(pairId);
-  pendingStarts.delete(pairId);
-  abortRequested.delete(pairId);
-  busyRequeues.delete(pairId);
-  patchRun(pairId, { status, finishedAt: Date.now(), ...patch });
-  clearActiveJob(pairId);
-}
-
-type SettledRunStatus = Extract<
-  PairRunStatus,
-  "completed" | "completedWithErrors" | "failed" | "cancelled"
->;
-
-function statusFromReport(report: RunReport): SettledRunStatus {
-  switch (report.status) {
-    case "completedWithErrors":
-    case "failed":
-    case "cancelled":
-      return report.status;
-    default:
-      return "completed";
-  }
-}
+export const getRunState = runStore.getState;
+export const subscribeRun = runStore.subscribe;
 
 /** Backend error raised when watch/schedule already holds the pair's run slot. */
 function isPairAlreadyRunningError(message: string): boolean {
   return message.includes("sync run already in progress");
-}
-
-/** How often a pair may be sent to the back of the queue before giving up. */
-const MAX_BUSY_REQUEUES = 3;
-const BUSY_RETRY_DELAY_MS = 1500;
-const busyRequeues = new Map<string, number>();
-
-function verifyQueuedPairRevision(pairId: string, expected: number): void {
-  if (getPairEditRevision(pairId) !== expected) {
-    throw new Error(
-      "Preview needs refreshing: the pair changed after this run was queued.",
-    );
-  }
 }
 
 async function executeRun(
@@ -320,24 +113,24 @@ async function executeRun(
 ): Promise<RunReport | null> {
   if (abortRequested.has(pair.id)) {
     finishRun(pair.id, "cancelled");
-    emit();
+    runStore.emit();
     return null;
   }
   activeRunIds.set(pair.id, null);
   patchRun(pair.id, {
     status: "running",
-    startedAt: state.runsByPair[pair.id]?.startedAt ?? Date.now(),
+    startedAt: runStore.getState().runsByPair[pair.id]?.startedAt ?? Date.now(),
     progress: null,
     report: null,
     error: null,
   });
-  emit();
+  runStore.emit();
 
   try {
     await ensureProgressListener();
     if (consumeAbort(pair.id)) {
       finishRun(pair.id, "cancelled");
-      emit();
+      runStore.emit();
       return null;
     }
     if (options.intent.kind === "reviewed") {
@@ -345,14 +138,14 @@ async function executeRun(
     }
     const report = await runApi.runPair(pair, options);
     busyRequeues.delete(pair.id);
-    const progress = state.runsByPair[pair.id]?.progress ?? null;
+    const progress = runStore.getState().runsByPair[pair.id]?.progress ?? null;
     finishRun(pair.id, statusFromReport(report), {
       report,
       progress: progress ? { ...progress, report, phase: report.status } : null,
     });
     // The backend consumes a reused plan, so the cached preview is now stale.
     clearPairPreview(pair.id);
-    emit();
+    runStore.emit();
     return report;
   } catch (e) {
     const message = getErrorMessage(e);
@@ -377,7 +170,7 @@ async function executeRun(
     } else {
       clearPairPreview(pair.id);
     }
-    emit();
+    runStore.emit();
     return null;
   }
 }
@@ -401,139 +194,15 @@ function requeueBusyPair(
     progress: null,
     error: "Waiting for an active sync of this pair to finish.",
   });
-  state = {
-    ...state,
+  runStore.patchState({
     queue: [
-      ...state.queue,
+      ...runStore.getState().queue,
       { pairId: pair.id, pairName: pair.name, kind: "sync" },
     ],
-  };
-  clearActiveJob(pair.id);
-  emit();
-  return true;
-}
-
-/** Tracks pairs currently inside the pre-run `previewPair` scan of `resolveConflictsThenRun`. */
-const pendingPreRunScans = new Map<string, number>();
-let nextPreRunScanToken = 0;
-
-function isCancellationError(message: string): boolean {
-  const normalized = message.trim().toLowerCase();
-  return (
-    normalized === "cancelled" ||
-    normalized === "scan cancelled" ||
-    normalized === "preview cancelled" ||
-    normalized === "run cancelled" ||
-    normalized === "sync cancelled" ||
-    normalized === "operation cancelled"
-  );
-}
-
-/** Scans first for `ask` pairs so conflicts can be resolved before executing. */
-async function resolveConflictsThenRun(
-  pair: FolderPair,
-  queued: QueuedSync,
-): Promise<RunReport | null> {
-  const { options, pairEditRevision } = queued;
-  // The pre-run scan is real work — show it, and let the user cancel out of it.
-  patchRun(pair.id, {
-    status: "running",
-    startedAt: Date.now(),
-    progress: null,
-    error: null,
   });
-  emit();
-  try {
-    if (abortRequested.has(pair.id)) {
-      consumeAbort(pair.id);
-      finishRun(pair.id, "cancelled");
-      emit();
-      return null;
-    }
-    verifyQueuedPairRevision(pair.id, pairEditRevision);
-    let plan: PreviewSummary | null = null;
-    if (options.intent.kind === "fresh") {
-      const scanToken = ++nextPreRunScanToken;
-      pendingPreRunScans.set(pair.id, scanToken);
-      try {
-        plan = await previewApi.previewPair(pair);
-      } finally {
-        if (pendingPreRunScans.get(pair.id) === scanToken) {
-          pendingPreRunScans.delete(pair.id);
-        }
-      }
-    }
-    if (abortRequested.has(pair.id)) {
-      consumeAbort(pair.id);
-      finishRun(pair.id, "cancelled");
-      emit();
-      return null;
-    }
-    const planId =
-      options.intent.kind === "reviewed" ? options.intent.planId : plan?.planId;
-    if (!planId)
-      throw new Error("Preview needs refreshing: missing reviewed plan.");
-    const total = plan?.conflictCount ?? queued.conflictCount;
-    const firstPage =
-      total === 0
-        ? { actions: [], nextCursor: undefined }
-        : plan && total === undefined
-          ? { actions: plan.actions, nextCursor: undefined }
-          : await previewApi.getPreviewConflicts(pair, planId, 0);
-    if (abortRequested.has(pair.id)) {
-      consumeAbort(pair.id);
-      finishRun(pair.id, "cancelled");
-      emit();
-      return null;
-    }
-    verifyQueuedPairRevision(pair.id, pairEditRevision);
-    const conflicts = firstPage.actions.filter(
-      (action): action is ConflictAction => action.kind === "conflict",
-    );
-    if (conflicts.length > 0) {
-      patchRun(pair.id, { status: "awaitingInput" });
-      state = {
-        ...state,
-        pendingConflicts: {
-          pair,
-          conflicts,
-          planId,
-          cursor: 0,
-          nextCursor: firstPage.nextCursor,
-          total: total ?? conflicts.length,
-          loading: false,
-        },
-        conflictResolutions: {},
-      };
-      conflictPageRequestId++;
-      emit();
-      return null;
-    }
-    return await executeRun(pair, options, pairEditRevision);
-  } catch (e) {
-    const message = getErrorMessage(e);
-    const wasCancelled =
-      abortRequested.has(pair.id) || isCancellationError(message);
-    if (wasCancelled) {
-      consumeAbort(pair.id);
-      finishRun(pair.id, "cancelled");
-      emit();
-      return null;
-    }
-    finishRun(pair.id, "failed", {
-      error: message,
-    });
-    if (options.intent.kind === "reviewed") {
-      requireFreshPreview(
-        pair.id,
-        "Preview needs refreshing: review a new preview before syncing.",
-      );
-    } else {
-      clearPairPreview(pair.id);
-    }
-    emit();
-    return null;
-  }
+  clearActiveJob(pair.id);
+  runStore.emit();
+  return true;
 }
 
 /**
@@ -541,6 +210,7 @@ async function resolveConflictsThenRun(
  * design — one pair at a time, in the order they were queued.
  */
 function pumpQueue(): void {
+  const state = runStore.getState();
   if (state.activePairId !== null || state.pendingConflicts) {
     return;
   }
@@ -550,13 +220,12 @@ function pumpQueue(): void {
   }
   const nextId = next.pairId;
   const pair = queuedPairs.get(queueKey(next));
-  state = {
-    ...state,
+  runStore.patchState({
     queue: rest,
     activePairId: nextId,
     activePairName: next.pairName,
     activeKind: next.kind,
-  };
+  });
   if (!pair) {
     if (next.kind === "sync") {
       finishRun(nextId, "failed", {
@@ -565,13 +234,13 @@ function pumpQueue(): void {
     } else {
       clearActiveJob(nextId);
     }
-    emit();
+    runStore.emit();
     pumpQueue();
     return;
   }
 
   if (next.kind === "preview") {
-    emit();
+    runStore.emit();
     void runQueuedPreview(pair).finally(() => {
       pumpQueue();
     });
@@ -580,7 +249,7 @@ function pumpQueue(): void {
 
   pendingStarts.add(nextId);
   const queued = queuedSyncs.get(nextId);
-  emit();
+  runStore.emit();
 
   // A pair bounced by a background sync gets a breather before trying again.
   const retryDelay = busyRequeues.has(nextId) ? BUSY_RETRY_DELAY_MS : 0;
@@ -592,21 +261,16 @@ function pumpQueue(): void {
       finishRun(pair.id, "failed", {
         error: "queued sync settings are missing",
       });
-      emit();
+      runStore.emit();
       return null;
     }
     return pair.conflictPolicy === "ask" && !queued.choicesReady
-      ? await resolveConflictsThenRun(pair, queued)
+      ? await resolveConflictsThenRun(pair, queued, executeRun)
       : await executeRun(pair, queued.options, queued.pairEditRevision);
   })();
   void started.finally(() => {
     pumpQueue();
   });
-}
-
-/** Queue entries are keyed by kind so a pair can hold a scan and a sync. */
-function queueKey(job: QueuedJob | { pairId: string; kind: QueueJobKind }) {
-  return `${job.kind}:${job.pairId}`;
 }
 
 function clearWaitingPreview(pairId: string): void {
@@ -620,24 +284,13 @@ function clearWaitingPreview(pairId: string): void {
   }
 }
 
-function clearActiveJob(pairId: string): void {
-  if (state.activePairId === pairId) {
-    state = {
-      ...state,
-      activePairId: null,
-      activePairName: null,
-      activeKind: null,
-    };
-  }
-}
-
 async function runQueuedPreview(pair: FolderPair): Promise<void> {
   queuedPairs.delete(queueKey({ pairId: pair.id, kind: "preview" }));
   try {
     if (getPairPreview(pair.id).queued) await previewPairById(pair);
   } finally {
     clearActiveJob(pair.id);
-    emit();
+    runStore.emit();
   }
 }
 
@@ -649,7 +302,7 @@ function canQueuePairRun(pair: FolderPair): boolean {
   const preview = getPairPreview(pair.id);
   return (
     !!pair.id &&
-    !isPairBusy(state, pair.id) &&
+    !isPairBusy(runStore.getState(), pair.id) &&
     !isPreviewRefreshRequired(preview.error) &&
     !preview.reviewRequired
   );
@@ -657,6 +310,7 @@ function canQueuePairRun(pair: FolderPair): boolean {
 
 export function enqueuePairRun(pair: FolderPair, skipConfirm = false): boolean {
   if (!canQueuePairRun(pair)) return false;
+  const state = runStore.getState();
   const preview = getPairPreview(pair.id);
   const settings = getAppSettings();
   if (
@@ -691,14 +345,14 @@ export function enqueuePairRun(pair: FolderPair, skipConfirm = false): boolean {
   });
   queuedPairs.set(queueKey({ pairId: pair.id, kind: "sync" }), pair);
   const now = Date.now();
-  state = {
-    ...state,
+  const latest = runStore.getState();
+  runStore.patchState({
     queue: [
-      ...state.queue,
+      ...latest.queue,
       { pairId: pair.id, pairName: pair.name, kind: "sync" },
     ],
     runsByPair: {
-      ...state.runsByPair,
+      ...latest.runsByPair,
       [pair.id]: {
         pairId: pair.id,
         pairName: pair.name,
@@ -711,8 +365,8 @@ export function enqueuePairRun(pair: FolderPair, skipConfirm = false): boolean {
         finishedAt: null,
       },
     },
-  };
-  emit();
+  });
+  runStore.emit();
   pumpQueue();
   return true;
 }
@@ -755,36 +409,36 @@ export function enqueuePairRuns(pairs: FolderPair[]): number {
  * disk at a time — concurrent scans are what make spinning drives crawl.
  */
 export function enqueuePairPreview(pair: FolderPair): boolean {
+  const state = runStore.getState();
   if (!pair.id || isPreviewQueued(state, pair.id)) {
     return false;
   }
   queuedPairs.set(queueKey({ pairId: pair.id, kind: "preview" }), pair);
   markPreviewQueued(pair.id);
-  state = {
-    ...state,
+  runStore.patchState({
     queue: [
-      ...state.queue,
+      ...runStore.getState().queue,
       { pairId: pair.id, pairName: pair.name, kind: "preview" },
     ],
-  };
-  emit();
+  });
+  runStore.emit();
   pumpQueue();
   return true;
 }
 
 /** Drops a waiting scan, or stops the running one via the backend. */
 export async function cancelPairPreview(pairId: string): Promise<void> {
+  const state = runStore.getState();
   const waitingAt = queuePosition(state, pairId, "preview");
   if (waitingAt >= 0) {
     queuedPairs.delete(queueKey({ pairId, kind: "preview" }));
-    state = {
-      ...state,
+    runStore.patchState({
       queue: state.queue.filter(
         (job) => !(job.pairId === pairId && job.kind === "preview"),
       ),
-    };
+    });
     clearWaitingPreview(pairId);
-    emit();
+    runStore.emit();
     return;
   }
 
@@ -804,47 +458,9 @@ export async function cancelPairPreview(pairId: string): Promise<void> {
   }
 }
 
-/**
- * Queues one pair and resolves once that pair's run settles. Kept for existing
- * call sites and tests that await a single run.
- */
-export async function runSelectedPair(
-  pair: FolderPair,
-): Promise<RunReport | null> {
-  if (!enqueuePairRun(pair)) {
-    return null;
-  }
-  return await waitForPairRun(pair.id);
-}
-
-function waitForPairRun(pairId: string): Promise<RunReport | null> {
-  return new Promise((resolve) => {
-    const settle = () => {
-      const run = state.runsByPair[pairId];
-      if (!run) {
-        // The record was dropped (queue cleared or dismissed) — nothing to await.
-        unsubscribe();
-        resolve(null);
-        return;
-      }
-      if (run.status === "queued" || run.status === "running") {
-        return;
-      }
-      if (run.status === "awaitingInput") {
-        unsubscribe();
-        resolve(null);
-        return;
-      }
-      unsubscribe();
-      resolve(run.report ?? null);
-    };
-    const unsubscribe = subscribeRun(settle);
-    settle();
-  });
-}
-
 /** Removes a queued pair, or cancels it when it is the pair being executed. */
 export async function cancelPairRun(pairId: string): Promise<void> {
+  const state = runStore.getState();
   const run = state.runsByPair[pairId];
   if (!run) {
     return;
@@ -856,14 +472,13 @@ export async function cancelPairRun(pairId: string): Promise<void> {
     busyRequeues.delete(pairId);
     const runsByPair = { ...state.runsByPair };
     delete runsByPair[pairId];
-    state = {
-      ...state,
+    runStore.patchState({
       queue: state.queue.filter(
         (job) => !(job.pairId === pairId && job.kind === "sync"),
       ),
       runsByPair,
-    };
-    emit();
+    });
+    runStore.emit();
     return;
   }
 
@@ -877,7 +492,7 @@ export async function cancelPairRun(pairId: string): Promise<void> {
   if (pendingStarts.has(pairId)) {
     abortRequested.add(pairId);
     patchRun(pairId, { error: null });
-    emit();
+    runStore.emit();
     if (pendingPreRunScans.has(pairId)) {
       void Promise.resolve(previewApi.cancelPreview?.(pairId)).catch(() => {});
     }
@@ -888,7 +503,7 @@ export async function cancelPairRun(pairId: string): Promise<void> {
     await runApi.cancelRun(pairId);
   } catch (e) {
     patchRun(pairId, { error: getErrorMessage(e) });
-    emit();
+    runStore.emit();
   }
 }
 
@@ -900,7 +515,7 @@ export async function cancelBackgroundRun(pairId: string): Promise<void> {
     const message = getErrorMessage(e);
     if (message.includes("no sync run in progress")) {
       applyBackendActiveRuns(
-        state.backendActivePairIds.filter((id) => id !== pairId),
+        runStore.getState().backendActivePairIds.filter((id) => id !== pairId),
       );
       return;
     }
@@ -910,6 +525,7 @@ export async function cancelBackgroundRun(pairId: string): Promise<void> {
 
 /** Drops every waiting job; the job already executing keeps going. */
 export function clearRunQueue(): void {
+  const state = runStore.getState();
   if (state.queue.length === 0) {
     return;
   }
@@ -925,167 +541,39 @@ export function clearRunQueue(): void {
       waitingPreviews.push(job.pairId);
     }
   }
-  state = { ...state, queue: [], runsByPair };
-  emit();
+  runStore.patchState({ queue: [], runsByPair });
+  runStore.emit();
   waitingPreviews.forEach(clearWaitingPreview);
 }
 
 /** Clears a settled run record so the pair view returns to its idle state. */
 export function dismissPairRun(pairId: string): void {
+  const state = runStore.getState();
   const run = state.runsByPair[pairId];
   if (!run || isPairBusy(state, pairId)) {
     return;
   }
   const runsByPair = { ...state.runsByPair };
   delete runsByPair[pairId];
-  state = { ...state, runsByPair };
-  emit();
-}
-
-export async function loadConflictPage(cursor: number): Promise<void> {
-  const pending = state.pendingConflicts;
-  if (!pending || pending.loading || pending.pageError?.stale) return;
-  const requestId = ++conflictPageRequestId;
-  state = {
-    ...state,
-    pendingConflicts: { ...pending, loading: true, pageError: undefined },
-  };
-  emit();
-  try {
-    const page = await previewApi.getPreviewConflicts(
-      pending.pair,
-      pending.planId,
-      cursor,
-    );
-    if (
-      requestId !== conflictPageRequestId ||
-      state.pendingConflicts?.planId !== pending.planId
-    ) {
-      return;
-    }
-    state = {
-      ...state,
-      pendingConflicts: {
-        ...pending,
-        conflicts: page.actions.filter(
-          (action): action is ConflictAction => action.kind === "conflict",
-        ),
-        cursor,
-        nextCursor: page.nextCursor,
-        loading: false,
-        pageError: undefined,
-      },
-    };
-  } catch (e) {
-    if (
-      requestId !== conflictPageRequestId ||
-      state.pendingConflicts?.planId !== pending.planId
-    ) {
-      return;
-    }
-    const message = getErrorMessage(e);
-    const stale = isPreviewRefreshRequired(message);
-    state = {
-      ...state,
-      pendingConflicts: {
-        ...pending,
-        loading: false,
-        pageError: { cursor, message, stale },
-      },
-      conflictResolutions: stale ? {} : state.conflictResolutions,
-    };
-  }
-  emit();
-}
-
-export function setConflictResolution(
-  path: string,
-  choice: ConflictChoice,
-): void {
-  if (
-    state.pendingConflicts?.pageError?.stale ||
-    !state.pendingConflicts?.conflicts.some(
-      (conflict) => conflict.path === path,
-    )
-  )
-    return;
-  state = {
-    ...state,
-    conflictResolutions: { ...state.conflictResolutions, [path]: choice },
-  };
-  emit();
+  runStore.patchState({ runsByPair });
+  runStore.emit();
 }
 
 export function cancelConflictResolution(): void {
-  const pending = state.pendingConflicts;
-  conflictPageRequestId++;
-  state = {
-    ...state,
-    pendingConflicts: null,
-    conflictResolutions: {},
-  };
-  if (pending) {
-    finishRun(pending.pair.id, "cancelled");
-  }
-  emit();
-  pumpQueue();
+  cancelConflictResolutionWithPump(pumpQueue);
 }
 
 export function refreshStaleConflictPreview(): string | null {
-  const pending = state.pendingConflicts;
-  if (!pending?.pageError?.stale) return null;
-  requireFreshPreview(
-    pending.pair.id,
-    "Preview needs refreshing: review a new preview before syncing.",
-  );
-  cancelConflictResolution();
-  return pending.pair.id;
+  return refreshStaleConflictPreviewWithPump(pumpQueue);
 }
 
-export async function confirmConflictResolutionAndRun(): Promise<RunReport | null> {
-  const pending = state.pendingConflicts;
-  const queued = pending && queuedSyncs.get(pending.pair.id);
-  if (
-    !pending ||
-    !queued ||
-    pending.loading ||
-    pending.pageError?.stale ||
-    Object.keys(state.conflictResolutions).length !== pending.total ||
-    state.runsByPair[pending.pair.id]?.status === "running"
-  ) {
-    return null;
-  }
-  const resolutions = state.conflictResolutions;
-  state = { ...state, pendingConflicts: null, conflictResolutions: {} };
-  emit();
-  try {
-    return await executeRun(
-      pending.pair,
-      {
-        ...queued.options,
-        conflictResolutions: resolutions,
-        intent: { kind: "reviewed", planId: pending.planId },
-      },
-      queued.pairEditRevision,
-    );
-  } finally {
-    pumpQueue();
-  }
+export function confirmConflictResolutionAndRun(): Promise<RunReport | null> {
+  return confirmConflictResolutionWithRunner(executeRun, pumpQueue);
 }
 
 /** Test helper — reset module state between Vitest cases. */
 export function resetRunStoreForTests(): void {
-  for (const sub of eventSubscriptions) {
-    sub.reset();
-  }
-  queuedPairs.clear();
-  queuedSyncs.clear();
-  activeRunIds.clear();
-  pendingStarts.clear();
-  pendingPreRunScans.clear();
-  abortRequested.clear();
-  busyRequeues.clear();
-  conflictPageRequestId = 0;
-  state = emptyRunStoreState();
-  emit();
+  resetRunEventSubscriptions();
+  resetRunInternalState();
+  runStore.emit();
 }

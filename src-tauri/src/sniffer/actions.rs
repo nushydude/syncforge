@@ -31,10 +31,20 @@ fn open_identity(
     for_rename: bool,
 ) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    let share = if exclusive_delete {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    };
     fs::OpenOptions::new()
-        .access_mode(0x80 | if for_rename { 0x10000 } else { 0 })
-        .share_mode(if exclusive_delete { 3 } else { 7 })
-        .custom_flags(0x0020_0000 | 0x0200_0000)
+        .access_mode(FILE_READ_ATTRIBUTES | if for_rename { DELETE_ACCESS } else { 0 })
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
 }
 #[cfg(windows)]

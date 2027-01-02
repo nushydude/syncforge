@@ -21,6 +21,29 @@ use super::{
     PROGRESS_INTERVAL,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct BatchParent<'a> {
+    pub(super) scan_id: &'a str,
+    pub(super) parent: i64,
+    pub(super) depth: i64,
+}
+
+#[derive(Clone, Copy)]
+struct NodeParent<'a> {
+    scan_id: &'a str,
+    parent: i64,
+    parent_key: &'a str,
+    depth: i64,
+}
+
+struct NodeRecord<'a> {
+    path: &'a Path,
+    kind: &'a str,
+    size: u64,
+    meta: &'a fs::Metadata,
+    state: &'a str,
+}
+
 impl SnifferService {
     pub(super) fn run_scan(
         self: Arc<Self>,
@@ -305,9 +328,7 @@ impl SnifferService {
                         batch.push(child.map(|entry| entry.path()));
                         if batch.len() >= 1000 || last.elapsed() >= PROGRESS_INTERVAL {
                             self.publish_batch(
-                                scan_id,
-                                parent_id,
-                                depth + 1,
+                                BatchParent { scan_id, parent: parent_id, depth: depth + 1 },
                                 &dir,
                                 &mut batch,
                                 cancel,
@@ -317,9 +338,7 @@ impl SnifferService {
                         }
                     }
                     self.publish_batch(
-                        scan_id,
-                        parent_id,
-                        depth + 1,
+                        BatchParent { scan_id, parent: parent_id, depth: depth + 1 },
                         &dir,
                         &mut batch,
                         cancel,
@@ -370,17 +389,15 @@ impl SnifferService {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_batch(
         &self,
-        scan: &str,
-        parent: i64,
-        depth: i64,
+        target: BatchParent<'_>,
         dir: &Path,
         batch: &mut Vec<std::io::Result<PathBuf>>,
         cancel: &AtomicBool,
         app: ProgressSink<'_>,
     ) -> Result<(), SnifferError> {
+        let BatchParent { scan_id: scan, parent, depth } = target;
         if batch.is_empty() {
             return Ok(());
         }
@@ -403,6 +420,8 @@ impl SnifferService {
                 let parent_key: String = db
                     .query_row("SELECT path_key FROM nodes WHERE id=?1", [parent], |r| r.get(0))
                     .map_err(|e| sql_error("scan", e))?;
+                let node_parent =
+                    NodeParent { scan_id: scan, parent, parent_key: &parent_key, depth };
                 for child in batch.drain(..) {
                     if cancel.load(Ordering::Acquire) {
                         break;
@@ -410,10 +429,7 @@ impl SnifferService {
                     match child {
                         Ok(path) => Self::index_child_in_batch(
                             &db,
-                            scan,
-                            parent,
-                            &parent_key,
-                            depth,
+                            node_parent,
                             &path,
                             &mut batch_counters,
                             &mut batch_issues,
@@ -498,13 +514,9 @@ impl SnifferService {
         main.saturating_add(wal)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn index_child_in_batch(
         db: &Connection,
-        scan_id: &str,
-        parent: i64,
-        parent_key: &str,
-        depth: i64,
+        parent: NodeParent<'_>,
         path: &Path,
         counters: &mut BatchCounters,
         issues: &mut Vec<BatchIssue>,
@@ -513,7 +525,7 @@ impl SnifferService {
             Ok(m) => m,
             Err(e) => {
                 issues.push(BatchIssue::from_io(
-                    Some(parent),
+                    Some(parent.parent),
                     "unreadableMetadata",
                     path.to_path_buf(),
                     &e,
@@ -523,11 +535,13 @@ impl SnifferService {
         };
         if crate::scanner::is_reparse_link(path, &meta) {
             Self::insert_node_in_batch(
-                db, scan_id, parent, parent_key, depth, path, "link", 0, &meta, "excluded",
+                db,
+                parent,
+                NodeRecord { path, kind: "link", size: 0, meta: &meta, state: "excluded" },
                 counters,
             )?;
             issues.push(BatchIssue {
-                node: Some(parent),
+                node: Some(parent.parent),
                 category: "skippedLink",
                 path: path.to_path_buf(),
                 code: None,
@@ -545,15 +559,14 @@ impl SnifferService {
         let size = if meta.is_file() { meta.len() } else { 0 };
         let node = Self::insert_node_in_batch(
             db,
-            scan_id,
             parent,
-            parent_key,
-            depth,
-            path,
-            kind,
-            size,
-            &meta,
-            if kind == "unsupported" { "excluded" } else { "complete" },
+            NodeRecord {
+                path,
+                kind,
+                size,
+                meta: &meta,
+                state: if kind == "unsupported" { "excluded" } else { "complete" },
+            },
             counters,
         )?;
         if kind == "directory" {
@@ -561,7 +574,7 @@ impl SnifferService {
                 .prepare_cached("INSERT INTO pending_directories VALUES(?1,?2,?3,?4)")
                 .map_err(|e| sql_error("scan", e))?;
             pending_stmt
-                .execute(params![scan_id, node, path_bytes(path), depth])
+                .execute(params![parent.scan_id, node, path_bytes(path), parent.depth])
                 .map_err(|e| sql_error("scan", e))?;
         }
         if kind == "unsupported" {
@@ -576,20 +589,14 @@ impl SnifferService {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn insert_node_in_batch(
         db: &Connection,
-        scan_id: &str,
-        parent: i64,
-        parent_key: &str,
-        depth: i64,
-        path: &Path,
-        kind: &str,
-        size: u64,
-        meta: &fs::Metadata,
-        state: &str,
+        parent: NodeParent<'_>,
+        record: NodeRecord<'_>,
         counters: &mut BatchCounters,
     ) -> Result<i64, SnifferError> {
+        let NodeParent { scan_id, parent, parent_key, depth } = parent;
+        let NodeRecord { path, kind, size, meta, state } = record;
         let indexed_size = i64::try_from(size).map_err(|_| {
             SnifferError::new(
                 "resourceLimit",
